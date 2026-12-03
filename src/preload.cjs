@@ -1,0 +1,16 @@
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+contextBridge.exposeInMainWorld('office', {
+  invoke: (action, payload = {}) => ipcRenderer.invoke('office:action', action, payload),
+  fileFromDrop: file => {
+    const path = webUtils.getPathForFile(file);
+    return path ? {path,name:file.name} : null;
+  },
+  onChange: (listener) => {
+    const callback = () => listener();
+    ipcRenderer.on('office:changed', callback);
+    return () => ipcRenderer.removeListener('office:changed', callback);
+  },
+  onReferenceAttach: listener => ipcRenderer.on('office:reference-attach', (_event, id) => listener(id)),
+  onRefdiDetached: listener => ipcRenderer.on('office:refdi-detached', (_event, officeId) => listener(officeId))
+});

@@ -1,0 +1,1367 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const os = require('node:os')
+const { Store } = require('../src/store.cjs')
+const { Scheduler } = require('../src/scheduler.cjs')
+const { resultVersions } = require('../src/results.cjs')
+
+const accepted = (summary = 'Готовый текст', files = []) => ({
+  text: JSON.stringify({ outcome: 'complete', summary, files }), images: []
+})
+const rejected = () => ({ text: JSON.stringify({ outcome: 'changes', summary: 'Исправьте результат', files: [] }) })
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmWQAAAAASUVORK5CYII='
+
+function fixture(t, execute, options = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentoffice-test-'))
+  const store = new Store(path.join(root, 'data'), path.join(root, 'local'))
+  const office = store.state.offices[0]
+  const project = path.join(root, 'project')
+  fs.mkdirSync(project)
+  store.bind(office.id, project)
+  const calls = []
+  const scheduler = new Scheduler({ ...options, store, bridge: { run: async options => {
+    calls.push(options)
+    return execute ? execute(options, calls.length) : accepted()
+  } } })
+  t.after(async () => {
+    await scheduler.stop()
+    assert.equal(path.dirname(root), os.tmpdir())
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  function card(fields = {}, owner = office) {
+    const { id } = store.saveTask(owner.id, { title: 'Тестовая задача', description: 'Подготовьте результат.',
+      tags: ['Текст'], kind: 'text', ...fields })
+    const task = store.task(owner.id, id)
+    task.status = 'To Do'
+    return task
+  }
+  return { store, office, project, calls, scheduler, card }
+}
+
+test('discussion mentions route replies and only a direct Admin request creates linked drafts', async t => {
+  const draft = { title:'Черновик следующего шага', description:'Подготовить общий вид.', kind:'image',
+    assignedAgentId:'unknown', criteria:['Виден старт трассы.','Видно три препятствия.'], audience:'', textFormat:'',
+    referenceUrls:['https://example.com/catalog/pack','https://example.com/unverified'] }
+  const f = fixture(t,opts=>{
+    assert.equal(opts.writable,false)
+    const input=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    if (input.executors) {
+      assert.equal(opts.model,'assigned-admin-model')
+      assert.equal(opts.effort,'high')
+      assert.ok(input.executors.some(agent=>agent.kinds.includes('image')))
+      assert.deepEqual(input.sourceMaterials,['Обзор.md','Палитра.png'])
+      assert.equal(opts.images.length,1)
+    } else {
+      assert.equal(opts.model,'gpt-6.1-terra')
+      assert.equal(opts.effort,'low')
+    }
+    return { text: JSON.stringify({ reply:'Короткий ответ.', drafts:[draft] }) }
+  }, { getModels:()=>[{id:'gpt-6.1-terra',efforts:['low']}], referencePreview:async url=>{
+    assert.equal(url,'https://example.com/catalog/pack')
+    return { name:'Превью.png', bytes:Buffer.from(png,'base64') }
+  } })
+  const task = f.card()
+  const report = path.join(f.project,'source.md')
+  const photo = path.join(f.project,'reference.png')
+  fs.writeFileSync(report,'Ссылка на пак: https://example.com/catalog/pack')
+  fs.writeFileSync(photo,Buffer.from(png,'base64'))
+  task.status = 'Created'
+  f.store.addFile(f.office.id,task.id,photo,'Палитра.png',false)
+  f.store.addOutput(f.office.id,task.id,report,'Обзор.md')
+  task.status = 'Awaiting Approval'
+  const editor = f.office.agents.find(agent=>agent.name==='Редактор текста')
+  const admin = f.office.agents.find(agent=>agent.role==='admin')
+  Object.assign(admin,{model:'assigned-admin-model',effort:'high'})
+  f.store.sendComment(task,{ text:'@Редактор текста, почему так? @Админ, какие могут быть задачи?', discuss:true })
+  const message = task.comments.at(-1)
+  assert.deepEqual(new Set(message.discussionPending),new Set([editor.id,admin.id]))
+  assert.equal(message.readAt,undefined)
+  await f.scheduler.tick()
+  assert.ok(task.comments.find(comment=>comment.id===message.id).readAt)
+  const reopened = new Store(f.store.dataRoot, f.store.localRoot)
+  assert.ok(reopened.task(f.office.id,task.id).comments.find(comment=>comment.id===message.id).readAt)
+  await f.scheduler.tick()
+  assert.equal(f.office.tasks.length,1)
+  assert.equal(task.comments.filter(comment=>comment.replyToId===message.id).length,2)
+  f.store.sendComment(task,{ text:'@Админ оформи новые задачи по обсуждению.', discuss:true })
+  await f.scheduler.tick()
+  const created = f.office.tasks.at(-1)
+  assert.equal(created.title,draft.title)
+  assert.equal(created.status,'Created')
+  assert.equal(created.assignedAgentId,f.office.agents.find(agent=>agent.name==='Генератор изображений').id)
+  assert.equal(created.criteria,draft.criteria.join('\n'))
+  assert.deepEqual(created.relatedIds,[task.id])
+  assert.deepEqual(created.refs,['https://example.com/catalog/pack'])
+  assert.deepEqual(created.attachments.map(file=>file.name),['Обзор.md','Палитра.png','Превью.png'])
+  assert.deepEqual(fs.readFileSync(f.store.file(f.office.id,created.id,created.attachments[1].id,'input')),fs.readFileSync(photo))
+  assert.equal(task.status,'Awaiting Approval')
+  assert.match(task.comments.at(-1).text,new RegExp(created.title))
+  f.store.sendComment(task,{ text:'А почему выбрали общий вид?', discuss:true })
+  await f.scheduler.tick()
+  assert.equal(task.comments.at(-1).agentId,admin.id)
+  assert.equal(f.office.tasks.length,2)
+})
+
+test('Admin adds references to the existing card and executes a confirmed bulk draft request once', async t => {
+  const url='https://example.com/catalog/trees'
+  const f=fixture(t,opts=>{
+    const input=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    if(input.attachmentTarget) {
+      assert.equal(input.attachmentTarget,task.cardId)
+      assert.ok(input.documents.some(document=>document.text.includes(url)))
+      return {text:JSON.stringify({reply:'Приложу материалы.',drafts:[],attachmentUrls:[url]})}
+    }
+    assert.match(input.instruction,/сделай карточки/i)
+    return {text:JSON.stringify({reply:'Длинный список не должен попасть в ответ.',attachmentUrls:[],
+      drafts:Array.from({length:16},(_,i)=>({title:'Референс '+(i+1),description:'Показать нужный предмет.',
+        kind:'image',criteria:['Предмет полностью виден.'],referenceUrls:[]}))})}
+  },{referencePreview:async()=>({name:'Деревья.png',bytes:Buffer.from(png,'base64')})})
+  const report=f.card({title:'Обзор'})
+  report.status='Done'
+  const reportFile=path.join(f.project,'review.md')
+  fs.writeFileSync(reportFile,'Фото деревьев: '+url)
+  f.store.addOutput(f.office.id,report.id,reportFile,'Обзор.md')
+  const task=f.card({title:'Готовое ТЗ',relatedIds:[report.id]})
+  task.status='Awaiting Approval'
+  f.store.sendComment(task,{text:'@Админ приложи обзор и фото',discuss:true})
+  await f.scheduler.tick()
+  assert.equal(f.office.tasks.length,2)
+  assert.equal(task.status,'Awaiting Approval')
+  assert.deepEqual(task.attachments.map(file=>file.name),['Обзор.md','Деревья.png'])
+  f.store.sendComment(task,{text:'@Админ приложи обзор и фото',discuss:true})
+  await f.scheduler.tick()
+  assert.equal(task.attachments.length,2)
+  f.store.sendComment(task,{text:'сделай карточки',discuss:false})
+  f.store.sendComment(task,{text:'@Админ Делай',discuss:true})
+  await f.scheduler.tick()
+  assert.equal(f.office.tasks.filter(card=>card.status==='Created').length,16)
+  assert.equal(task.comments.at(-1).text,'Черновики созданы (16).')
+  f.store.sendComment(task,{text:'@Админ Делай',discuss:true})
+  await f.scheduler.tick()
+  assert.equal(f.office.tasks.length,18)
+  assert.equal(task.comments.at(-1).text,'Последнее поручение уже выполнено.')
+})
+
+test('the worker and reviewer receive filled task parameters and the selected acceptance criteria', async t => {
+  const f=fixture(t,opts=>{
+    const brief=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.deepEqual(brief.requirements,{'Вид текста':'Бриф','Кто будет читать текст':'3D-художник'})
+    assert.match(brief.acceptance,/Отдельно описать анимацию/)
+    assert.doesNotMatch(brief.acceptance,/орфографию|Формат|объём/)
+    return accepted()
+  })
+  const task=f.card({parameters:{genre:'Бриф',audience:'3D-художник',length:'1–2 страницы',format:' '},suggestedCriteria:['length'],criteria:'Отдельно описать анимацию.'})
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(task.status,'Awaiting Approval')
+  assert.equal(f.calls.length,2)
+})
+
+test('a named executor gets the assigned card while a separate reviewer still checks it', async t => {
+  const {store,office,scheduler,calls}=fixture(t)
+  const picked=store.saveAgent(office.id,{name:'Выбранный исполнитель',role:'worker',tags:['Текст','Изображения']}).id
+  const image=office.agents.find(agent=>agent.role==='worker' && agent.tags.includes('Изображения') && agent.id!==picked)
+  const reviewer=office.agents.find(agent=>agent.role==='reviewer')
+  const inferred=store.saveTask(office.id,{title:'Нарисовать',assignedAgentId:image.id,kind:'text'})
+  assert.equal(store.task(office.id,inferred.id).kind,'image')
+  assert.deepEqual(store.task(office.id,inferred.id).tags,['Изображения'])
+  assert.throws(()=>store.saveTask(office.id,{title:'Проверить',assignedAgentId:reviewer.id}),/доступного исполнителя/)
+  assert.throws(()=>store.saveTask(office.id,{title:'Смоделировать',assignedAgentId:picked,kind:'3d'}),/тип работы/)
+  const {id}=store.saveTask(office.id,{title:'Написать',assignedAgentId:picked,kind:'text'})
+  const task=store.task(office.id,id)
+  task.status='To Do'
+  await scheduler.tick()
+  assert.equal(task.workerId,picked)
+  assert.match(calls[0].prompt,/Выбранный исполнитель/)
+  await scheduler.tick()
+  assert.equal(task.reviewerId,reviewer.id)
+  assert.equal(task.status,'Awaiting Approval')
+  const waiting=store.saveTask(office.id,{title:'Следующая задача',assignedAgentId:picked,kind:'text'})
+  const queued=store.task(office.id,waiting.id)
+  queued.status='To Do'
+  const worker=office.agents.find(agent=>agent.id===picked)
+  store.saveAgent(office.id,{...worker,enabled:false})
+  await scheduler.tick()
+  assert.equal(queued.status,'To Do')
+  assert.match(queued.blocked,/выбранного исполнителя/)
+  assert.equal(calls.length,2)
+})
+
+test('one image generator starts two isolated cards and leaves the third queued', async t => {
+  const bothStarted = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const f = fixture(t, async (options, index) => {
+    if (index === 2) bothStarted.resolve()
+    if (index <= 2) await finish.promise
+    return options.writable ? { ...accepted(), images: [{ base64: png }] } : accepted()
+  })
+  const tasks = [1, 2, 3].map(index => f.card({ title: 'Изображение ' + index, kind: 'image', tags: ['Изображения'] }))
+  const first = f.scheduler.tick()
+  try {
+    assert.deepEqual(tasks.map(task => task.status), ['In Progress', 'In Progress', 'To Do'])
+    assert.equal(tasks[0].activeAgentId, tasks[1].activeAgentId)
+    await bothStarted.promise
+    assert.notEqual(f.calls[0].cwd, f.calls[1].cwd)
+  } finally {
+    finish.resolve()
+    await first
+  }
+  assert.deepEqual(tasks.map(task => task.status), ['Review / Testing', 'Review / Testing', 'To Do'])
+  await f.scheduler.tick()
+  assert.equal(tasks[0].status, 'Awaiting Approval')
+  assert.equal(tasks[1].status, 'Review / Testing')
+  assert.equal(tasks[2].status, 'Review / Testing')
+})
+
+test('a reviewed Markdown delivery keeps both file versions and the human revision request after restart', async t => {
+  const name = 'brief.md'
+  let revision = 0
+  const { scheduler, store, office, project, card } = fixture(t, opts => {
+    if (!opts.outputSchema.required.includes('resultText')) return accepted('Проверено')
+    ++revision
+    if (revision === 2) assert.match(opts.prompt, /Добавить палитру/)
+    fs.writeFileSync(path.join(opts.cwd, name), 'Документ ' + revision)
+    return accepted('Обновил документ', [name])
+  })
+  const task = card({ kind: 'code', tags: ['Код'] })
+  await scheduler.tick()
+  await scheduler.tick()
+  store.addComment(task, 'Вы', 'Добавить палитру')
+  store.requestRevision(office.id, task, '')
+  assert.throws(() => store.requestRevision(office.id, task, 'Повтор'), /Дождитесь результата/)
+  await scheduler.tick()
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  const loaded = new Store(store.dataRoot, store.localRoot)
+  const saved = loaded.task(office.id, task.id)
+  const versions = resultVersions(saved)
+  assert.equal(versions.length, 2)
+  assert.equal(saved.comments.find(c => c.id === versions[1].request).text, 'Добавить палитру')
+  assert.equal(fs.readFileSync(path.join(project, name), 'utf8'), 'Документ 2')
+  for (const [index, version] of versions.entries()) {
+    const [file] = version.files
+    assert.equal(file.relativePath, name)
+    assert.equal(fs.readFileSync(loaded.file(office.id, task.id, file.id, 'output'), 'utf8'), 'Документ ' + (index + 1))
+  }
+})
+
+test('legacy Markdown links preserve the pre-revision file and exclude clarification messages from result history', t => {
+  const { store, office, project, card } = fixture(t)
+  const task = card({ kind: 'code', tags: ['Код'] })
+  Object.assign(task, { status: 'Done', codeFiles: ['ТЗ.md'] })
+  const worker = office.agents.find(a => a.role === 'worker')
+  const report = text => { store.addComment(task, worker.name, text); task.comments.at(-1).agentId = worker.id }
+  report('Нужно уточнение')
+  store.addComment(task, 'Офис', 'Требуется уточнение: …')
+  report('Исходное ТЗ')
+  store.addComment(task, 'Офис', 'Агент проверяет результат: Ревьюер.')
+  fs.writeFileSync(path.join(project, 'ТЗ.md'), 'Первоначальный файл')
+  assert.equal(resultVersions(task).length, 1)
+  assert.throws(() => store.projectResultFile(office.id, task, '../outside.md'))
+  store.requestRevision(office.id, task, 'Уточни требования')
+  fs.writeFileSync(path.join(project, 'ТЗ.md'), 'Новая редакция')
+  const [first] = resultVersions(task)
+  assert.equal(first.body, 'Исходное ТЗ')
+  assert.ok(first.capturedAt)
+  assert.equal(fs.readFileSync(store.file(office.id, task.id, first.files[0].id, 'output'), 'utf8'), 'Первоначальный файл')
+})
+
+test('Unity tests target applied code, scoped work waits for review and other cards keep the sandbox', { skip: process.platform !== 'win32' }, async t => {
+  const { project, calls, scheduler, card } = fixture(t)
+  fs.mkdirSync(path.join(project, 'ProjectSettings'))
+  fs.mkdirSync(path.join(project, 'Assets'))
+  fs.writeFileSync(path.join(project, 'ProjectSettings', 'ProjectVersion.txt'), 'm_EditorVersion: 6000.3.23f1\n')
+  fs.writeFileSync(path.join(project, 'Assets', 'Example.cs'), '// fixture')
+  const scoped = card({ kind: 'code', tags: ['Код'], refs: ['Assets/Example.cs'] })
+  const hasTool = run => run.dynamicTools.some(tool => tool.name === 'office_unity_tests')
+  await scheduler.tick()
+  assert.equal(scoped.status, 'Review / Testing')
+  assert.equal(calls[0].unityProject, true)
+  assert.equal(hasTool(calls[0]), false)
+  scoped.comments.push(
+    { author: 'Офис', text: 'obsolete-test-receipt', source: 'unity-test', attempt: 1, queuedAt: 'previous-queue' },
+    { author: 'Офис', text: 'outdated-attempt', source: 'unity-test', attempt: 0, queuedAt: '' },
+    { author: 'Офис', text: 'current-test-receipt', source: 'unity-test', attempt: scoped.attempts, queuedAt: '' }
+  )
+  await scheduler.tick()
+  assert.equal(scoped.status, 'Awaiting Approval')
+  assert.equal(hasTool(calls[1]), true)
+  assert.match(calls[1].prompt, /current-test-receipt/)
+  assert.doesNotMatch(calls[1].prompt, /obsolete-test-receipt|outdated-attempt/)
+  card({ kind: 'code', tags: ['Код'] })
+  card({ kind: 'text', tags: ['Текст'] })
+  await scheduler.tick()
+  assert.ok(calls.slice(2).every(run => run.unityProject))
+  assert.ok(calls.slice(2).some(run => run.cwd === fs.realpathSync.native(project) && hasTool(run)))
+  assert.ok(calls.slice(2).some(run => run.cwd !== fs.realpathSync.native(project) && !hasTool(run)))
+})
+
+test('only To Do is claimed, all tags must match, project binding is required', async t => {
+  const { store, office, calls, scheduler, card } = fixture(t)
+  const created = card()
+  created.status = 'Created'
+  const partial = card({ tags: ['Изображения', 'Текст'] })
+  const noTags = card({ tags: [] })
+  const text = card()
+  const unboundOffice = store.office(store.createOffice('Без проекта').id)
+  const unbound = card({}, unboundOffice)
+  await scheduler.tick()
+  assert.equal(created.status, 'Created')
+  assert.equal(partial.status, 'To Do')
+  assert.match(partial.blocked, /тегами/)
+  assert.equal(noTags.status, 'To Do')
+  assert.equal(unbound.status, 'To Do')
+  assert.match(unbound.blocked, /папку/)
+  assert.equal(text.status, 'Review / Testing')
+  await scheduler.tick()
+  assert.equal(text.status, 'Awaiting Approval')
+  assert.notEqual(text.workerId, text.reviewerId)
+  assert.equal(calls.length, 2)
+  assert.equal(text.comments.filter(c => office.agents.some(a => a.name === c.author)).length, 2)
+})
+
+test('workers and reviewers of a scoped card see shared office instructions and goals', async t => {
+  const f = fixture(t, async opts => {
+    assert.match(opts.prompt, /Сделать офисный прототип/)
+    assert.match(opts.prompt, /"path":"Инструкции","hasMaterials":true/)
+    assert.ok(opts.dynamicTools.some(tool => tool.name === 'office_read_project'))
+    const result = JSON.parse(await opts.onTool('office_read_project', { path: 'Инструкции/brief.md' }))
+    assert.equal(result.text, 'Общий формат проекта')
+    await assert.rejects(opts.onTool('office_read_project', { path: 'private.md' }), /только папки материалов/)
+    return accepted()
+  })
+  const { store, office, project, card, scheduler } = f
+  fs.writeFileSync(path.join(project, 'main.js'), '// test')
+  fs.writeFileSync(path.join(project, 'private.md'), 'out of scope')
+  fs.writeFileSync(path.join(project, 'Инструкции', 'brief.md'), 'Общий формат проекта')
+  store.saveOfficeProfile(office.id, { name:office.name, description:'Сделать офисный прототип' })
+  const task = card({ kind:'code', tags:['Код'], refs:['main.js'] })
+  await scheduler.tick()
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  assert.equal(f.calls.length, 2)
+})
+
+test('only an enabled worker with the exact unordered tag set can claim a card', async t => {
+  const { office, scheduler, card, calls } = fixture(t)
+  const [worker, reviewer] = office.agents
+  const tags = ['Код', 'FX']
+  const exact = { ...worker, id: 'exact', tags: [...tags].reverse(), enabled: false }
+  office.agents = [
+    { ...worker, id: 'broad', tags: [...tags, '3D'] },
+    { ...worker, id: 'partial', tags: ['Код'] },
+    { ...reviewer, id: 'review-only', tags },
+    { ...worker, id: 'unknown-role', role: 'image', tags },
+    exact, reviewer
+  ]
+  const task = card({ tags })
+  await scheduler.tick()
+  assert.equal(task.status, 'To Do')
+  assert.match(task.blocked, /точно такими же тегами/)
+  assert.equal(calls.length, 0)
+  exact.enabled = true
+  await scheduler.tick()
+  assert.equal(task.workerId, exact.id)
+  assert.equal(task.status, 'Review / Testing')
+  office.agents.find(a => a.id === 'review-only').enabled = false
+  await scheduler.tick()
+  assert.equal(task.reviewerId, reviewer.id)
+  assert.equal(task.status, 'Awaiting Approval')
+})
+
+test('rework waits when the original worker no longer has the exact tags', async t => {
+  const { office, scheduler, card, calls } = fixture(t, (_options, n) => n === 2 ? rejected() : accepted())
+  const task = card({ tags: ['Код'] })
+  await scheduler.tick()
+  const worker = office.agents.find(a => a.id === task.workerId)
+  await scheduler.tick()
+  assert.equal(task.reworkPending, true)
+  worker.tags.push('3D')
+  office.agents.push({ ...worker, id: 'another-worker', tags: ['Код'] })
+  await scheduler.tick()
+  assert.equal(calls.length, 2)
+  assert.match(task.blocked, /прежнего исполнителя/)
+  worker.tags = ['Код']
+  await scheduler.tick()
+  assert.equal(task.workerId, worker.id)
+  assert.equal(task.status, 'Review / Testing')
+})
+
+test('scoped code retains an exclusive project lock across offices through review and rework', async t => {
+  let revisions = 0
+  const ctx = fixture(t, async (opts, call) => {
+    assert.equal(fs.existsSync(path.join(opts.cwd, 'unrelated.txt')), false)
+    if (opts.writable) {
+      revisions++
+      fs.writeFileSync(path.join(opts.cwd, 'target.txt'), 'v' + revisions)
+    }
+    return call === 2 ? rejected() : accepted()
+  })
+  const { card, store, project, scheduler, calls } = ctx
+  fs.writeFileSync(path.join(project, 'target.txt'), 'original')
+  fs.writeFileSync(path.join(project, 'unrelated.txt'), 'private')
+  const fields = { kind: 'code', tags: ['Код'], refs: ['target.txt'] }
+  const a = card(fields)
+  const bOffice = store.office(store.createOffice('Второй').id)
+  store.bind(bOffice.id, project)
+  const b = card(fields, bOffice)
+  await scheduler.tick()
+  assert.equal(calls.length, 1)
+  assert.equal(b.status, 'To Do')
+  assert.match(a.projectLock, /^[0-9a-f]{64}$/)
+  assert.equal(fs.readFileSync(path.join(project, 'target.txt'), 'utf8'), 'v1')
+  await scheduler.tick()
+  assert.equal(a.status, 'In Progress')
+  assert.equal(b.status, 'To Do')
+  await scheduler.tick()
+  assert.equal(a.status, 'Review / Testing')
+  assert.equal(a.attempts, 2)
+  await scheduler.tick()
+  assert.equal(a.status, 'Awaiting Approval')
+  assert.equal(a.projectLock, undefined)
+  await scheduler.tick()
+  assert.equal(b.status, 'Review / Testing')
+})
+
+test('missing code paths use the whole physical project with a fresh worker and independent review', async t => {
+  const { card, scheduler, calls, project } = fixture(t, opts => {
+    assert.equal(opts.cwd, fs.realpathSync.native(project))
+    assert.ok(!opts.dynamicTools.some(t => t.name === 'ask_office_agent'))
+    if (opts.writable) fs.writeFileSync(path.join(opts.cwd, 'new.txt'), 'whole-project edit')
+    else assert.equal(fs.readFileSync(path.join(opts.cwd, 'new.txt'), 'utf8'), 'whole-project edit')
+    return accepted('Проверка', ['new.txt'])
+  })
+  const task = card({ kind: 'code', tags: ['Код'] })
+  await scheduler.tick()
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  assert.equal(calls.length, 2)
+})
+
+test('project list/read tools preserve scoped outputs, skip linked and nested runtime/state files and accept attachments as references', async t => {
+  const f = fixture(t, async opts => {
+    assert.notEqual(opts.cwd, project)
+    assert.equal(opts.projectReadRoot, project)
+    const listed = JSON.parse(await opts.onTool('office_list_project', { path: '.' })).entries.map(e => e.name)
+    assert.ok(listed.includes('source.txt'))
+    assert.ok(!listed.includes('runtime') && !listed.includes('data') && !listed.includes('local') && !listed.includes('link'))
+    await assert.rejects(opts.onTool('office_read_project', { path: 'data/office.json' }), /Служебная/)
+    await assert.rejects(opts.onTool('office_read_project', { path: 'runtime/private.txt' }), /Служебная/)
+    await assert.rejects(opts.onTool('office_read_project', { path: '../other' }), /относительный/)
+    await assert.rejects(opts.onTool('office_read_project', { path: 'link/office.json' }), /ссылка/)
+    assert.equal(JSON.parse(await opts.onTool('office_read_project', { path: 'source.txt' })).text, 'project contents')
+    const staged = JSON.parse(await opts.onTool('office_read_project', { path: 'source.txt', copyToWorkspace: true })).file
+    assert.equal(fs.readFileSync(path.join(opts.cwd, staged), 'utf8'), 'project contents')
+    assert.ok(opts.prompt.includes('attached.txt'))
+    return accepted()
+  })
+  const project = fs.realpathSync.native(path.dirname(f.store.dataRoot))
+  f.store.bind(f.office.id, project)
+  f.scheduler.runtimeRoot = path.join(project, 'runtime')
+  fs.mkdirSync(f.scheduler.runtimeRoot)
+  fs.writeFileSync(path.join(project, 'runtime', 'private.txt'), 'not a project input')
+  fs.writeFileSync(path.join(project, 'source.txt'), 'project contents')
+  fs.symlinkSync(f.store.dataRoot, path.join(project, 'link'), process.platform === 'win32' ? 'junction' : 'dir')
+  const task = f.card({ refs: ['https://example.org/brief'] })
+  task.status = 'Created'
+  f.store.addFile(f.office.id, task.id, path.join(project, 'source.txt'), 'attached.txt', false)
+  task.status = 'To Do'
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Review / Testing', task.blocked)
+})
+
+test('native code uses a nested portable project, and a colocated runtime leaves user resources accessible', async t => {
+  let didWrite = false
+  const f = fixture(t, async opts => {
+    assert.equal(opts.cwd, project)
+    if (f.scheduler.runtimeRoot === project) {
+      const listed = JSON.parse(await opts.onTool('office_list_project', { path: 'resources' })).entries.map(e => e.name)
+      assert.deepEqual(listed, ['textures'])
+    } else {
+      assert.ok(opts.excludedRoots.includes(runtime))
+      assert.ok(opts.prompt.includes('minion-runtime'))
+    }
+    if (opts.writable) { fs.writeFileSync(path.join(opts.cwd, 'result'), 'result'); didWrite = true }
+    return accepted()
+  })
+  const project = fs.realpathSync.native(f.project), runtime = path.join(project, 'minion-runtime')
+  fs.mkdirSync(runtime)
+  f.scheduler.runtimeRoot = runtime
+  const task = f.card({ kind: 'code', tags: ['Код'] })
+  await f.scheduler.tick()
+  assert.ok(didWrite)
+  assert.equal(task.status, 'Review / Testing', task.blocked)
+  f.scheduler.runtimeRoot = project
+  for (const name of ['app','codex','textures']) fs.mkdirSync(path.join(project, 'resources', name), { recursive: true })
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval', task.blocked)
+})
+
+test('real backend participants keep their origin, models, activity and approvals through review', async t => {
+  const ready = Promise.withResolvers()
+  const f = fixture(t, async (opts, n) => {
+    const root = n === 1 ? 'worker-thread' : 'reviewer-thread'
+    opts.onParticipant({ id: root, kind: 'agent', model: n === 1 ? 'worker-model' : 'review-model', status: 'running', activity: 'Работает' })
+    if (n === 1) {
+      assert.equal(opts.allowSubagents, true)
+      assert.equal(opts.subagentModel, 'child-model')
+      opts.onParticipant({ id: 'child', parentId: root, kind: 'subagent', name: 'Проверка текста', model: 'child-model', status: 'running', activity: 'Читает', action: 'read' })
+      const answer = opts.onApproval('cmd /c ver', 'child')
+      ready.resolve()
+      assert.equal(await answer, true)
+      opts.onParticipant({ id: 'child', parentId: root, kind: 'subagent', status: 'done', activity: 'Готово' })
+    } else assert.equal(opts.allowSubagents, false)
+    opts.onParticipant({ id: root, kind: 'agent', status: 'done', activity: 'Готово' })
+    return accepted()
+  })
+  const worker = f.office.agents[0]
+  f.store.saveAgent(f.office.id, { ...worker, model: 'worker-model', allowSubagents: true, subagentModel: 'child-model' })
+  const task = f.card()
+  const tick = f.scheduler.tick()
+  await ready.promise
+  const child = f.scheduler.participants.find(p => p.id === 'child')
+  assert.equal(child.taskId, task.id)
+  assert.equal(child.parentId, 'worker-thread')
+  assert.equal(child.status, 'running')
+  assert.equal(child.action, 'wait')
+  assert.equal(child.model, 'child-model')
+  assert.deepEqual(f.scheduler.activeModelRuns[0].models, ['worker-model','child-model'])
+  const [approval] = f.scheduler.approvals
+  assert.equal(approval.participantId, 'child')
+  f.scheduler.decideApproval(approval.id, true)
+  await tick
+  assert.equal(task.status, 'Review / Testing')
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  assert.equal(f.scheduler.participants.length, 3)
+  assert.ok(f.scheduler.participants.every(p => p.status === 'done' && p.endedAt))
+  assert.equal(f.scheduler.participants.find(p => p.id === 'reviewer-thread').model, 'review-model')
+  assert.equal(f.scheduler.activeModelRuns.length,0)
+  const reopened = new Store(f.store.dataRoot,f.store.localRoot).task(f.office.id,task.id)
+  assert.deepEqual(reopened.modelRuns.map(run=>[run.phase,run.models]), [
+    ['worker',['worker-model','child-model']], ['review',['review-model']]
+  ])
+  assert.ok(reopened.modelRuns.every(run=>Date.parse(run.endedAt)>=Date.parse(run.startedAt)))
+  assert.deepEqual(new Scheduler({ store: f.store, bridge: {} }).participants, [])
+})
+
+test('cancellation stops the actual worker and its children and a late bridge callback cannot reactivate them', async t => {
+  const ready = Promise.withResolvers()
+  let late
+  const f = fixture(t, async opts => {
+    late = opts.onParticipant
+    late({ id: 'root', kind: 'agent', status: 'running' })
+    late({ id: 'child', kind: 'subagent', parentId: 'root', status: 'running' })
+    const stopped = new Promise(resolve => opts.signal.addEventListener('abort', resolve, { once: true }))
+    ready.resolve()
+    await stopped
+    opts.signal.throwIfAborted()
+  })
+  f.office.agents[0].allowSubagents = true
+  f.office.agents[0].subagentModel = 'chosen'
+  const task = f.card()
+  const tick = f.scheduler.tick()
+  await ready.promise
+  await f.scheduler.cancelTask(f.office.id, task.id)
+  await tick
+  late({ id:'child', kind:'subagent', status:'running' })
+  assert.equal(task.status, 'Created')
+  assert.equal(f.scheduler.participants.length, 2)
+  assert.ok(f.scheduler.participants.every(p => p.status === 'cancelled'))
+})
+
+test('image-tagged worker starts fresh using its own card and requires a valid image file', async t => {
+  const { office, card, store, scheduler, calls } = fixture(t, (opts, n) => {
+    assert.ok(!opts.dynamicTools.some(tool => tool.name === 'ask_office_agent'))
+    assert.ok(!opts.prompt.includes('UNRELATED-CONTEXT'))
+    return n === 2 ? { ...accepted(), images: [{ base64: png }] } : accepted()
+  })
+  const previous = card({ title: 'UNRELATED-CONTEXT' })
+  previous.status = 'Done'
+  office.agents.find(a => a.role === 'worker' && a.tags.includes('Изображения')).shared = true
+  const task = card({ kind: 'image', tags: ['Изображения'], relatedIds: [previous.id] })
+  await scheduler.tick()
+  assert.equal(task.status, 'Created')
+  assert.match(task.blocked, /готовый файл/)
+  task.status = 'To Do'
+  await scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  assert.notEqual(calls[0].cwd, calls[1].cwd)
+  const file = store.file(office.id, task.id, task.outputs[0].id, 'output')
+  assert.equal(fs.readFileSync(file).toString('base64'), png)
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+})
+
+for (const enabled of [true, false]) {
+  test(`image reviewers can opt ${enabled ? 'in to' : 'out of'} related notes and peer consultations`, async t => {
+    const { office, card, store, scheduler, calls } = fixture(t, async opts => {
+      if (!opts.outputSchema) return { text: 'PEER-ANSWER' }
+      if (opts.writable) return { ...accepted('GENERATOR-RESULT'), images: [{ base64: png }] }
+      const ask = opts.dynamicTools.find(tool => tool.name === 'ask_office_agent')
+      if (ask) await opts.onTool(ask.name, { agent_id: peer.id, question: 'Какой цвет согласован?' })
+      return accepted('REVIEW-RESULT')
+    })
+    const [peer, reviewer, generator] = office.agents
+    peer.shared = true
+    generator.shared = true // Older profiles may have retained the flag.
+    store.saveAgent(office.id, { ...reviewer, shared: enabled })
+    const previous = card()
+    previous.status = 'Done'
+    previous.workerId = peer.id
+    scheduler.agentComment(previous, peer, 'AGREED-COLOR')
+    const task = card({ kind: 'image', tags: ['Изображения'], relatedIds: [previous.id] })
+    await scheduler.tick()
+    await scheduler.tick()
+    assert.equal(task.status, 'Awaiting Approval')
+    assert.equal(task.reviewerId, reviewer.id)
+    assert.equal(task.workerId, generator.id)
+    assert.equal(calls[0].prompt.includes('AGREED-COLOR'), false)
+    assert.equal(task.comments.find(c => c.text === 'GENERATOR-RESULT').shared, false)
+    assert.equal(calls[1].prompt.includes('AGREED-COLOR'), enabled)
+    const ask = calls[1].dynamicTools.find(tool => tool.name === 'ask_office_agent')
+    assert.deepEqual(ask?.inputSchema.properties.agent_id.enum ?? [], enabled ? [peer.id] : [])
+    assert.equal(task.comments.some(c => c.agentId === peer.id && c.text.includes('PEER-ANSWER')), enabled)
+    assert.equal(task.comments.find(c => c.text === 'REVIEW-RESULT').shared, enabled)
+  })
+}
+
+test('native and staged outputs coexist, file names and dependencies survive review and revisions', async t => {
+  const { card, scheduler } = fixture(t, (opts, n) => {
+    if (n === 2) {
+      const instructions = JSON.parse(opts.prompt.split('\n\n').at(-1))
+      for (const material of instructions.materials) assert.ok(fs.statSync(path.join(opts.cwd, material)).isFile())
+      assert.ok(instructions.materials.includes(path.join('deliverables', 'textures', 'skin.bin')))
+      assert.ok(instructions.materials.includes(path.join('deliverables', 'model.obj')))
+      return rejected()
+    }
+    if (opts.writable) {
+      const folder = path.join(opts.cwd, 'deliverables')
+      if (n === 3) assert.equal(fs.readFileSync(path.join(folder, 'textures', 'skin.bin'), 'utf8'), 'material 1')
+      fs.mkdirSync(path.join(folder, 'textures'), { recursive: true })
+      fs.writeFileSync(path.join(folder, 'model.obj'), 'v 0 0 0\n')
+      fs.writeFileSync(path.join(folder, 'textures', 'skin.bin'), 'material ' + n)
+    }
+    return accepted()
+  })
+  const task = card({ kind: '3d', tags: ['3D'] })
+  await scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  await scheduler.tick()
+  await scheduler.tick()
+  assert.equal(task.outputs.length, 4)
+  assert.equal(new Set(task.outputs.map(f => f.id)).size, 4)
+  assert.equal(new Set(task.outputs.map(f => f.batchId)).size, 2)
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+})
+
+test('unchanged rework snapshots never publish duplicate revisions or pass independent review', async t => {
+  const { card, scheduler, calls } = fixture(t, (opts, n) => {
+    const file = path.join(opts.cwd, 'deliverables', 'color.frag')
+    if (n === 1) fs.writeFileSync(file, '#version 330 core\nvoid main() {}\n')
+    if (n > 1) assert.ok(fs.statSync(file).isFile())
+    return n === 2 ? rejected() : accepted()
+  })
+  const task = card({ kind: 'fx', tags: ['FX'] })
+  for (let i = 0; i < 5; i++) await scheduler.tick()
+  assert.equal(calls.length, 4)
+  assert.equal(task.outputs.length, 1)
+  assert.equal(task.status, 'Review / Testing')
+  assert.ok(task.needsDecision)
+  assert.match(task.blocked, /совпадают/)
+})
+
+test('image revisions check the actual image even if a worker calls the revision changes', async t => {
+  const original = Buffer.from(png, 'base64')
+  const revision = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOoMDrxHwAFCgJyBK2doAAAAABJRU5ErkJggg==', 'base64')
+  const { card, office, store, scheduler } = fixture(t, (opts, n) => {
+    const isWorker = opts.outputSchema.required.includes('resultText')
+    const dir = path.join(opts.cwd, 'deliverables')
+    if (isWorker) assert.deepEqual(opts.outputSchema.properties.outcome.enum, ['complete', 'needs_input'])
+    if (n === 1) {
+      fs.writeFileSync(path.join(dir, 'avatar.png'), original)
+      return accepted('Первое изображение', ['avatar.png'])
+    }
+    if (n === 2 || n === 5) {
+      assert.equal(isWorker, false)
+      assert.match(opts.prompt, /отдельно проверьте визуальную логику каждого изображения/)
+      assert.match(opts.prompt, /анатомию и позу персонажей, посадку одежды и аксессуаров/)
+      assert.match(opts.prompt, /двойная юбка.*украшение проходит сквозь тело/)
+      assert.match(opts.prompt, /верните changes, даже если этот случай не указан в критериях/)
+      assert.match(opts.prompt, /сопоставьте одни и те же детали, пропорции, опоры и места соединений/)
+      const deliveredImage = path.join(dir, 'avatar.png')
+      assert.ok(opts.images.includes(deliveredImage))
+      assert.deepEqual(fs.readFileSync(deliveredImage), n === 2 ? original : revision)
+      if (n === 5) {
+        assert.match(opts.prompt, /"revisionRequest":"Сделай в аниме-стиле"/)
+        assert.deepEqual(fs.readFileSync(path.join(dir, 'avatar.png')), revision)
+      }
+      return accepted('Проверено')
+    }
+    assert.equal(isWorker, true)
+    assert.match(opts.prompt, /"revisionRequest":"Сделай в аниме-стиле"/)
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'avatar.png')), original)
+    if (n === 3) {
+      fs.renameSync(path.join(dir, 'avatar.png'), path.join(dir, 'anime.png'))
+      fs.writeFileSync(path.join(dir, 'note.txt'), 'Итог')
+    } else fs.writeFileSync(path.join(dir, 'avatar.png'), revision)
+    return { text: JSON.stringify({ outcome: 'changes', summary: 'Перерисовал аватар', files: [] }) }
+  })
+  const task = card({ kind: 'image', tags: ['Изображения'] })
+  await scheduler.tick()
+  await scheduler.tick()
+  store.requestRevision(office.id, task, 'Сделай в аниме-стиле')
+  const requestId = task.revisionRequest
+  await scheduler.tick()
+  assert.equal(task.status, 'In Progress')
+  assert.equal(resultVersions(task).length, 1)
+  assert.equal(task.revisionRequest, requestId)
+  await scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  const versions = resultVersions(task)
+  assert.equal(versions.length, 2)
+  assert.equal(versions[1].request, requestId)
+  for (const [index, version] of versions.entries()) {
+    const file = store.file(office.id, task.id, version.files[0].id, 'output')
+    assert.deepEqual(fs.readFileSync(file), index === 0 ? original : revision)
+  }
+})
+
+test('an image revision can remove an extra file without redrawing the approved variants', async t => {
+  const image = Buffer.from(png, 'base64')
+  const { card, scheduler } = fixture(t, (opts, n) => {
+    const dir = path.join(opts.cwd, 'deliverables')
+    if (n === 1) {
+      for (const name of ['portrait.png', 'collage.png']) fs.writeFileSync(path.join(dir, name), image)
+      return accepted('Два файла', ['deliverables/portrait.png', 'deliverables/collage.png'])
+    }
+    if (n === 2) return rejected()
+    if (n === 3) {
+      fs.unlinkSync(path.join(dir, 'collage.png'))
+      assert.deepEqual(fs.readFileSync(path.join(dir, 'portrait.png')), image)
+      return accepted('Коллаж исключён', ['portrait.png'])
+    }
+    assert.deepEqual(fs.readdirSync(dir), ['portrait.png'])
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'portrait.png')), image)
+    return accepted('Принято')
+  })
+  const task = card({ kind: 'image', tags: ['Изображения'] })
+  for (let i = 0; i < 4; i++) await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  assert.deepEqual(resultVersions(task).map(version => version.files.map(file => file.name)),
+    [['portrait.png', 'collage.png'], ['portrait.png']])
+})
+
+test('continuing an older image edits only the selected variant and appends a version', async t => {
+  const original = Buffer.from(png, 'base64')
+  const latest = Buffer.concat([original, Buffer.from('latest')])
+  const updated = Buffer.concat([original, Buffer.from('updated')])
+  const { card, office, store, scheduler } = fixture(t, (opts, call) => {
+    const dir = path.join(opts.cwd, 'deliverables')
+    if (call === 1) {
+      fs.writeFileSync(path.join(dir, 'first.png'), original)
+      fs.writeFileSync(path.join(dir, 'chosen.png'), original)
+      return accepted('Первая серия', ['first.png', 'chosen.png'])
+    }
+    if (call === 2 || call === 4) return accepted('Принято')
+    if (call === 3) {
+      for (const name of ['first.png', 'chosen.png']) fs.writeFileSync(path.join(dir, name), latest)
+      return accepted('Обновлённая серия', ['first.png', 'chosen.png'])
+    }
+    const brief = JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.equal(brief.requirements['Количество'], 1)
+    assert.deepEqual(brief.imageBase, { version: 1, variant: 2 })
+    assert.equal(brief.revisionRequest, 'Измени освещение')
+    assert.deepEqual(fs.readdirSync(dir), ['chosen.png'])
+    const output = path.join(dir, 'chosen.png')
+    if (call === 5) {
+      assert.deepEqual(fs.readFileSync(output), original)
+      return accepted('Изображение не изменилось', ['chosen.png'])
+    }
+    if (call === 6) {
+      assert.deepEqual(fs.readFileSync(output), original)
+      fs.writeFileSync(output, updated)
+      return accepted('Освещение обновлено', ['chosen.png'])
+    }
+    assert.deepEqual(fs.readFileSync(output), updated)
+    assert.ok(opts.images.some(file => file.includes('source-variant') && fs.readFileSync(file).equals(original)))
+    return accepted('Проверено')
+  })
+  const task = card({ kind: 'image', tags: ['Изображения'], parameters: { count: 2 } })
+  await scheduler.tick()
+  await scheduler.tick()
+  store.requestRevision(office.id, task, 'Обнови всю серию')
+  await scheduler.tick()
+  await scheduler.tick()
+  const [first, second] = resultVersions(task)
+  const selected = first.files[1]
+  assert.throws(() => store.requestImageRevision(office.id, task, { versionId: second.id, fileId: selected.id, text: 'Правка' }), /недоступно/)
+  assert.throws(() => store.requestImageRevision(office.id, task, { versionId: first.id, fileId: selected.id, text: '' }), /Заполните/)
+  store.requestImageRevision(office.id, task, { versionId: first.id, fileId: selected.id, text: 'Измени освещение' })
+  await scheduler.tick()
+  assert.equal(resultVersions(task).at(-1).id, second.id)
+  await scheduler.tick()
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  const versions = resultVersions(task)
+  assert.deepEqual(versions.map(version => version.files.length), [2, 2, 1])
+  assert.deepEqual(versions.at(-1).imageBase, { versionId: first.id, fileId: selected.id, number: 1, variant: 2 })
+  assert.equal(task.parameters.count, 2)
+  assert.deepEqual(fs.readFileSync(store.file(office.id, task.id, selected.id, 'output')), original)
+})
+
+test('an image delivery prefers the named final files to additional native renders', async t => {
+  const image = Buffer.from(png, 'base64')
+  const { card, scheduler } = fixture(t, opts => {
+    const dir = path.join(opts.cwd, 'deliverables')
+    fs.writeFileSync(path.join(dir, 'portrait.png'), image)
+    fs.writeFileSync(path.join(dir, 'test.png'), image)
+    return { ...accepted('Готовый портрет', ['.\\deliverables\\portrait.png']),
+      images: [{ base64: Buffer.concat([image, Buffer.from('render')]).toString('base64') }] }
+  })
+  const task = card({ kind: 'image', tags: ['Изображения'] })
+  await scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  assert.deepEqual(resultVersions(task).at(-1).files.map(file => file.name), ['portrait.png'])
+})
+
+test('two failed reworks require a user decision and stop autonomous claims', async t => {
+  const { card, office, scheduler, calls } = fixture(t, (_o, n) => n % 2 ? accepted() : rejected())
+  const task = card()
+  for (let i = 0; i < 8; i++) await scheduler.tick()
+  assert.equal(calls.length, 6)
+  assert.equal(task.attempts, 3)
+  assert.equal(task.status, 'Review / Testing')
+  assert.ok(task.needsDecision)
+  await scheduler.cancelTask(office.id, task.id)
+  assert.equal(task.status, 'Created')
+  assert.equal(task.needsDecision, undefined)
+  task.status = 'To Do'
+  await scheduler.tick()
+  assert.equal(task.attempts, 1)
+})
+
+test('quota suspends dispatch without losing review stage or consuming a new attempt', async t => {
+  const { office, card, scheduler, calls } = fixture(t, (_o, n) => {
+    if (n === 2) throw Object.assign(new Error('quota'), { code: 'RATE_LIMIT' })
+    return accepted()
+  })
+  const task = card()
+  await scheduler.tick()
+  await scheduler.tick()
+  assert.equal(office.paused, true)
+  assert.equal(task.status, 'Review / Testing')
+  assert.equal(task.attempts, 1)
+  await scheduler.tick()
+  assert.equal(calls.length, 2)
+  office.paused = false
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+})
+
+test('peer answers run as addressed, opted-in agents and record their actual response', async t => {
+  const { office, store, card, scheduler, calls } = fixture(t, async opts => {
+    if (!opts.outputSchema) {
+      assert.equal(opts.model, 'peer-model')
+      assert.ok(opts.prompt.includes('проверенный факт 17'))
+      return { text: 'Число 17 из прошлой работы.' }
+    }
+    const tool = opts.dynamicTools.find(item => item.name === 'ask_office_agent')
+    assert.ok(tool)
+    assert.deepEqual(tool.inputSchema.properties.agent_id.enum, [peer.id])
+    assert.match(await opts.onTool(tool.name, { agent_id: peer.id, question: 'Какое число?' }), /17/)
+    return accepted()
+  })
+  const worker = office.agents[0]
+  worker.shared = true
+  const peer = { ...worker, id: 'peer', name: 'Консультант', model: 'peer-model' }
+  office.agents.push(peer)
+  const older = card()
+  older.status = 'Done'
+  older.workerId = peer.id
+  scheduler.agentComment(older, peer, 'проверенный факт 17')
+  const task = card({ relatedIds: [older.id] })
+  await scheduler.tick()
+  assert.equal(calls.length, 2)
+  assert.equal(task.status, 'Review / Testing')
+  assert.ok(task.comments.some(comment => comment.author === peer.name && comment.text.includes('Число 17')))
+})
+
+test('cancelling a pending approval denies it, preserves full command detail and releases the task', async t => {
+  const command = 'cmd ' + 'x'.repeat(4000) + ' end'
+  const ready = Promise.withResolvers()
+  const { office, card, scheduler } = fixture(t, async opts => {
+    const answer = opts.onApproval(command)
+    ready.resolve()
+    assert.equal(await answer, false)
+    opts.signal.throwIfAborted()
+  })
+  const task = card()
+  const tick = scheduler.tick()
+  await ready.promise
+  assert.equal(scheduler.approvals[0].detail, command)
+  await scheduler.cancelTask(office.id, task.id)
+  await tick
+  assert.equal(task.status, 'Created')
+  assert.equal(scheduler.approvals.length, 0)
+  assert.equal(task.activeAgentId, undefined)
+})
+
+test('preserves external edits when a staged patch conflicts with project files', async t => {
+  const { card, project, scheduler } = fixture(t, options => {
+    fs.writeFileSync(path.join(options.cwd, 'main.py'), 'agent edit')
+    fs.writeFileSync(path.join(project, 'main.py'), 'user edit')
+    return accepted()
+  })
+  fs.writeFileSync(path.join(project, 'main.py'), 'original')
+  const task = card({ kind: 'code', tags: ['Код'], description: 'Исправьте вычисление в main.py.' })
+  await scheduler.tick()
+  assert.equal(task.status, 'Created')
+  assert.match(task.blocked, /изменён/)
+  assert.equal(fs.readFileSync(path.join(project, 'main.py'), 'utf8'), 'user edit')
+  assert.equal(task.projectLock, undefined)
+})
+
+test('explicitly related cards include opted-in published summaries and human notes only', async t => {
+  const { card, store, office, scheduler, calls } = fixture(t)
+  const worker = office.agents[0]
+  const older = card()
+  older.status = 'Done'
+  scheduler.agentComment(older, worker, 'PRIVATE-SUMMARY')
+  worker.shared = true
+  scheduler.agentComment(older, worker, 'SHARED-SUMMARY')
+  store.addComment(older, 'Вы', 'USER-NOTE')
+  const task = card({ relatedIds: [older.id] })
+  await scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  assert.ok(calls[0].prompt.includes('SHARED-SUMMARY'))
+  assert.ok(calls[0].prompt.includes('USER-NOTE'))
+  assert.ok(!calls[0].prompt.includes('PRIVATE-SUMMARY'))
+})
+
+test('restart parks interrupted changes and schedules interrupted review from its preserved result', async t => {
+  const { card, office, scheduler, calls } = fixture(t)
+  const interrupted = card()
+  interrupted.status = 'In Progress'
+  interrupted.activeAgentId = office.agents[0].id
+  interrupted.projectLock = 'old'
+  const review = card()
+  review.status = 'Review / Testing'
+  review.activeAgentId = office.agents[1].id
+  review.workerId = office.agents[0].id
+  scheduler.recover()
+  assert.equal(interrupted.status, 'Created')
+  assert.equal(interrupted.projectLock, undefined)
+  assert.equal(review.status, 'Review / Testing')
+  assert.equal(review.activeAgentId, undefined)
+  await scheduler.tick()
+  assert.equal(review.status, 'Awaiting Approval')
+  assert.equal(calls.length, 1)
+})
+
+test('each model call receives only its selected skill instructions and staged supporting files', async t => {
+  const loaded = []
+  const { card, store, office, project, scheduler } = fixture(t, async opts => {
+    const owner = opts.outputSchema ? (opts.writable ? worker : reviewer) : peer
+    const key = 'SKILL-' + owner.id
+    assert.ok(opts.prompt.includes(key))
+    assert.equal(opts.prompt.includes('SKILL-' + (owner === peer ? worker.id : peer.id)), false)
+    assert.equal(opts.prompt.includes('SKILL-' + (owner === reviewer ? worker.id : reviewer.id)), false)
+    const section = opts.prompt.split('\n\n').find(text => text.startsWith('Для вас в Minion hub'))
+    const [staged] = JSON.parse(section.slice(section.indexOf('\n') + 1))
+    const dir = path.resolve(opts.cwd, staged.path)
+    assert.ok(fs.statSync(path.join(dir, 'SKILL.md')).isFile())
+    assert.equal(fs.readFileSync(path.join(dir, 'guide.txt'), 'utf8'), owner.id)
+    loaded.push(owner.id)
+    if (owner === worker) {
+      const answer = await opts.onTool('ask_office_agent', { agent_id: peer.id, question: 'Есть уточнение?' })
+      assert.match(answer, /Ответ коллеги/)
+    }
+    return opts.outputSchema ? accepted() : { text: 'Ответ коллеги.' }
+  })
+  const [worker, reviewer] = office.agents
+  worker.shared = true
+  const peer = { ...worker, id: 'peer', name: 'Консультант' }
+  office.agents.push(peer)
+  for (const agent of [worker, peer, reviewer]) {
+    const folder = path.join(project, 'source-' + agent.id)
+    fs.mkdirSync(folder)
+    const definition = path.join(folder, 'SKILL.md')
+    fs.writeFileSync(definition, '---\nname: worker-skill\ndescription: Проверка\n---\nSKILL-' + agent.id)
+    fs.writeFileSync(path.join(folder, 'guide.txt'), agent.id)
+    const { id } = store.importSkill(definition)
+    store.setSkillEnabled(office.id, id, true)
+    store.saveAgent(office.id, { ...agent, skillIds: [id] })
+  }
+  const task = card()
+  await scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  assert.deepEqual(loaded, [worker.id, peer.id, reviewer.id])
+  assert.equal(task.outputs.length, 0)
+})
+
+test('a locked scratch directory never changes the actual result and is pruned before the next run', async t => {
+  const { card, scheduler, calls } = fixture(t)
+  const task = card()
+  const warning = t.mock.method(console, 'warn', () => {})
+  const remove = t.mock.method(fs.promises, 'rm', async () => {
+    throw Object.assign(new Error('locked'), { code: 'EPERM' })
+  })
+  await scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  assert.ok(warning.mock.callCount() > 0)
+  assert.ok(fs.existsSync(calls[0].cwd))
+  remove.mock.restore()
+  await scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  assert.equal(fs.existsSync(calls[0].cwd), false)
+})
+
+const proposal = supplement => ({ text: JSON.stringify({
+  outcome: 'complete', summary: 'Подготовлено дополнение.', supplement, files: []
+}) })
+
+function contextCards(f, targetStatus = 'Created') {
+  const target = f.card({ title: 'Меню проекта', description: 'Сохранить исходное описание.', criteria: 'Доступно с клавиатуры.' })
+  target.status = targetStatus
+  const task = f.card({ contextTarget: target.cardId, tags: [], title: 'Подготовить контекст', description: 'Учтите горячие клавиши.' })
+  assert.equal(task.contextTarget, target.cardId)
+  assert.deepEqual(task.tags, ['Контекст'])
+  return { task, target }
+}
+
+test('a reviewed supplement is appended once to the addressed card, with its existing stage and other fields intact', async t => {
+  const extra = 'Для быстрого открытия меню используйте клавишу F3.'
+  const f = fixture(t, (opts, n) => {
+    assert.equal(opts.writable, false)
+    const payload = JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.equal(payload.cardId, task.cardId)
+    assert.equal(payload.targetCard.cardId, target.cardId)
+    assert.equal(payload.targetCard.status, 'Done')
+    assert.equal(payload.targetCard.criteria, 'Доступно с клавиатуры.')
+    assert.equal(payload.targetCard.description, 'Сохранить исходное описание.')
+    assert.ok(!opts.prompt.includes('UNRELATED-SECRET'))
+    assert.deepEqual(opts.dynamicTools, [])
+    assert.equal(fs.readFileSync(path.join(opts.cwd, payload.materials.find(p => p.endsWith('bindings.txt'))), 'utf8'), 'F3')
+    if (n === 1) {
+      assert.ok(opts.outputSchema.required.includes('supplement'))
+      return proposal(extra)
+    }
+    assert.equal(payload.proposedSupplement, extra)
+    return accepted('Рекомендация подтверждена вложением.')
+  })
+  const { target, task } = contextCards(f, 'Done')
+  const unrelated = f.card({ title: 'UNRELATED-SECRET' })
+  unrelated.status = 'Done'
+  const agent = f.office.agents.find(a => a.role === 'worker' && a.tags.includes('Контекст'))
+  agent.writable = true
+  fs.writeFileSync(path.join(f.project, 'bindings.txt'), 'F3')
+  target.refs = ['bindings.txt']
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  assert.equal(task.contextDraft.supplement, extra)
+  assert.equal(target.description, 'Сохранить исходное описание.')
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  assert.equal(target.description, 'Сохранить исходное описание.')
+  f.scheduler.acceptResult(f.office, task, task.comments.findLast(c => c.result).id)
+  assert.equal(task.status, 'Done')
+  assert.equal(target.status, 'Done')
+  assert.equal(target.description, 'Сохранить исходное описание.\n\n' + extra)
+  assert.equal(target.criteria, 'Доступно с клавиатуры.')
+  assert.equal(target.contextReceipts.length, 1)
+  assert.ok(target.comments.some(c => c.text.includes(task.cardId)))
+  assert.ok(task.comments.some(c => c.text.includes(target.cardId)))
+  assert.ok(task.workerId !== task.reviewerId)
+  task.status = 'To Do'
+  await f.scheduler.tick()
+  assert.equal(f.calls.length, 2)
+  assert.equal(task.status, 'Done')
+  assert.equal(target.contextReceipts.length, 1)
+  assert.equal(target.description.split(extra).length, 2)
+})
+
+test('an in-flight Created to To Do transition or human edit parks the helper without touching the target', async t => {
+  const f = fixture(t, (_opts, n) => {
+    if (n === 1) return proposal('Добавка исполнителя.')
+    target.status = 'To Do'
+    target.description = 'Самостоятельная правка пользователя.'
+    return accepted()
+  })
+  const { target, task } = contextCards(f)
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Created')
+  assert.match(task.blocked, /изменилась/)
+  assert.equal(target.status, 'To Do')
+  assert.equal(target.description, 'Самостоятельная правка пользователя.')
+  assert.equal(target.contextReceipts, undefined)
+})
+
+test('editing a completed context request creates a new reviewed supplement; queue movements alone do not', async t => {
+  const f = fixture(t, (opts, n) => opts.outputSchema.required.includes('supplement') ?
+    proposal(n === 1 ? 'Уточнение про меню.' : 'Уточнение про фокус.') : accepted())
+  const { task, target } = contextCards(f)
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  f.scheduler.acceptResult(f.office, task, task.comments.findLast(c => c.result).id)
+  await f.scheduler.cancelTask(f.office.id, task.id)
+  task.status = 'To Do'
+  f.store.addComment(task, 'Вы', 'Отправлено в To Do.')
+  await f.scheduler.tick()
+  assert.equal(f.calls.length, 2)
+  await f.scheduler.cancelTask(f.office.id, task.id)
+  f.store.saveTask(f.office.id, { ...task, description: 'Уточните правила возврата фокуса.' })
+  task.status = 'To Do'
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(f.calls.length, 4)
+  f.scheduler.acceptResult(f.office, task, task.comments.findLast(c => c.result).id)
+  assert.equal(task.status, 'Done')
+  assert.equal(target.description, 'Сохранить исходное описание.\n\nУточнение про меню.\n\nУточнение про фокус.')
+  assert.equal(target.contextReceipts.length, 2)
+})
+
+test('needs_input and invalid cross-office or self references cannot edit descriptions', async t => {
+  const f = fixture(t, () => ({ text: JSON.stringify({ outcome: 'needs_input', summary: 'Какую клавишу использовать?', files: [], supplement: '' }) }))
+  const { task, target } = contextCards(f)
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Clarification')
+  const { questions } = task.comments.find(c => c.id === task.clarification.commentId)
+  assert.equal(questions[0].text, 'Какую клавишу использовать?')
+  await assert.rejects(f.scheduler.cancelTask(f.office.id, task.id), /все вопросы/)
+  f.store.answerClarification(task, questions[0].id, 'Escape')
+  assert.equal(task.status, 'To Do')
+  const other = f.store.office(f.store.createOffice('Соседний').id)
+  const foreign = f.card({}, other)
+  foreign.status = 'Done'
+  for (const invalid of [foreign, task]) {
+    task.contextTarget = invalid.cardId
+    task.contextTargetId = invalid.id
+    task.status = 'To Do'
+    await f.scheduler.tick()
+    assert.equal(task.status, 'Created')
+  }
+  assert.equal(target.description, 'Сохранить исходное описание.')
+  assert.equal(f.calls.length, 1)
+})
+
+test('clarification answers survive restart and resume the worker only after the final answer', async t => {
+  const detailedOption = 'PNG со следующими параметрами:\n' + 'Оставить прозрачный фон и сохранить исходные размеры. '.repeat(7).trim()
+  const request = { outcome: 'needs_input', summary: 'Нужно выбрать параметры.', files: [], questions: [
+    { text: 'Какой формат?', options: ['PNG', 'WebP', 'PNG', detailedOption.replace('\n', '\r\n')] },
+    { text: 'Какие акценты?', options: [] }
+  ] }
+  const f = fixture(t, () => ({ text: JSON.stringify(request) }))
+  const task = f.card()
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Clarification')
+  const [first, second] = task.comments.find(c => c.id === task.clarification.commentId).questions
+  assert.deepEqual(first.options, ['PNG', 'WebP', detailedOption])
+  assert.throws(() => f.store.answerClarification(task, second.id, 'Фиолетовые'), /Вопрос уже изменился/)
+  f.store.answerClarification(task, first.id, 'PNG')
+  assert.throws(() => f.store.answerClarification(task, first.id, 'WebP'), /Вопрос уже изменился/)
+  assert.throws(() => f.store.sendFeedback(f.office.id, task, 'Переделать'), /текущий вопрос/)
+  assert.equal(task.status, 'Clarification')
+  await f.scheduler.tick()
+  assert.equal(f.calls.length, 1)
+
+  const reopened = new Store(f.store.dataRoot, f.store.localRoot)
+  const restored = reopened.task(f.office.id, task.id)
+  let runs = 0
+  const scheduler = new Scheduler({ store: reopened, bridge: { run: async opts => {
+    runs++
+    assert.match(opts.prompt, /"question":"Какой формат\?","answer":"PNG"/)
+    assert.match(opts.prompt, /"question":"Какие акценты\?","answer":"Фиолетовые"/)
+    return accepted()
+  } } })
+  await scheduler.tick()
+  assert.equal(runs, 0)
+  assert.equal(restored.status, 'Clarification')
+  reopened.answerClarification(restored, second.id, 'Фиолетовые')
+  assert.equal(restored.status, 'To Do')
+  await scheduler.tick()
+  assert.equal(runs, 2)
+  assert.equal(restored.attempts, 1)
+  await scheduler.tick()
+  assert.equal(restored.status, 'Awaiting Approval')
+})
+
+test('a reviewer can resume the same context proposal after clarification', async t => {
+  const f = fixture(t, (_opts, n) => {
+    if (n === 1) return proposal('Выход по Escape.')
+    if (n === 2) return { text: JSON.stringify({ outcome: 'needs_input', summary: 'Закрывать и подменю?', files: [], questions: [] }) }
+    return accepted()
+  })
+  const { task, target } = contextCards(f)
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Clarification')
+  assert.equal(target.description, 'Сохранить исходное описание.')
+  const { questions: [question] } = task.comments.find(c => c.id === task.clarification.commentId)
+  f.store.answerClarification(task, question.id, 'Да')
+  assert.equal(task.status, 'Review / Testing')
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  f.scheduler.acceptResult(f.office, task, task.comments.findLast(c => c.result).id)
+  assert.equal(task.status, 'Done')
+  assert.equal(target.description, 'Сохранить исходное описание.\n\nВыход по Escape.')
+  assert.equal(f.calls.length, 4)
+})
+
+test('unclear answers reopen clarification without starting the worker or changing project files', async t => {
+  const need = (text, options = []) => ({ text: JSON.stringify({ outcome: 'needs_input',
+    summary: 'Нужно уточнение.', questions: [{ text, options }], files: [] }) })
+  const f = fixture(t, (opts, n) => {
+    if (n === 1) return need('Какой результат нужен?', ['Описание', 'Готовая модель'])
+    if (n === 2) {
+      assert.equal(opts.writable, false)
+      assert.equal(opts.allowSubagents, false)
+      assert.match(opts.prompt, /Нужна модель, формат потом/)
+      return need('В каком формате нужна модель?', ['GLB', 'FBX'])
+    }
+    assert.match(opts.prompt, /"question":"В каком формате нужна модель\?","answer":"GLB"/)
+    fs.writeFileSync(path.join(opts.cwd, 'model.md'), 'Готово')
+    return accepted('Результат готов', ['model.md'])
+  })
+  const task = f.card({ kind: 'code', tags: ['Код'] })
+  const current = () => task.comments.find(c => c.id === task.clarification.commentId).questions[0]
+  await f.scheduler.tick()
+  f.store.answerClarification(task, current().id, 'Да хз!')
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Clarification')
+  assert.equal(f.calls.length, 1)
+  assert.equal(task.attempts, 0)
+  assert.equal(current().text, 'Какой результат нужен?')
+  assert.equal(resultVersions(task).length, 0)
+  f.store.answerClarification(task, current().id, 'Нужна модель, формат потом')
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Clarification')
+  assert.equal(current().text, 'В каком формате нужна модель?')
+  assert.equal(task.attempts, 0)
+  assert.equal(fs.existsSync(path.join(f.project, 'model.md')), false)
+  await f.scheduler.tick()
+  assert.equal(f.calls.length, 2)
+  f.store.answerClarification(task, current().id, 'GLB')
+  await f.scheduler.tick()
+  assert.equal(f.calls.length, 3)
+  assert.equal(task.status, 'Review / Testing')
+  assert.equal(task.attempts, 1)
+  assert.equal(fs.existsSync(path.join(f.project, 'model.md')), true)
+})
+
+test('sending feedback keeps a running job intact and queues the next delivery with all messages', async t => {
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const f = fixture(t, (opts, n) => {
+    if (n === 1) {
+      started.resolve()
+      return finish.promise
+    }
+    assert.match(opts.prompt, /Нужна новая обложка/)
+    assert.match(opts.prompt, /Добавь заголовок/)
+    return accepted()
+  })
+  const task = f.card()
+  const running = f.scheduler.tick()
+  await started.promise
+  try {
+    f.store.sendFeedback(f.office.id, task, 'Нужна новая обложка')
+    f.store.sendFeedback(f.office.id, task, 'Добавь заголовок')
+    assert.equal(task.status, 'In Progress')
+    assert.ok(task.activeAgentId)
+  } finally { finish.resolve(accepted()) }
+  await running
+  assert.equal(task.status, 'To Do')
+  assert.equal(task.pendingFeedback, undefined)
+  assert.equal(task.comments.find(c => c.id === task.revisionRequest).text, 'Добавь заголовок')
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  f.store.sendFeedback(f.office.id, task, 'Исправь заголовок')
+  assert.equal(task.status, 'To Do')
+  assert.equal(task.comments.find(c => c.id === task.revisionRequest).text, 'Исправь заголовок')
+})
+
+test('only the revised proposal survives quota pause and restart to be applied after approval', async t => {
+  const f = fixture(t, (_opts, n) => {
+    if (n === 1) return proposal('Старое предложение.')
+    if (n === 2) return rejected()
+    if (n === 3) return proposal('Исправленное предложение.')
+    throw Object.assign(new Error('quota'), { code: 'RATE_LIMIT' })
+  })
+  const { task, target } = contextCards(f)
+  for (let i = 0; i < 4; i++) await f.scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  assert.equal(task.attempts, 2)
+  assert.equal(f.office.paused, true)
+  assert.equal(target.description, 'Сохранить исходное описание.')
+  const reopened = new Store(f.store.dataRoot, f.store.localRoot)
+  const office = reopened.office(f.office.id)
+  const restored = reopened.task(office.id, task.id)
+  assert.equal(restored.contextDraft.supplement, 'Исправленное предложение.')
+  office.paused = false
+  const scheduler = new Scheduler({ store: reopened, bridge: { run: async opts => {
+    assert.match(opts.prompt, /Исправленное предложение/)
+    return accepted()
+  } } })
+  await scheduler.tick()
+  const amended = reopened.task(office.id, target.id)
+  assert.equal(restored.status, 'Awaiting Approval')
+  scheduler.acceptResult(office, restored, restored.comments.findLast(c => c.result).id)
+  assert.equal(amended.description, 'Сохранить исходное описание.\n\nИсправленное предложение.')
+  assert.equal(amended.status, 'Created')
+  assert.equal(restored.status, 'Done')
+})
+
+test('concurrent preparations for the same target cannot append a proposal based on superseded content', async t => {
+  const f = fixture(t, (opts, n) => opts.outputSchema.required.includes('supplement') ? proposal('Уточнение номер ' + n + '.') : accepted())
+  const { target, task } = contextCards(f)
+  const another = f.card({ contextTarget: target.cardId, title: 'Вторая подготовка', tags: [] })
+  const specialist = f.office.agents.find(a => a.role === 'worker' && a.tags.includes('Контекст'))
+  f.office.agents.push({ ...specialist, id: 'second-specialist', name: 'Второй специалист' })
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Review / Testing')
+  assert.equal(another.status, 'Review / Testing')
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(task.status, 'Awaiting Approval')
+  assert.equal(another.status, 'Awaiting Approval')
+  f.scheduler.acceptResult(f.office, task, task.comments.findLast(c => c.result).id)
+  assert.throws(() => f.scheduler.acceptResult(f.office, another, another.comments.findLast(c => c.result).id), /изменилась/)
+  assert.equal(target.contextReceipts.length, 1)
+})
+
+test('workers and reviewers receive their own profile instructions and selected skills', async t => {
+  const {store,office,scheduler,card}=fixture(t,options=>{
+    const payload=JSON.parse(options.prompt.split('\n\n').at(-1))
+    if (options.outputSchema.required.includes('resultText')) {
+      assert.equal(payload.agentInstructions,'Составьте краткое описание.')
+      assert.match(options.prompt,/Проверьте названия материалов/)
+    } else {
+      assert.equal(payload.agentInstructions,'Сверьте описание с материалами.')
+      assert.doesNotMatch(options.prompt,/Проверьте названия материалов/)
+    }
+    return accepted()
+  })
+  const worker=office.agents.find(agent=>agent.role==='worker' && agent.tags.includes('Текст'))
+  const reviewer=office.agents.find(agent=>agent.role==='reviewer')
+  const {id}=store.saveSkill({name:'Материалы',body:'Проверьте названия материалов.'})
+  store.setSkillEnabled(office.id,id,true)
+  store.saveAgent(office.id,{...worker,instructions:'Составьте краткое описание.',skillIds:[id]})
+  store.saveAgent(office.id,{...reviewer,instructions:'Сверьте описание с материалами.'})
+  const saved=new Store(store.dataRoot,store.localRoot)
+  assert.equal(saved.office(office.id).agents.find(agent=>agent.id===worker.id).instructions,'Составьте краткое описание.')
+  const task=card()
+  await scheduler.tick()
+  await scheduler.tick()
+  assert.equal(task.status,'Awaiting Approval')
+})

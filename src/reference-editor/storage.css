@@ -1,0 +1,790 @@
+.refdiSettings{width:510px;max-width:calc(100vw - 50px);border-radius:6px;padding:18px;background:#383838;color:#ddd;border:1px solid #666}.refdiSettings h3{font-size:16px;margin:0 0 17px}.refdiSettings section{border-top:1px solid #555;padding:12px 0 2px}.refdiSettings h4{font-size:12px;margin:0 0 10px;font-weight:600}.refdiSettings label{font-size:12px}.refdiSettings .libraryPath{display:block;width:100%;box-sizing:border-box;font-size:11px;background:#282828;color:#ccc;border:1px solid #666;border-radius:3px;padding:6px 8px;margin:7px 0;cursor:text}.settingsButtons{display:flex;gap:7px;flex-wrap:wrap}.settingsButtons .btn{font-size:11px;padding:5px 9px}.refdiSettings p{font-size:11px;line-height:1.6;color:#aaa;margin:10px 0}.refdiSettings .bridgeCheckbox{display:flex;align-items:center;gap:6px}.bridgeCheckbox input{accent-color:#7999b4}.refdiSettings .settingsMessage{color:#b9d0e3;min-height:18px}.refdiSettings .dialogActions{margin-top:10px}
+.refdiSettings .bridgeCheckbox{justify-content:flex-start;white-space:nowrap;min-height:22px}.refdiSettings .bridgeCheckbox input{width:14px;min-width:14px;height:14px;margin:0;padding:0;flex:0 0 14px}
+
+body.minion-embedded { margin-top:0; height:100vh }
+body.minion-embedded .windowBar { display:none }
+
+body.minion-embedded {
+  color-scheme:dark;
+  --hub-chrome:#1d232d;
+  --hub-panel:#262d3a;
+  --hub-line:#394355;
+  --hub-text:#e8eef9;
+  --hub-muted:#a8b7cd;
+  --hub-active:#344969;
+  --hub-accent:#8db3ff;
+  --hub-input:#12151b;
+  --hub-control:#414b5c;
+  --hub-primary:#3864dc;
+  color:var(--hub-text);
+  background:var(--hub-chrome);
+  scrollbar-color:var(--hub-line) transparent;
+}
+body.minion-embedded.minion-light {
+  color-scheme:light;
+  --hub-chrome:#edf0f5;
+  --hub-panel:#f7f9fd;
+  --hub-line:#c5cfdf;
+  --hub-text:#263846;
+  --hub-muted:#4d6279;
+  --hub-active:#d5e4fa;
+  --hub-accent:#305f9e;
+  --hub-input:#fffefa;
+  --hub-control:#c5cfdf;
+  --hub-primary:#a7472a;
+}
+body.minion-embedded :is(.documentTabs,.appMenu,.editorOptions,.toolColumn,.inspector,.detailPanel,.detailTabs,.statusBar,.layerOpacity,.layerTrashBar,.layerTools,.libraryNav) {
+  background:var(--hub-panel);
+  border-color:var(--hub-line);
+  color:var(--hub-text);
+}
+body.minion-embedded :is(.documentTabs,.appMenu,.detailTabs,.toolColumn) button { color:var(--hub-text) }
+body.minion-embedded :is(.documentTab,.homeTab,.detailTabs button,.layerRow,.layerRow.folderRow) { border-color:var(--hub-line) }
+body.minion-embedded :is(.documentTab.active,.detailTabs button.active,.layerRow.active,.historyEntry.active) {
+  background:var(--hub-active);
+  color:var(--hub-text);
+}
+body.minion-embedded .documentTab.active { box-shadow:inset 0 -2px var(--hub-accent) }
+body.minion-embedded :is(.toolColumn .tool:hover,.appMenu button:hover,.detailTabs button:hover,.layerRow:hover,.layerTrashBar button:hover) {
+  background:var(--hub-active);
+}
+body.minion-embedded :is(.layerRow .ln,.propertyType,.statusBar #statusMessage) { color:var(--hub-text) }
+body.minion-embedded :is(.propertyBody p,.propertyBody small,.layerOpacity label,.layerRow button,.propertyField>span) { color:var(--hub-muted) }
+body.minion-embedded :is(.dockToggleButton,.zoomChoice,.layerOpacity input[type=number],.propertyField input,.propertyField select) {
+  background:var(--hub-chrome);
+  color:var(--hub-text);
+  border-color:var(--hub-line);
+}
+body.minion-embedded:not(.homeView) .inspector { margin:0; border-inline-start:1px solid var(--hub-line) }
+body.minion-embedded .inspector:not(:has(.layerRow.active)) #propertyBody p { display:none }
+
+.minion-editor-fit { display:none }
+body.minion-embedded:not(.homeView) {
+  --hub-board:#171c24;
+  grid-template-rows:30px 30px 34px 0 minmax(0,1fr) 32px;
+}
+body.minion-embedded.minion-light { --hub-board:#eef2f8 }
+body.minion-embedded:not(.homeView) main { grid-template-columns:48px minmax(0,1fr) }
+body.minion-embedded:not(.homeView) .toolColumn { padding:9px 5px; margin:0; border-inline-end:1px solid var(--hub-line); overflow:auto }
+body.minion-embedded .toolColumn .tool { flex-shrink:0; border-radius:5px }
+body.minion-embedded .toolColumn .tool.selected { background:var(--hub-active) !important; box-shadow:inset 0 0 0 1px var(--hub-accent) }
+body.minion-embedded:not(.homeView) .workspace {
+  margin:0;
+  background-image:radial-gradient(color-mix(in srgb,var(--grid-color,var(--hub-muted)) var(--grid-alpha,35%),transparent) 1px,transparent 1px) !important;
+  background-size:20px 20px;
+}
+body.minion-embedded:not(.homeView) .workspace[style*="background-color: rgb(37, 37, 37);"],
+body.minion-embedded:not(.homeView) .workspace[style*="background-color: rgb(32, 35, 41);"] { background-color:var(--board-chosen-bg,var(--hub-board)) !important }
+body.minion-embedded:not(.homeView) .card .cardName {
+  display:block !important;
+  top:auto;
+  bottom:100%;
+  padding:0 0 6px;
+  color:var(--hub-text);
+  pointer-events:none;
+}
+body.minion-embedded:not(.homeView) .layerRow { border-radius:5px }
+body.minion-embedded:not(.homeView) .statusBar { padding:0 10px; gap:12px }
+body.minion-embedded:not(.homeView) .zoomControls { display:flex; align-items:center; gap:3px }
+body.minion-embedded:not(.homeView) .zoomControls :is(#zoomOut,#zoomIn,.minion-editor-fit) {
+  display:inline-grid;
+  place-items:center;
+  min-width:26px;
+  height:24px;
+  border:1px solid var(--hub-line);
+  background:var(--hub-chrome);
+  color:var(--hub-text);
+}
+body.minion-embedded:not(.homeView) .minion-editor-fit { padding:0 8px }
+body.minion-embedded:not(.homeView) .zoomControls :is(#zoomOut,#zoomIn,.minion-editor-fit):hover { background:var(--hub-active) }
+
+body.minion-embedded:not(.homeView) :is(.inspectTitle,.layerFooter) {
+  background:var(--hub-panel);
+  border-color:var(--hub-line);
+  color:var(--hub-text);
+}
+body.minion-embedded:not(.homeView) .layerRow.active { box-shadow:inset 2px 0 var(--hub-accent) }
+body.minion-embedded .libraryContent { background:var(--hub-board,#171c24); color:var(--hub-text) }
+body.minion-embedded.minion-light .libraryContent { --hub-board:#eef2f8 }
+body.minion-embedded .libraryHeader { flex-wrap:wrap }
+body.minion-embedded .projectCard { background:var(--hub-panel); border-color:var(--hub-line); color:var(--hub-text) }
+body.minion-embedded .projectCard button:not(.previewOpen) { color:var(--hub-text) }
+body.minion-embedded .libraryNavItem.active { background:var(--hub-active); color:var(--hub-text) }
+body.minion-embedded .refdiSettings select { width:100%; padding:7px }
+body.minion-embedded .libraryHeader .libraryOpen {
+  display:inline-flex;
+  margin-left:0;
+  padding:6px 9px;
+  background:var(--hub-panel);
+  border:1px solid var(--hub-line);
+  color:var(--hub-text);
+}
+body.minion-embedded .libraryNav { padding-top:12px }
+body.minion-embedded :is(.navSearch,.mainSearch,#projectSort) {
+  background:var(--hub-chrome); border-color:var(--hub-line); color:var(--hub-text)
+}
+
+body.minion-embedded .appMenu {
+  grid-row:1; grid-column:1/-1; min-width:0; min-height:30px; display:flex;
+  align-items:stretch; justify-content:flex-start; gap:1px; padding:0 4px 0 0;
+}
+body.minion-embedded .appMenu > button {
+  display:grid; place-items:center; width:auto; padding:0 10px; flex-shrink:0; border-radius:0;
+}
+body.minion-embedded .appMenu > .editorHome { width:40px; padding:0; border-inline-end:1px solid var(--hub-line) }
+body.minion-embedded .editorHome svg { width:16px; height:16px }
+body.minion-embedded.homeView .editorHome { background:var(--hub-active) }
+body.minion-embedded .documentTabs {
+  grid-row:2; grid-column:1/-1; min-width:0; min-height:0; height:30px;
+  padding:0; margin:0; overflow-x:auto; overflow-y:hidden; scrollbar-width:none;
+}
+body.minion-embedded .documentTabs :is(.tabAdd,.tabClose) { background:transparent; color:var(--hub-muted) }
+body.minion-embedded .documentTabs :is(.tabAdd,.tabClose):hover { background:var(--hub-active); color:var(--hub-text) }
+body.minion-embedded .appMenuPopup { background:var(--hub-panel); border-color:var(--hub-line); border-radius:7px; max-height:calc(100vh - 8px); overflow:auto }
+body.minion-embedded .appMenuPopup button { color:var(--hub-text) }
+body.minion-embedded .appMenuPopup button:hover { background:var(--hub-active) }
+body.minion-embedded .appMenuPopup small { color:var(--hub-muted) }
+body.minion-embedded.homeView { grid-template-rows:30px 30px minmax(0,1fr) 0 }
+body.minion-embedded.homeView #library { grid-row:3 }
+body.minion-embedded.homeView .statusBar { grid-row:4; overflow:hidden }
+body.minion-embedded.homeView:has(#statusMessage[data-save-error=true]) { grid-template-rows:30px 30px minmax(0,1fr) 26px }
+body.minion-embedded .dockToggleButton,
+body.minion-embedded #statusMessage:not([data-save-error=true]) { display:none }
+
+body.minion-embedded :is(.editorOptions input,.editorOptions select,.editorOptions button:not(.tool),.historyActions button,dialog input,dialog select,dialog .dialogActions .btn) {
+  background:var(--hub-input); border-color:var(--hub-control); color:var(--hub-text);
+}
+body.minion-embedded :is(.editorOptions input[type=color],.editorOptions .textColorControl input[type=color]) {
+  background:var(--hub-input) !important; border-color:var(--hub-control) !important;
+}
+body.minion-embedded :is(.historyActions button,.editorOptions button):not(:disabled):hover { background:var(--hub-active) }
+body.minion-embedded .historyActions { background:var(--hub-panel); border-color:var(--hub-line) }
+body.minion-embedded .historyEntry { color:var(--hub-text); border-color:var(--hub-line) }
+body.minion-embedded dialog { background:var(--hub-chrome); color:var(--hub-text); border-color:var(--hub-line); border-radius:11px }
+body.minion-embedded :is(#libraryCreate,dialog .dialogActions .btn.primary) { background:var(--hub-primary); border-color:var(--hub-primary); color:white }
+body.minion-embedded :is(#libraryCreate,dialog .dialogActions .btn.primary):hover { filter:brightness(1.1) }
+body.minion-embedded dialog input:focus { outline:1px solid var(--hub-accent); outline-offset:0 }
+
+body.minion-embedded:not(.homeView) .inspector:not([hidden]) {
+  display:grid; grid-template-columns:27px minmax(0,1fr); min-height:0;
+}
+body.minion-embedded:not(.homeView):has(.referenceDockEmpty) { grid-template-columns:minmax(0,1fr) }
+body.minion-embedded .referenceDockEmpty { display:none !important }
+body.minion-embedded .referenceDockStack { display:grid; min-height:0; min-width:0; align-content:start }
+body.minion-embedded .referencePanelRail {
+  display:flex; flex-direction:column; align-items:center; gap:4px; padding:4px 0;
+  background:var(--hub-chrome); border-inline-end:1px solid var(--hub-line);
+}
+body.minion-embedded .referencePanelRail button {
+  display:grid; place-items:center; color:var(--hub-muted); background:transparent;
+  width:23px; height:24px; padding:0; border-radius:4px;
+}
+body.minion-embedded .referencePanelRail button:is(:hover,:focus-visible) { background:var(--hub-active); color:var(--hub-text) }
+body.minion-embedded .referencePanelRail svg { width:14px; height:14px }
+body.minion-embedded :is(.referencePanelGroup,.referencePanel,.referenceLayersBody) {
+  display:flex; flex-direction:column; min-height:0; min-width:0; overflow:hidden;
+  background:var(--hub-panel); color:var(--hub-text);
+}
+body.minion-embedded :is(.referencePanel,.referenceLayersBody) { flex:1 }
+body.minion-embedded .referencePanel[hidden] { display:none }
+body.minion-embedded .referencePanelHeader {
+  display:flex; flex:0 0 27px; align-items:center; justify-content:flex-start; gap:2px;
+  margin:0; padding:0 4px; min-width:0; border-bottom:1px solid var(--hub-line);
+  background:var(--hub-chrome); color:var(--hub-text); cursor:grab; touch-action:none; user-select:none;
+}
+body.minion-embedded .referencePanelHeader > button {
+  display:grid; place-items:center; flex:0 0 22px; padding:0; width:22px; height:23px;
+  color:var(--hub-muted); background:transparent; border:0;
+}
+body.minion-embedded .referencePanelHeader button:hover { color:var(--hub-text); background:var(--hub-active) }
+body.minion-embedded .referencePanelHeader button svg { width:14px; height:14px }
+body.minion-embedded .referencePanelTabs {
+  display:flex; align-self:stretch; flex:1; min-width:0; overflow-x:auto; scrollbar-width:none;
+}
+body.minion-embedded .referencePanelTabs button {
+  flex-shrink:0; color:var(--hub-muted); background:transparent; padding:0 6px;
+  font-size:11px; white-space:nowrap; border-radius:4px 4px 0 0;
+}
+body.minion-embedded .referencePanelTabs button[aria-selected=true] {
+  color:var(--hub-text); background:var(--hub-panel); box-shadow:inset 0 -2px var(--hub-accent);
+}
+body.minion-embedded .referencePanel .layers { flex:1 1 auto; min-height:0; overflow:auto }
+body.minion-embedded .referencePanelFloating {
+  position:fixed; min-width:210px; min-height:100px; max-width:calc(100vw - 8px); max-height:calc(100vh - 100px);
+  border:1px solid var(--hub-control); border-radius:7px; box-shadow:0 6px 24px #0006;
+}
+body.minion-embedded.homeView .referencePanelFloating { display:none }
+.referencePanelResize { display:none }
+body.minion-embedded .referencePanelFloating .referencePanelResize {
+  display:block; position:absolute; inset:auto 0 0 auto; width:12px; height:12px;
+  cursor:nwse-resize; touch-action:none; background:linear-gradient(135deg,transparent 52%,var(--hub-control) 53%,transparent 61%,transparent 73%,var(--hub-control) 74%,transparent 82%);
+}
+body.minion-embedded .dockSplit {
+  display:grid; place-items:center; background:var(--hub-chrome); cursor:ns-resize; touch-action:none;
+}
+body.minion-embedded .dockSplit::after { content:''; width:28px; height:2px; background:var(--hub-control); border-radius:2px }
+body.minion-embedded .dockSplit:is(:hover,:focus-visible) { background:var(--hub-active) }
+body.minion-embedded .dockSplit:is(:hover,:focus-visible)::after { background:var(--hub-accent) }
+body.minion-embedded .referencePanelGroup[data-drop=tabs] .referencePanelHeader { box-shadow:inset 0 0 0 1px var(--hub-accent) }
+body.minion-embedded .referencePanelGroup[data-drop=before] { box-shadow:inset 0 2px var(--hub-accent) }
+body.minion-embedded .referencePanelGroup[data-drop=after] { box-shadow:inset 0 -2px var(--hub-accent) }
+
+body.minion-embedded :is(.paletteActions,.paletteDestination,.paletteRecent) { border-color:var(--hub-line) }
+body.minion-embedded :is(.paletteBody h3,.paletteEmpty,.paletteDestination label,.paletteGroupHeader button) { color:var(--hub-text) }
+body.minion-embedded :is(.paletteStamp,.paletteDestination select,.panelColorFields input) {
+  background:var(--hub-input); color:var(--hub-text); border:1px solid var(--hub-control); border-radius:4px;
+}
+body.minion-embedded :is(.paletteActions button,.paletteGroupHeader button):not(:disabled):hover { background:var(--hub-active) }
+body.minion-embedded .paletteActions button:not(.btn) { color:var(--hub-text) }
+body.minion-embedded .panelColorPicker { margin-bottom:8px }
+body.minion-embedded .panelColorPlane { display:grid; grid-template-columns:minmax(0,1fr) 16px; gap:7px; height:clamp(85px,14vh,145px) }
+body.minion-embedded .panelColorPlane .colorSV { height:100%; min-height:0; border-color:var(--hub-control) }
+body.minion-embedded .panelHue {
+  appearance:none; writing-mode:vertical-lr; direction:rtl; margin:0; width:16px; height:100%; touch-action:none;
+  border-radius:4px; background:linear-gradient(to top,red,yellow,lime,cyan,blue,magenta,red);
+}
+body.minion-embedded .panelHue::-webkit-slider-thumb {
+  appearance:none; width:16px; height:5px; border:1px solid white; box-shadow:0 0 0 1px #20252f; border-radius:2px; background:transparent;
+}
+body.minion-embedded .panelColorFields { display:grid; grid-template-columns:1.55fr repeat(3,minmax(0,1fr)); gap:5px; margin-top:7px }
+body.minion-embedded .panelColorFields label { display:grid; gap:2px; min-width:0; font-size:10px; color:var(--hub-muted) }
+body.minion-embedded .panelColorFields input { width:100%; min-width:0; height:23px; padding:0 3px; font-size:11px }
+
+body.minion-embedded:not(.homeView):not(.layersCollapsed):has(.referenceDockCollapsed):not(:has(.referenceDockEmpty)) {
+  grid-template-columns:minmax(0,1fr) 35px;
+}
+body.minion-embedded:not(.homeView) .referenceDockCollapsed:not([hidden]) {
+  grid-template-columns:minmax(0,1fr);
+}
+body.minion-embedded .referenceDockCollapsed .referenceDockStack { display:none }
+body.minion-embedded .referenceDockCollapse {
+  margin-bottom:3px; border-bottom:1px solid var(--hub-line);
+}
+body.minion-embedded .referenceDockCollapse[aria-expanded=true] svg { transform:rotate(180deg) }
+body.minion-embedded .dockSplit { background:var(--hub-chrome); border-block-start:1px solid var(--hub-line) }
+body.minion-embedded .dockSplit::after { display:none }
+body.minion-embedded .dockDivider { cursor:ew-resize }
+
+body.minion-embedded .historyBody { display:flex; flex-direction:column; overflow:hidden; padding:0; }
+body.minion-embedded .historyBoard {
+  display:flex; align-items:center; flex-shrink:0; gap:8px; padding:6px 9px;
+  border-bottom:1px solid var(--hub-line); min-width:0;
+}
+.historyBoard strong { white-space:nowrap; min-width:0; overflow:hidden; text-overflow:ellipsis; font-weight:600 }
+#historyBoardIcon { display:grid; place-items:center; width:24px; height:23px; background:var(--hub-chrome); border-radius:3px; }
+#historyBoardIcon svg { width:15px; height:15px; color:var(--hub-muted); }
+body.minion-embedded #historyList { position:relative; flex:1; min-height:0; overflow:auto; padding:3px 5px }
+body.minion-embedded .historyEntry { display:flex; align-items:center; justify-content:flex-start; gap:7px; padding:4px 6px }
+.historyEntry svg { flex:none; width:13px; height:13px; color:var(--hub-muted) }
+.historyEntry span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+body.minion-embedded .historyActions { justify-content:flex-end; flex-shrink:0; border-block-start:1px solid var(--hub-line) }
+body.minion-embedded .historyActions button { flex:0 0 25px; width:25px; padding:1px 3px; font-size:16px }
+body.minion-embedded .historyActions button:disabled { opacity:.45 }
+
+.boardQuick {
+  position:absolute; z-index:10; left:calc(50% + 24px); bottom:14px;
+  transform:translateX(-50%); display:flex; flex-direction:column; align-items:center; gap:7px;
+  max-width:calc(100% - 56px); pointer-events:none;
+}
+.boardQuickBar,.boardQuickMenu {
+  display:flex; align-items:center; gap:3px; padding:4px; pointer-events:auto;
+  background:var(--hub-chrome); border:1px solid var(--hub-control);
+  border-radius:10px; box-shadow:0 3px 12px #0004; max-width:100%;
+}
+.boardQuickMenu { position:absolute; bottom:calc(100% + 7px); width:max-content; flex-wrap:wrap; justify-content:center }
+.boardQuickMenu[hidden] { display:none }
+:is(.boardQuickBar,.boardQuickMenu) button {
+  display:grid; place-items:center; flex-shrink:0; width:32px; height:31px; padding:0;
+  border-radius:6px; color:var(--hub-text); background:transparent; border:0;
+}
+.boardQuick button svg { width:18px; height:18px }
+.boardQuick button:hover,.boardQuickMenu button:hover,.boardQuick button[aria-expanded=true] { background:var(--hub-active) }
+.boardQuickBar button[aria-pressed=true] { background:var(--hub-primary); color:white }
+.boardQuickMenu button.boardQuickColor { width:23px; height:27px }
+.boardQuickColor::after {
+  content:''; display:block; width:15px; height:15px; border-radius:50%;
+  background:var(--quick-color); border:1px solid var(--hub-control);
+}
+.boardQuickReaction { font-size:18px }
+.boardQuickBar button[data-quick=sticky] svg { color:#eabf62 }
+body.homeView .boardQuick { display:none }
+.workspace.quickPlacement,.workspace.quickPlacement .board,.workspace.quickPlacement [data-id] { cursor:crosshair !important }
+.note.boardSticky {
+  box-sizing:border-box; padding:13px; border-radius:3px; white-space:pre-wrap; overflow-wrap:anywhere;
+  border:0; box-shadow:0 3px 10px #0003;
+}
+.note.boardSticky:empty:not(.editing)::before { content:'Заметка'; opacity:1 }
+.note.boardSticker { background:transparent; border:0; padding:0 }
+.quickShapeGhost { position:absolute; pointer-events:none; border:1px dashed var(--hub-accent); background:color-mix(in srgb,var(--hub-accent) 12%,transparent) }
+
+body.minion-embedded:not(.homeView) .inspector:not([hidden]):not(.referenceDockCollapsed) { grid-template-columns:minmax(0,1fr) }
+body.minion-embedded .referencePanelRail { position:relative; z-index:3 }
+body.minion-embedded .inspector:not(.referenceDockCollapsed) .referencePanelRail {
+  position:absolute; inset:0 0 auto auto; border:0; padding:1px; background:transparent;
+}
+body.minion-embedded .inspector:not(.referenceDockCollapsed) .referencePanelRail [data-panel-shortcut] { display:none }
+body.minion-embedded .inspector:not(.referenceDockCollapsed) .referenceDockStack > .referencePanelGroup:first-child .referencePanelHeader { padding-inline-end:27px }
+.boardQuickMenu { max-width:min(480px,calc(100vw - 66px)) }
+.note.boardSticker,.note.boardSticker.sel,.note.boardSticker:hover { background:transparent!important; border:0; box-shadow:none; padding:0 }
+.boardConnector,.boardConnector.sel { background:transparent!important; outline:none!important; box-shadow:none!important; pointer-events:none }
+.boardConnector { min-width:1px; min-height:1px }
+.boardConnector .resize { display:none!important }
+.boardConnector .connectorHit,.boardConnector .connectorStroke { pointer-events:stroke; cursor:move; touch-action:none }
+.boardConnector.connectorEditing { visibility:hidden }
+.boardConnector.connectorEditing path { pointer-events:none }
+.connectorPort {
+  position:absolute; z-index:12; display:grid; width:15px; height:15px; place-items:center;
+  transform:translate(-50%,-50%); padding:0; background:transparent; border:0; cursor:crosshair; touch-action:none;
+}
+.connectorPort::after { content:''; width:7px; height:7px; border-radius:50%; background:var(--hub-accent); border:1px solid var(--hub-input) }
+.connectorPort[data-port=bend] { cursor:move }
+.connectorPort[data-port=bend]::after { border-radius:1px; transform:rotate(45deg) }
+.connectorPort[data-port=add]:hover::after { width:10px; height:10px }
+.connectorSnap { fill:var(--hub-accent); stroke:var(--hub-input); stroke-width:2; vector-effect:non-scaling-stroke }
+.connectorOptions {
+  position:absolute; z-index:13; display:flex; align-items:center; flex-wrap:wrap; gap:6px;
+  width:max-content; max-width:calc(100% - 16px); box-sizing:border-box; padding:5px 7px;
+  background:var(--hub-panel); border:1px solid var(--hub-line); border-radius:8px;
+  box-shadow:0 5px 16px #0005; cursor:default;
+}
+.connectorOptions[hidden],.connectorOptionsDragging { display:none }
+.connectorOptions label { display:flex; align-items:center; gap:4px; color:var(--hub-text) }
+.connectorOptions :is(select,input) {
+  box-sizing:border-box; height:25px; padding:2px 5px; background:var(--hub-input); color:var(--hub-text);
+  border:1px solid var(--hub-line); border-radius:4px;
+}
+.connectorOptions input[type=color] { width:28px; padding:2px }
+.connectorOptions input[type=number] { width:49px }
+.quickConnectorGhost { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; z-index:11 }
+.boardShapeLabel {
+  position:absolute; inset:5px; display:grid; place-items:center; text-align:center;
+  white-space:pre-wrap; overflow-wrap:anywhere; color:#202634; font-size:16px; pointer-events:none;
+}
+.boardShapeLabel:empty::before { content:'Добавить текст'; opacity:.55 }
+.figure:not(.sel) .boardShapeLabel:empty { display:none }
+.boardShapeLabel[contenteditable] { pointer-events:auto; outline:1px solid var(--hub-accent); cursor:text }
+
+.connectorPort { transform:none; margin:-7.5px 0 0 -7.5px }
+.connectorOptions .propertyField { margin:0 }
+.connectorOptions .propertyField>span { display:none }
+.connectorOptions .propertyField select { width:auto }
+.boardShapeLabel { display:flex; align-items:center; justify-content:center; overflow:hidden; overflow-wrap:anywhere; line-height:1.15 }
+.boardShapeLabel:empty::before { content:none }
+.captionTools { position:absolute; top:8px; left:50%; transform:translateX(-50%); z-index:13; display:flex; align-items:center; gap:5px; padding:4px; background:var(--hub-panel); border:1px solid var(--hub-line); border-radius:6px }
+.captionTools[hidden] { display:none }
+.captionTools :is(input,button,select) { height:25px; background:var(--hub-input); color:var(--hub-text); border:1px solid var(--hub-line); border-radius:4px }
+.captionTools input[type=number] { width:50px }
+.captionTools input[type=color] { width:28px }
+.captionTools button[aria-pressed=true] { background:var(--hub-active) }
+main:has(.captionTools:not([hidden])) #textProperties { display:none!important }
+
+.boardSection .boardShapeLabel { inset:auto auto 100% 0; min-width:44px; height:21px; padding:0 5px; background:#d7c6e6; border-radius:4px 4px 0 0; justify-content:flex-start }
+.boardComments { position:absolute; z-index:22; right:8px; top:8px; width:min(265px,85%); max-height:85%; overflow:auto; display:grid; gap:7px; padding:12px; background:var(--hub-panel); color:var(--hub-text); border:1px solid var(--hub-line); border-radius:9px }
+.boardComments[hidden] { display:none }
+.boardComments header { display:flex; align-items:center; justify-content:space-between; font-weight:600 }
+.boardComments :is(textarea,button) { padding:6px; color:var(--hub-text); background:var(--hub-input); border:1px solid var(--hub-line); border-radius:4px }
+.boardComments textarea { min-height:48px; resize:vertical }
+.boardCommentEntry { overflow-wrap:anywhere; text-align:left }
+.placementPreview { position:absolute; pointer-events:none; opacity:.55; font:54px 'Segoe UI Emoji'; z-index:12 }
+.boardQuickMenu[data-group=sticker] { border-radius:50%; width:138px; height:138px; display:block; }
+.boardQuickMenu[data-group=sticker][hidden] { display:none }
+.boardQuickMenu[data-group=sticker] button { position:absolute; top:50%; left:50%; margin:-16px; border-radius:50%; transform:rotate(var(--angle)) translateY(-51px) rotate(calc(-1 * var(--angle))) }
+
+/* Floating board tools use screen pixels at every canvas zoom. */
+.boardQuickBar {height:47px;gap:3px;padding:4px 9px}
+.boardQuickBar button {min-width:35px}
+.boardQuickMenu:not([data-group=sticker]){max-width:min(calc(100vw - 56px),760px);flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}
+.boardQuickMenu[data-group=shape] button:last-child{width:auto;padding-inline:8px;white-space:nowrap}
+.boardQuickMenu[data-group=draw] .rainbow{background:conic-gradient(red,yellow,lime,cyan,blue,magenta,red);width:17px;height:17px;border-radius:50%}
+.boardFormatPopover{position:fixed;z-index:210000;padding:8px;border:1px solid var(--hub-line);border-radius:9px;background:var(--hub-panel);color:var(--hub-text);max-height:calc(100vh - 12px);max-width:95vw;overflow:auto;box-shadow:0 6px 20px #0005}
+.boardFormatPopover button,.captionTools button{height:29px;min-width:29px;padding:3px 7px;border:0;border-radius:5px;background:transparent;color:inherit;cursor:pointer}
+.boardFormatPopover button:hover,.captionTools button:hover,.boardFormatPopover button.on{background:var(--hub-active)}
+.boardFormatPopover .colorGrid{display:grid;grid-template-columns:repeat(11,23px);gap:3px;padding-top:6px}
+.boardFormatPopover .colorGrid button{min-width:0;padding:2px}.boardFormatPopover .modes{display:flex;gap:4px;border-bottom:1px solid var(--hub-line);padding-bottom:5px}
+.boardFormatPopover .dot,.boardFormatPopover .rainbow,.captionTools .dot,.boardQuickMenu .dot{display:inline-block;width:16px;height:16px;border-radius:50%;background:var(--c);border:1px solid #9998;vertical-align:middle}
+.boardFormatPopover .rainbow{background:conic-gradient(red,yellow,lime,cyan,blue,magenta,red)}
+.boardFormatPopover .shapeGrid{display:grid;grid-template-columns:repeat(5,34px);gap:3px}
+.boardFormatPopover .field{box-sizing:border-box;width:100%;background:var(--hub-input);color:var(--hub-text);border:1px solid var(--hub-line);border-radius:4px;padding:6px}
+.boardFormatPopover .choice,.boardFormatPopover>button{display:block;width:100%;text-align:left}
+.boardFormatPopover .advanced{border-top:1px solid var(--hub-line);margin-top:6px;padding-top:6px}
+.boardFormatPopover .advanced label{display:flex;gap:6px;align-items:center;margin:5px 0}
+.boardFormatPopover .advanced input{min-width:0;flex:1}
+.boardFormatPopover .spectrum{height:106px;border-radius:4px;background:linear-gradient(to top,#000,transparent),linear-gradient(to right,#fff,transparent),var(--h);touch-action:none;cursor:crosshair}
+.captionTools button[hidden]{display:none}.captionTools{gap:2px;max-width:calc(100% - 8px);overflow:auto}
+.note.editing:empty:not(.boardSticky)::before{content:'Добавить текст';opacity:.55;pointer-events:none}
+.boardSection .boardShapeLabel{font-size:calc(12px * var(--inverse-board-zoom,1))!important;height:auto}
+
+/* The board camera transforms objects; the formatting bar uses viewport pixels. */
+.captionTools{width:max-content;box-sizing:border-box;flex-wrap:nowrap;align-items:center;gap:2px;padding:4px 6px;border-radius:10px;box-shadow:0 4px 14px #0004}
+.captionTools button{display:inline-flex;align-items:center;justify-content:center;flex:none;height:32px;min-width:32px;padding:0 8px;font:500 13px "Segoe UI",sans-serif;white-space:nowrap}
+.captionTools button[hidden]{display:none}
+.captionTools [data-control=font],.captionTools [data-control=bold],.captionTools [data-control=align]{margin-left:3px;border-left:1px solid var(--hub-line);border-radius:0 5px 5px 0}
+.captionTools [data-control=size]{width:99px;flex:0 0 99px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.boardFormatPopover .fontSample{min-width:145px;font-size:16px;text-align:left;height:34px;font-weight:400}
+.boardFormatPopover .advanced output{min-width:35px;text-align:right;font-variant-numeric:tabular-nums}
+.boardFormatPopover .spectrum{height:126px;position:relative;overflow:hidden;user-select:none}
+.boardFormatPopover .spectrum i{position:absolute;width:10px;height:10px;border:2px solid white;border-radius:50%;box-shadow:0 0 0 1px #222;transform:translate(-50%,-50%);pointer-events:none}
+.boardFormatPopover .hueSlider{appearance:none;background:linear-gradient(to right,red,#ff0,#0f0,#0ff,#00f,#f0f,red);height:8px;border-radius:10px}
+.boardFormatPopover .hueSlider::-webkit-slider-thumb{appearance:none;width:14px;height:14px;border-radius:50%;background:white;border:2px solid #343d4c}
+.note.boardSticky{padding-bottom:30px}
+.note.boardSticky::after{color:var(--author-color);content:attr(data-author);position:absolute;left:13px;right:13px;bottom:9px;font:11px/14px "Segoe UI",sans-serif;text-align:left;text-decoration:none;opacity:1;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.captionTools [data-control=color] b{border-bottom:2px solid var(--ink);line-height:16px}
+.captionTools [data-control=strike] s{font:14px/1 'Segoe UI',sans-serif}
+
+.boardFormatPopover:has(.colorGrid){box-sizing:border-box;width:250px;padding:5px;max-width:calc(100vw - 10px)}
+.boardFormatPopover .colorGrid{grid-template-columns:repeat(11,minmax(0,1fr));gap:1px;padding-top:3px}
+.boardFormatPopover .colorGrid button{height:21px}
+.boardFormatPopover .modes{gap:2px;padding-bottom:4px}
+.boardFormatPopover .modes button{height:24px;padding:2px 5px}
+.boardFormatPopover .advanced{display:grid;grid-template-columns:66px minmax(0,1fr);align-items:center;gap:2px 6px;padding-top:6px;margin-top:4px}
+.boardFormatPopover .advanced .spectrum{grid-row:1 / span 3;height:66px}
+.boardFormatPopover .advanced label{min-width:0;margin:0;font-size:10px;gap:3px}
+.boardFormatPopover .advanced label:nth-of-type(2){flex-wrap:wrap}
+.boardFormatPopover .advanced label:nth-of-type(2) input{order:2;flex-basis:100%}
+.boardFormatPopover .advanced output{min-width:0;margin-left:auto}
+.boardFormatPopover .advanced .field{padding:3px 4px;width:66px}
+.boardFormatPopover .advanced button{height:22px;min-width:22px;padding:1px}
+
+.boardQuickMenu[data-group=sticky] button[aria-pressed=true]{background:transparent}
+.boardQuickMenu[data-group=sticky] button[aria-pressed=true]::after{outline:2px solid var(--hub-accent);outline-offset:2px}
+.stickyCustomColor::after{content:'';width:16px;height:16px;border-radius:50%;background:conic-gradient(red,yellow,lime,cyan,blue,magenta,red)}
+.stickyCustomColor[aria-pressed=true]::after{background:var(--custom-paper)}
+.note.boardSticky,.stickyPreview{background-image:linear-gradient(135deg,#0002 0%,#ffffff80 50%,#0004 51%,transparent 55%);background-repeat:no-repeat;background-size:15px 15px;background-position:bottom right;clip-path:polygon(0 0,100% 0,100% calc(100% - 15px),calc(100% - 15px) 100%,0 100%);border-radius:2px;box-shadow:inset 0 2px 0 #ffffff35,inset 0 -2px 2px #0001}
+.note.boardSticky.sel{outline-offset:-1px}
+.stickyResizeGrip{position:absolute;z-index:14;width:16px;height:16px;padding:0;border:0;background:transparent;transform:translate(-50%,-50%) scale(var(--inverse-board-zoom,1));cursor:nwse-resize;touch-action:none}
+.stickyResizeGrip::after{content:'';display:block;width:7px;height:7px;margin:auto;background:white;border:1px solid var(--hub-accent);border-radius:2px}
+
+.boardQuickBar{height:auto;box-sizing:border-box;max-width:100%;padding:5px;gap:2px;border-radius:12px;overflow-x:auto;scrollbar-width:thin}
+.boardQuickBar button[data-quick]{display:inline-flex;align-items:center;justify-content:center;gap:6px;width:auto;height:34px;padding:0 8px;white-space:nowrap;border:0;margin:0}
+.boardQuickBar [data-quick=sticky] svg{fill:var(--paper,#fae38d);stroke:#775f2d}
+.boardQuickMenu[data-group=draw]{justify-content:flex-start;box-sizing:border-box}
+.boardQuickMenu[data-group=draw] [data-brush]{display:flex;align-items:center;justify-content:center;gap:4px;width:auto;padding:0 6px}
+.boardQuickMenu[data-group=draw] [aria-pressed=true]{background:var(--hub-active)}
+.quickThickness{display:grid;grid-template-columns:1fr auto;align-items:center;gap:1px 5px;min-width:88px;padding:0 8px;border-inline:1px solid var(--hub-line);font:11px 'Segoe UI',sans-serif}
+.quickThickness input{width:100%;min-width:0;height:12px;grid-column:1 / -1;grid-row:2;margin:0;accent-color:var(--hub-accent)}
+.quickThickness output{grid-row:1;grid-column:2;font-variant-numeric:tabular-nums}
+.boardQuickMenu[data-group=sticky] button[aria-pressed=true]::after{content:'✓';display:grid;place-items:center;color:#182136;font:bold 12px/1 'Segoe UI',sans-serif;outline:none}
+.note.boardSticky,.stickyPreview{background-position:top right;background-image:linear-gradient(45deg,#0002,#ffffffa8 49%,#0003 50%,transparent 54%);clip-path:polygon(0 0,calc(100% - 15px) 0,100% 15px,100% 100%,0 100%)}
+.stickyResizeGrip{transform:translate(-100%,-100%) scale(var(--inverse-board-zoom,1));transform-origin:bottom right}
+.stickyResizeGrip::after{width:12px;height:12px;border:0;border-radius:0;background:repeating-linear-gradient(135deg,transparent 0 2px,#566174 2px 3.5px);clip-path:polygon(100% 0,100% 100%,0 100%)}
+
+.boardFormatPopover .advanced label[hidden]{display:none}
+.compactInputColor .advanced .spectrum{grid-row:1 / span 2}
+.boardQuickMenu[data-group=draw] [data-brush]{width:30px;padding:0}
+
+.boardQuickBar button[data-quick]{width:35px;border-radius:6px}
+.boardQuickBar button[data-quick][aria-pressed=true],.boardQuickMenu[data-group=shape] button.on,.boardQuickMenu[data-group=sticker] button[aria-pressed=true]{background:var(--hub-primary);color:white}
+
+body.minion-embedded:not(.homeView){grid-template-rows:30px 30px 0 0 minmax(0,1fr) 32px}
+body.minion-embedded:not(.homeView) main{grid-template-columns:minmax(0,1fr)}
+body.minion-embedded:not(.homeView) .workspace{grid-column:1}
+body.minion-embedded:not(.homeView) :is(.toolColumn,.editorOptions){display:none}
+body.minion-embedded .boardQuick{left:50%;max-width:calc(100% - 12px)}
+
+body.minion-embedded .referencePanelGroup {
+  border:1px solid var(--hub-control); border-radius:12px; box-sizing:border-box;
+}
+body.minion-embedded .referencePanelFloating {
+  min-width:0; min-height:0; max-height:none; box-shadow:0 4px 16px #0005;
+}
+body.minion-embedded .referencePanelFloating[data-edge=right] .referencePanelResize {
+  left:0; right:auto; transform:scaleX(-1); cursor:nesw-resize;
+}
+.workspace:is([data-panel-snap=left],[data-panel-snap=right])::after {
+  content:''; position:absolute; pointer-events:none; z-index:8;
+  top:8px; bottom:8px; width:3px; border-radius:3px; background:var(--hub-accent);
+}
+.workspace[data-panel-snap=left]::after { left:2px }
+.workspace[data-panel-snap=right]::after { right:2px }
+
+body.movingInspectorPanel, body.movingInspectorPanel * { user-select:none !important; cursor:grabbing !important }
+
+body.minion-embedded:not(.homeView) .inspector {
+  border:0; border-radius:12px 0 0 12px; overflow:clip;
+}
+body.minion-embedded .referenceDockStack > .referencePanelGroup,
+body.minion-embedded .referencePanelFloating[data-edge=right] { border-radius:12px 0 0 12px; border-right:0 }
+body.minion-embedded .referencePanelFloating[data-edge=left] { border-radius:0 12px 12px 0; border-left:0 }
+body.minion-embedded:not(.homeView) .referenceDockCollapsed[data-peek] { overflow:visible }
+body.minion-embedded .referenceDockCollapsed[data-peek] .referenceDockStack {
+  position:absolute; inset:0 100% 0 auto; z-index:5; width:min(245px,65vw);
+  display:flex; flex-direction:column;
+}
+body.minion-embedded .referenceDockCollapsed[data-peek] .referenceDockStack > * { display:none }
+body.minion-embedded .referenceDockCollapsed[data-peek=layers] [data-tabs~=layers],
+body.minion-embedded .referenceDockCollapsed[data-peek=history] [data-tabs~=history] {
+  display:flex; flex:1;
+}
+body.minion-embedded .referenceDockCollapsed[data-peek=layers] [data-panel-tab]:not([data-panel-tab=layers]),
+body.minion-embedded .referenceDockCollapsed[data-peek=history] [data-panel-tab]:not([data-panel-tab=history]) { display:none }
+
+/* Let the actual canvas show through the rounded edges of the dock. */
+body.minion-embedded:not(.homeView):not(.layersCollapsed):not(:has(.referenceDockEmpty)) main {
+  grid-column:1 / -1; isolation:isolate;
+}
+body.minion-embedded:not(.homeView) .inspector {
+  background:transparent; border:0; box-shadow:none;
+}
+body.minion-embedded .dockSplit { background:transparent; border:0 }
+body.minion-embedded .referencePanelHeader {
+  height:30px; flex-basis:30px; padding-inline:9px 4px;
+}
+body.minion-embedded .referencePanelTabs { align-items:center; gap:3px }
+body.minion-embedded .referencePanelTabs button {
+  padding:0 7px; height:23px; border-radius:5px; font-size:12px; line-height:23px;
+}
+body.minion-embedded .referencePanelTabs button:only-child {
+  background:transparent; box-shadow:none; padding-inline:2px; font-weight:600;
+}
+body.minion-embedded .referencePanelTabs button:not(:only-child)[aria-selected=true] {
+  background:var(--hub-active); box-shadow:none;
+}
+body.minion-embedded .layerRow:not(.active):not(:hover) { border-bottom-color:transparent }
+
+body.minion-embedded .referencePanelRail [data-panel-shortcut][hidden],
+body.minion-embedded .edgePanelRail { display:none }
+body.minion-embedded .edgeCollapsed > .edgePanelRail {
+  display:flex; flex-direction:column; align-items:center; gap:4px; padding:4px 0;
+  width:32px; flex:none; background:var(--hub-chrome);
+}
+body.minion-embedded .edgePanelRail button {
+  display:grid; place-items:center; width:24px; height:24px; padding:0;
+  background:transparent; color:var(--hub-muted); border-radius:4px;
+}
+body.minion-embedded .edgePanelRail button:hover { background:var(--hub-active) }
+body.minion-embedded .edgePanelRail svg { width:14px; height:14px }
+body.minion-embedded .edgePanelRail [aria-expanded=false] svg { transform:rotate(180deg) }
+body.minion-embedded .edgeCollapsed:not([data-peek]) { width:33px !important; height:auto !important }
+body.minion-embedded .edgeCollapsed:not([data-peek]) > :not(.edgePanelRail),
+body.minion-embedded .edgeCollapsed > .referencePanelResize { display:none }
+body.minion-embedded .edgeCollapsed[data-peek] { padding-left:32px }
+body.minion-embedded .edgeCollapsed[data-peek] .edgePanelRail { position:absolute; inset:0 auto 0 0 }
+body.minion-embedded .edgeCollapsed[data-peek] [data-panel-tab][aria-selected=false] { display:none }
+
+.referenceDragPreview {
+  position:fixed; pointer-events:none; z-index:200011; padding:7px 12px;
+  border:2px solid var(--hub-accent); border-radius:12px; color:var(--hub-text);
+  background:color-mix(in srgb,var(--hub-active) 74%,transparent); font-weight:600;
+}
+body.minion-embedded .referenceDockStack > .referencePanelGroup {
+  justify-self:end; position:relative; width:100%; max-width:100%;
+}
+body.minion-embedded .referenceDockCollapsed[data-peek] .referenceDockStack {
+  bottom:auto; height:var(--peek-height,220px); max-height:100%;
+}
+body.minion-embedded .referencePanelGroup .referencePanelResize {
+  display:block; position:absolute; inset:auto 1px 1px auto; width:19px; height:19px;
+  border-radius:4px; color:var(--hub-muted); touch-action:none; cursor:nwse-resize;
+  background:repeating-linear-gradient(135deg,transparent 0 3px,currentColor 3px 4px);
+  clip-path:polygon(100% 20%,100% 100%,20% 100%);
+}
+body.minion-embedded .referenceDockStack .referencePanelResize { left:1px; right:auto; transform:scaleX(-1); cursor:nesw-resize }
+body.minion-embedded .referencePanelResize:hover { color:var(--hub-accent) }
+body.minion-embedded .referencePanelFloating .layerTrashBar { padding-right:4px }
+body.minion-embedded .edgeCollapsed .referencePanelResize { display:none }
+body.minion-embedded .referencePanelHeader:hover { background:color-mix(in srgb,var(--hub-chrome) 85%,var(--hub-accent)) }
+body.minion-embedded .referencePanelTabs button { cursor:grab }
+
+/* Only the visible controls intercept input over the full-width board. */
+body.minion-embedded:not(.homeView) .inspector { pointer-events:none }
+body.minion-embedded .inspector :is(.referencePanelGroup,.referencePanelRail button,.dockSplit) { pointer-events:auto }
+body.minion-embedded .referenceDockCollapsed .referencePanelRail {
+  align-self:start; border-radius:10px 0 0 10px; pointer-events:auto;
+}
+body.minion-embedded .edgeCollapsed[data-edge=right][data-peek] { padding:0 32px 0 0 }
+body.minion-embedded .edgeCollapsed[data-edge=right] .edgePanelRail { left:auto; right:0 }
+body.minion-embedded [data-edge=right] .edgePanelRail [aria-expanded=false] svg { transform:none }
+body.minion-embedded [data-edge=right] .referencePanelHeader [aria-expanded=true] svg { transform:rotate(180deg) }
+
+body.minion-embedded:not(.homeView) { grid-template-rows:0 44px 0 0 minmax(0,1fr) 32px }
+body.minion-embedded.homeView { grid-template-rows:0 44px minmax(0,1fr) 0 }
+body.minion-embedded.homeView:has(#statusMessage[data-save-error=true]) { grid-template-rows:0 44px minmax(0,1fr) 26px }
+body.minion-embedded .appMenu { display:none }
+body.minion-embedded .documentTabs { height:44px; align-items:center; gap:10px; padding:0 12px; background:var(--hub-chrome); overflow:hidden }
+.documentTabs .boardsHome,.boardTabActions button,.documentTab button:first-child { display:inline-flex; align-items:center; gap:6px }
+.documentTabs .boardsHome { padding:6px 8px; background:transparent; border:0; color:var(--hub-text) }
+.documentTabs .openBoards { display:flex; align-items:flex-end; align-self:stretch; min-width:0; overflow:auto; scrollbar-width:none; gap:3px }
+body.minion-embedded .documentTab { border:1px solid transparent; border-radius:8px 8px 0 0; height:32px; flex-shrink:0; min-width:0 }
+body.minion-embedded .documentTab.active { background:var(--hub-board); border:1px solid var(--hub-control); border-bottom-color:transparent; box-shadow:inset 0 2px var(--hub-accent) }
+.documentTab button:first-child span { overflow:hidden; text-overflow:ellipsis }
+.documentTabs svg { width:15px; height:15px }
+.documentTabs .tabAdd { width:32px; height:32px; flex:none; border:0 }
+.boardTabActions { margin-left:auto; display:flex; align-items:center; gap:6px; flex:none }
+.boardTabActions button { background:transparent; color:var(--hub-text); padding:5px 9px; border:1px solid var(--hub-control); border-radius:7px }
+.boardTabActions .addReference { background:var(--hub-primary); border-color:var(--hub-primary); color:white }
+body:not(.canAttachReference) .attachReference { display:none }
+@media(max-width:650px){.boardTabActions button{font-size:0;gap:0}.documentTabs .openBoards{flex:1}}
+
+body.minion-embedded .documentTabs { grid-row:2; border:0; border-bottom:1px solid var(--hub-line); min-height:44px; margin:0 }
+body.minion-embedded .documentTabs .boardsHome { flex:none; height:30px; font:500 13px/18px "Segoe UI",sans-serif }
+body.minion-embedded .documentTabs .documentTab > button:first-child { font:500 12px/18px "Segoe UI",sans-serif; padding:0 10px }
+body.minion-embedded .documentTabs .documentTab > .tabClose { width:24px; flex:0 0 24px; padding:0 }
+body.minion-embedded .documentTabs .documentTab { min-width:0; max-width:225px; height:32px; margin:0 }
+body.minion-embedded .documentTabs .tabAdd { width:32px; height:32px; padding:0 }
+
+body.minion-embedded .board .card img { border:0 }
+.layerTrashBar .imageFx { margin-right:auto; margin-left:17px; font:italic 400 14px Georgia,serif }
+.imageFxDialog { width:min(335px,90vw); color:var(--hub-text); background:var(--hub-panel) }
+.imageFxDialog h3 { margin:0 0 14px }
+.imageFxDialog fieldset { margin:10px 0; border:1px solid var(--hub-line); border-radius:7px }
+.imageFxDialog fieldset>label { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:30px }
+.imageFxDialog input[type=range] { width:100px; margin-left:auto }
+.imageFxDialog input { accent-color:var(--hub-primary) }
+.imageFxDialog output { min-width:20px }
+.imageFxDialog footer { display:flex; justify-content:flex-end; gap:8px }
+.imageFxDialog footer button { border-radius:6px; padding:6px 12px;background:var(--hub-chrome);color:var(--hub-text) }
+.imageFxDialog button[value=save] { background:var(--hub-primary);color:white }
+.boardComments { right:auto; width:min(285px,90%); gap:8px; padding:7px; box-shadow:0 5px 18px #0004; border-color:var(--hub-control) }
+.boardComments form { display:flex; align-items:center; gap:4px }
+.boardComments form textarea { min-height:26px; height:30px; flex:1;min-width:0; resize:none; background:transparent;border:0;font:inherit }
+.boardComments form button { width:27px;height:27px;padding:0;border-radius:50%;background:var(--hub-primary);color:white }
+.boardComments article { display:flex; gap:8px;padding:5px;align-items:flex-start }
+.boardComments article>span { background:var(--hub-active);border-radius:50%;width:26px;height:26px;display:grid;place-items:center;flex:none }
+.boardComments article small { color:var(--hub-muted);margin-left:7px }
+.boardComments article p { margin:3px 0 0;white-space:pre-wrap;overflow-wrap:anywhere }
+.draftCommentPin,.board .commentPin::after { background:#8160e8; border:1px solid #c3adff; border-radius:50% 50% 50% 4px; box-shadow:0 2px 5px #0005;pointer-events:none }
+.draftCommentPin { position:absolute;width:23px;height:23px;z-index:21 }
+.board .commentPin::after { content:'•••'; color:white;position:absolute;inset:0;display:grid;place-items:center;font-size:10px }
+.board .commentPin :is(svg,.resize,.boardShapeLabel) { visibility:hidden }
+.board .commentPin { background:transparent!important;outline:none!important;border:0!important;cursor:pointer }
+
+.boardQuickMenu[data-group=background]{ display:grid; gap:8px; padding:10px 12px }
+.boardQuickMenu[data-group=background][hidden]{display:none}
+.boardQuickMenu[data-group=background] label{display:flex;align-items:center;gap:9px;justify-content:space-between;font-size:12px}
+.boardQuickMenu[data-group=background] label button{width:32px;height:20px;border:1px solid var(--hub-control);border-radius:4px}
+.boardQuickMenu[data-group=background] input[type=range]{width:95px;accent-color:var(--hub-accent)}
+.boardQuickMenu[data-group=background] output{min-width:31px;text-align:right}
+
+.boardFormatPopover .colorGrid.backgroundSwatches { grid-template-columns:repeat(8,minmax(0,1fr)) }
+
+body.minion-embedded .documentTabs .boardsHome {
+  align-self:center; justify-content:center; padding:0 12px; white-space:nowrap;
+  box-sizing:border-box; cursor:pointer; color:var(--hub-accent);
+  border:1px solid color-mix(in srgb,var(--hub-control) 65%,var(--hub-accent)); border-radius:999px;
+  background:transparent;
+}
+body.minion-embedded .documentTabs .boardsHome svg {width:16px;height:16px;stroke-width:2}
+body.minion-embedded .documentTabs .boardsHome:hover,
+body.minion-embedded .documentTabs .boardsHome[aria-current=page] {
+  background:var(--hub-active); border-color:var(--hub-accent);
+}
+body.minion-embedded .documentTabs .boardsHome:active {box-shadow:inset 0 1px 3px #0005}
+body.minion-embedded .documentTabs .boardsHome:focus-visible {outline:2px solid var(--hub-accent);outline-offset:2px}
+body.minion-embedded.homeView .libraryContent > :is(.libraryHeader,.libraryFilters) {display:none}
+
+.board .commentPin::after {content:none}
+.commentAvatar {
+  display:inline-grid;place-items:center;flex:none;width:26px;height:26px;
+  border-radius:50%;overflow:hidden;background:var(--hub-active);color:var(--hub-text);
+  font:600 12px/1 "Segoe UI",sans-serif;
+}
+.commentAvatar img {width:100%;height:100%;object-fit:cover}
+.board .commentPin {
+  width:32px!important;height:32px!important;box-sizing:border-box;display:grid;place-items:center;
+  background:var(--hub-panel)!important;border:1px solid var(--hub-control)!important;
+  border-radius:50% 50% 50% 5px;box-shadow:0 2px 6px #0004;
+  transform-origin:top left!important;
+}
+.board .commentPin:focus-visible,.board .commentPin.threadOpen {outline:2px solid var(--hub-accent)!important}
+.boardComments {width:min(340px,92%);border-radius:12px;padding:10px;box-sizing:border-box}
+.boardComments header {gap:4px;border-bottom:1px solid var(--hub-line);padding:0 0 7px}
+.boardComments header strong {flex:1}
+.boardComments header button,.boardComments article>button {border:0;background:transparent;cursor:pointer}
+.boardComments header button svg {width:14px;height:14px}
+.boardComments header [aria-pressed=true] {background:var(--hub-active)}
+.boardComments article>div {flex:1;min-width:0}
+.boardComments article textarea {box-sizing:border-box;width:100%}
+.boardComments form {padding:3px;border-radius:9px;background:var(--hub-input)}
+.boardComments[data-preview=true] {width:max-content;max-width:min(250px,85%);padding:4px;pointer-events:none}
+.boardComments[data-preview=true] article p {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.board .commentPin {
+  width:44px!important;height:44px!important;border:2px solid var(--hub-accent,#8caeff)!important;
+  border-radius:50% 50% 50% 9px!important;box-shadow:0 2px 7px #0007;
+}
+.board .commentPin>.commentAvatar {width:34px;height:34px;font-size:16px}
+.board .commentPin:hover {box-shadow:0 0 0 3px var(--hub-active),0 2px 7px #0007}
+.layerTrashBar .imageFx {margin:0 2px 0 0}
+dialog.imageFxDialog {width:min(312px,92vw);box-sizing:border-box;padding:16px;border:1px solid var(--hub-line);border-radius:12px;font:13px/1.4 "Segoe UI",sans-serif}
+.imageFxDialog h3 {margin:0 0 12px;font-size:15px}
+.imageFxDialog fieldset {margin:0;padding:8px 0 12px;border:0;border-top:1px solid var(--hub-line);min-width:0}
+.imageFxDialog legend {padding:0 8px 0 0}
+.imageFxDialog label {margin:0;font:inherit;color:inherit}
+.imageFxDialog legend label {display:flex;align-items:center;gap:7px;font-weight:600}
+.imageFxDialog input[type=checkbox] {width:14px;height:14px;margin:0;padding:0}
+.imageFxDialog fieldset>label {display:grid;grid-template-columns:1fr 94px 29px;align-items:center;gap:7px;min-height:26px}
+.imageFxDialog input[type=range] {width:100%;margin:0;padding:0;border:0;background:transparent}
+.imageFxDialog output {text-align:right;font-variant-numeric:tabular-nums}
+.imageFxDialog input[type=color] {grid-column:2/4;justify-self:end;box-sizing:border-box;width:34px;height:21px;padding:1px 2px;border-radius:5px;border:1px solid var(--hub-control);cursor:pointer}
+.imageFxDialog label:has(input:disabled) {opacity:.55}
+.imageFxDialog footer {border-top:1px solid var(--hub-line);padding-top:10px}
+
+.imageOutline {position:absolute;box-sizing:border-box;pointer-events:none}
+dialog.imageFxDialog[open] {position:fixed;inset:auto;margin:0;z-index:210001;max-height:96vh;overflow:auto}
+.imageFxDialog h3 {cursor:grab;touch-action:none;user-select:none}
+.imageFxDialog h3:active {cursor:grabbing}
+.imageFxDialog select {grid-column:2/4;width:100%;font:inherit;color:var(--hub-text);background:var(--hub-input);border:1px solid var(--hub-control);border-radius:4px}
+.imageFxDialog[open] ~ .boardFormatPopover.compactInputColor {z-index:210002}
+.layerRow .layerFxBadge {margin-inline-start:auto;flex:none;font:italic 400 13px Georgia,serif;color:var(--hub-muted);background:transparent}
+
+
+.boardComments form button[type=submit] {display:grid;place-items:center;padding:0;flex:none;width:30px;height:30px;border:0;cursor:pointer}
+.boardComments form button[type=submit]:disabled {opacity:.45;cursor:default}
+.boardComments form button[type=submit] svg {width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.imageShadow {position:absolute;inset:0;pointer-events:none}
+.imageFxDialog .effectPreview,.imageFxDialog fieldset>.globalLight {display:flex;align-items:center;justify-content:flex-start;gap:7px;font-size:12px}
+.imageFxDialog .effectPreview {margin-bottom:8px}
+.board:has([data-id].sel ~ [data-id].sel) .boardConnector.sel .connectorStroke {filter:drop-shadow(0 1px 1px var(--hub-muted))}
+body:not(.transforming):not(.drawingTool) .board [data-id].sel:not(.boardConnector):not(.connectorEditing) {outline:calc(2px * var(--inverse-board-zoom,1)) solid #78adff!important;outline-offset:calc(2px * var(--inverse-board-zoom,1))}
+.imageFxDialog .effectTabs {display:flex;gap:3px;padding:3px;background:var(--hub-input);border-radius:7px;margin-bottom:15px}
+.imageFxDialog .effectTabs button {flex:1;background:transparent;border:0;border-radius:5px;color:var(--hub-muted);padding:6px;font:inherit}
+.imageFxDialog .effectTabs button[aria-pressed=true] {background:var(--hub-active);color:var(--hub-text)}
+.imageFxDialog fieldset[hidden] {display:none}
+.imageFxDialog fieldset {border:0}
+.imageFxDialog legend {margin-bottom:4px}
+.imageFxDialog fieldset>label {grid-template-columns:minmax(0,1fr) 86px 45px;min-height:30px}
+.imageFxDialog .angleRow {display:grid;grid-template-columns:1fr 40px 68px;align-items:center;gap:8px;margin:5px 0}
+.imageFxDialog .angleDial {width:36px;height:36px;border:1px solid var(--hub-control);border-radius:50%;padding:0;background:var(--hub-input);position:relative;touch-action:none;cursor:crosshair}
+.imageFxDialog .angleDial::after {content:"";position:absolute;left:50%;top:calc(50% - 1px);width:14px;height:2px;border-radius:2px;background:var(--hub-accent);transform-origin:left;transform:rotate(var(--angle))}
+.imageFxDialog .angleRow input {width:52px;padding:4px;font:inherit}
+body.minion-embedded .layerTrashBar {justify-content:flex-end;padding-inline-end:4px}
+.commentAvatar,.commentAvatar img {user-select:none;-webkit-user-drag:none}
+.commentAvatar img {pointer-events:none}
+.captionTools [data-control=stroke] {display:inline-flex;align-items:center;gap:4px;font-size:11px}
+.captionTools [data-control=stroke][hidden] {display:none}
+.captionTools [data-control=left] {border-left:1px solid var(--hub-line)}
+.captionTools :is([data-control=left],[data-control=center],[data-control=right])[aria-pressed=true] {background:var(--hub-active)}
+dialog.imageFxDialog {padding:0;width:min(285px,94vw);border-radius:9px;background:var(--hub-panel);font-size:12px}
+.imageFxDialog h3 {font-size:12px;font-weight:600;margin:0;padding:8px 11px;background:var(--hub-chrome);border-bottom:1px solid var(--hub-line)}
+.imageFxDialog .effectTabs {gap:0;margin:0;padding:0 8px;border-radius:0;background:transparent;border-bottom:1px solid var(--hub-line)}
+.imageFxDialog .effectTabs button {flex:none;border-radius:0;padding:6px 10px;border-bottom:2px solid transparent}
+.imageFxDialog .effectTabs button[aria-pressed=true] {border-color:var(--hub-accent);background:var(--hub-active)}
+.imageFxDialog fieldset {margin:10px 11px 0}
+.imageFxDialog fieldset>label {min-height:27px}
+.imageFxDialog footer {padding:7px 10px;background:var(--hub-chrome)}
+body.minion-embedded.homeView #library {grid-template-columns:minmax(0,1fr)}
+body.minion-embedded.homeView #library>.libraryNav {display:none}
+body.minion-embedded.homeView #library>.libraryContent {grid-column:1/-1}
+body.minion-embedded .projectMenu {padding:4px;background:var(--hub-panel);color:var(--hub-text);border:1px solid var(--hub-control);border-radius:8px;box-shadow:0 6px 18px #0004}
+body.minion-embedded .projectMenu button {background:transparent;color:inherit;border:0;border-radius:4px;padding:7px 10px}
+body.minion-embedded .projectMenu button:hover,body.minion-embedded .projectMenu button:focus-visible {background:var(--hub-active)}
+.galleryCreate {
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;
+  min-height:120px;align-self:stretch;border:1px dashed var(--hub-control);
+  border-radius:5px;background:transparent;color:var(--hub-muted);font:inherit;cursor:pointer;
+}
+.galleryCreate svg {width:19px;height:19px}
+.galleryCreate:hover,.galleryCreate:focus-visible {background:var(--hub-panel);border-color:var(--hub-muted);color:var(--hub-text)}
+.connectorPort[data-axis]::after {content:'';box-sizing:border-box;flex:none;border:0;border-radius:3px;background:#159aff}
+.connectorPort[data-axis=y] {cursor:ns-resize}
+.connectorPort[data-axis=y]::after {width:16px;height:4px}
+.connectorPort[data-axis=x] {cursor:ew-resize}
+.connectorPort[data-axis=x]::after {width:4px;height:16px}
+.hexPickRow {display:flex;align-items:center;gap:3px;min-width:0}
+.hexPickRow label {flex:1;min-width:0}
+.hexPickRow label input {min-width:0}
+.hexEyedropper,.boardFormatPopover button.hexEyedropper {display:grid;place-items:center;width:22px;height:22px;min-width:22px;padding:3px;border:0;background:transparent;color:var(--hub-text);border-radius:4px;align-self:end}
+.hexEyedropper svg {width:15px;height:15px}
+.hexEyedropper:hover,.hexEyedropper:focus-visible {background:var(--hub-active)}
+body.minion-embedded .panelColorFields {grid-template-columns:minmax(45px,1.55fr) 22px repeat(3,minmax(0,1fr))}

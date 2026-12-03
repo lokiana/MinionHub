@@ -1,0 +1,388 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter, once } = require('node:events');
+const { PassThrough, Writable } = require('node:stream');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { CodexBridge, normalizeWeeklyLimit } = require('../src/codex.cjs');
+
+function harness({ commandGate } = {}) {
+  const child = new EventEmitter(), events = new EventEmitter(), calls = [], replies = new Map();
+  let sequence = 0;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => { child.stdout.end(); child.stderr.end(); };
+  const send = message => child.stdout.write(JSON.stringify(message) + '\n');
+  child.stdin = new Writable({ write(chunk, _, callback) {
+    const message = JSON.parse(chunk);
+    calls.push(message);
+    if (message.id !== undefined && !message.method) {
+      replies.set(message.id, message);
+      events.emit('reply/' + message.id, message);
+    } else if (message.id !== undefined) {
+      const { method, params = {}, id } = message;
+      const result = {
+        initialize: {}, 'account/read': { account: { type: 'chatgpt', planType: 'plus', email:'artist@example.org' } },
+        'account/logout': {},
+        'config/read': { config: { mcp_servers: { unrelated: {} } } },
+        'thread/start': { thread: { id: 'thread-' + (++sequence) } },
+        'turn/start': { turn: { id: 'turn-' + params.threadId } }, 'thread/unsubscribe': { status: 'unsubscribed' },
+        'turn/interrupt': {}, 'command/exec/terminate': {}, 'command/exec': { stdout: 'ok', stderr: '', exitCode: 0 }
+      }[method];
+      assert.ok(result, method);
+      queueMicrotask(async () => {
+        if (method === 'command/exec' && commandGate) {
+          events.emit('executingCommand');
+          await commandGate.promise;
+        }
+        send({ id, result });
+        events.emit(method, params);
+        if (method === 'turn/interrupt') {
+          send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: params.turnId, status: 'interrupted', items: [] } } });
+        }
+        if (method === 'thread/unsubscribe') {
+          send({ method: 'thread/closed', params: { threadId: params.threadId } });
+        }
+      });
+    }
+    callback();
+  } });
+  const bridge = new CodexBridge({ spawnProcess: () => child });
+  return { bridge, send, calls, events, reply: async id => replies.get(id) || (await once(events, 'reply/' + id))[0] };
+}
+
+const input = { cwd: process.cwd(), prompt: 'Task', model: 'test', writable: true, approvalMode: 'ask' };
+function finish(mock, threadId, items) {
+  mock.send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-' + threadId, status: 'completed', items } } });
+}
+
+test('account logout is sent to the configured Codex connection', async t => {
+  const mock=harness();
+  t.after(()=>mock.bridge.shutdown());
+  await mock.bridge.logout();
+  assert.ok(mock.calls.some(call=>call.method==='account/logout'));
+});
+
+test('fresh runs route tool requests and final outputs to the owning card', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  assert.deepEqual(await mock.bridge.account(), { signedIn: true, plan: 'plus', authMode: 'chatgpt', email:'artist@example.org' });
+  const peer = { name: 'ask_peer', description: 'Ask peer', inputSchema: { type: 'object' } };
+  const firstStarted = once(mock.events, 'turn/start');
+  const first = mock.bridge.run({ ...input, dynamicTools: [peer], onTool: async () => 'peer reply' });
+  const [{ threadId: a }] = await firstStarted;
+  const secondStarted = once(mock.events, 'turn/start');
+  const second = mock.bridge.run(input);
+  const [{ threadId: b }] = await secondStarted;
+  assert.notEqual(a, b);
+  const starts = mock.calls.filter(c => c.method === 'thread/start');
+  assert.ok(starts.every(c => c.params.ephemeral && c.params.config.mcp_servers.unrelated.enabled === false));
+  assert.equal(starts[1].params.config.features.shell_tool, false);
+  assert.equal(starts[1].params.permissions, 'office_write');
+  assert.match(starts[1].params.developerInstructions, /grants write access/);
+  for (const [id, threadId] of [[77, a], [78, b]]) {
+    mock.send({ id, method: 'item/tool/call', params: { threadId, tool: 'ask_peer', arguments: {} } });
+  }
+  assert.equal((await mock.reply(77)).result.contentItems[0].text, 'peer reply');
+  assert.equal((await mock.reply(78)).result.success, false);
+  finish(mock, b, [{ id: 'x', type: 'agentMessage', text: 'B' }]);
+  finish(mock, a, [{ id: 'y', type: 'agentMessage', text: 'A' }, { id: 'img', type: 'imageGeneration', status: 'completed', result: 'aGVsbG8=' }]);
+  assert.deepEqual(await second, { text: 'B', images: [] });
+  assert.equal((await first).images[0].base64, 'aGVsbG8=');
+});
+
+test('exact argv waits for one-time user approval before command/exec', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const pending = Promise.withResolvers(), visible = Promise.withResolvers();
+  const started = once(mock.events, 'turn/start');
+  const run = mock.bridge.run({ ...input, onApproval: detail => { visible.resolve(detail); return pending.promise; } });
+  const [{ threadId }] = await started;
+  const command = ['cmd.exe', '/d', '/c', 'echo hello world'];
+  mock.send({ id: 44, method: 'item/tool/call', params: { threadId, tool: 'office_command', arguments: { command } } });
+  assert.ok((await visible.promise).includes(JSON.stringify(command)));
+  assert.equal(mock.calls.some(m => m.method === 'command/exec'), false);
+  pending.resolve(true);
+  assert.equal((await mock.reply(44)).result.success, true);
+  const execution = mock.calls.find(c => c.method === 'command/exec').params;
+  assert.deepEqual(execution.command, command);
+  assert.equal(execution.permissionProfile, 'office_write');
+  assert.equal('outputBytesCap' in execution, false);
+  finish(mock, threadId, []);
+  await run;
+});
+
+const packagedCodex = process.env.MINION_HUB_TEST_CODEX ||
+  path.join(__dirname, '../dist/MinionHub-win-x64/resources/codex/bin/codex.exe');
+
+test('automatic agents in other projects keep their native sandbox shell', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const started = once(mock.events, 'turn/start');
+  const run = mock.bridge.run({ ...input, approvalMode: 'auto' });
+  const [{ threadId }] = await started;
+  const options = mock.calls.find(c => c.method === 'thread/start').params;
+  assert.equal(options.config.features.shell_tool, true);
+  assert.ok(!options.dynamicTools?.some(t => t.name === 'office_command'));
+  finish(mock, threadId, []);
+  await run;
+});
+
+test('Unity office routes commands through the workspace and blocks licensing collisions in both approval modes', async t => {
+  for (const approvalMode of ['auto', 'ask']) {
+    const mock = harness();
+    t.after(() => mock.bridge.shutdown());
+    const approvals = [];
+    const started = once(mock.events, 'turn/start');
+    const run = mock.bridge.run({ ...input, unityProject: true, writable: false, approvalMode,
+      onApproval: detail => { approvals.push(detail); return true; } });
+    const [{ threadId }] = await started;
+    const options = mock.calls.find(c => c.method === 'thread/start').params;
+    assert.equal(options.config.features.shell_tool, false);
+    assert.ok(options.dynamicTools.some(t => t.name === 'office_command'));
+    assert.match(options.developerInstructions, /office_unity_tests/);
+    let id = 500;
+    async function invoke(command) {
+      mock.send({ id: ++id, method: 'item/tool/call', params: { threadId, tool: 'office_command', arguments: { command } } });
+      return (await mock.reply(id)).result;
+    }
+    const ps = script => ['powershell.exe', '-NoProfile', '-Command', script];
+    const unity = 'C:\\Program Files\\Unity\\Hub\\Editor\\6000.3.23f1\\Editor\\Unity.exe';
+    for (const command of [
+      [unity, '-batchmode'], ['Unity.Licensing.Client.exe', '--namedPipe', 'test'],
+      ['dotnet', 'exec', 'C:\\Tools\\Unity.Licensing.Client.dll'],
+      ps("& 'C:\\Program Files\\Unity\\Hub\\Editor\\6000.3.23f1\\Editor\\Unity.exe' -batchmode"),
+      ps('Start-Process -FilePath $editor -ArgumentList $args -NoNewWindow -Wait'),
+      ps("$path = 'C:\\Tools\\Unity.exe'; $p = Start-Process -FilePath $path -PassThru"),
+      ps('& $env:UNITY_EDITOR_PATH -runTests'), ['cmd.exe', '/c', 'start "" "C:\\Tools\\Unity.exe" -batchmode'],
+      ['pwsh', '-EncodedCommand', Buffer.from('Start-Process Unity.exe', 'utf16le').toString('base64')]
+    ]) {
+      const reply = await invoke(command);
+      assert.equal(reply.success, false, JSON.stringify(command));
+      assert.match(reply.contentItems[0].text, /office_unity_tests/);
+    }
+    assert.equal(approvals.length, 0);
+    assert.equal(mock.calls.filter(c => c.method === 'command/exec').length, 0);
+    for (const command of [
+      ps("Get-Item 'C:\\Tools\\Unity.exe'"), ps("rg -F 'Start-Process Unity.exe' Assets"),
+      ps("$editor = 'C:\\Tools\\Unity.exe'; Test-Path $editor"), ['dotnet', 'build', 'UnityEngine.sln'],
+      ['dotnet', 'test', 'Tests.csproj'], ['rg', '-F', 'Unity.Licensing.Client.dll', 'Packages'],
+      ps("Start-Process -FilePath 'dotnet' -ArgumentList 'build' -Wait")
+    ]) assert.equal((await invoke(command)).success, true, JSON.stringify(command));
+    const calls = mock.calls.filter(c => c.method === 'command/exec');
+    assert.ok(calls.every(c => c.params.permissionProfile === 'office_read'));
+    assert.equal(approvals.length, approvalMode === 'ask' ? calls.length : 0);
+    finish(mock, threadId, []);
+    await run;
+  }
+});
+
+test('a Unity subagent inherits mediated shell access and cannot run the host test tool', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const started = once(mock.events, 'turn/start');
+  const tool = { name: 'office_unity_tests', description: 'Run Unity tests', inputSchema: { type: 'object' } };
+  const run = mock.bridge.run({ ...input, unityProject: true, approvalMode: 'auto', allowSubagents: true, subagentModel: 'child',
+    dynamicTools: [tool], onTool: () => 'host result' });
+  const [{ threadId }] = await started;
+  const childStarted = once(mock.events, 'turn/start');
+  mock.send({ id: 490, method: 'item/tool/call', params: { threadId, tool: 'delegate_subtask', arguments: { title: 'Inspect', task: 'Read source' } } });
+  const [{ threadId: child }] = await childStarted;
+  const [parentOptions, childOptions] = mock.calls.filter(c => c.method === 'thread/start').map(c => c.params);
+  assert.ok(parentOptions.dynamicTools.some(t => t.name === 'office_unity_tests'));
+  assert.deepEqual(childOptions.dynamicTools.map(t => t.name), ['office_command']);
+  assert.equal(childOptions.config.features.shell_tool, false);
+  mock.send({ id: 491, method: 'item/tool/call', params: { threadId: child, tool: 'office_unity_tests', arguments: {} } });
+  assert.equal((await mock.reply(491)).result.success, false);
+  mock.send({ id: 492, method: 'item/tool/call', params: { threadId: child, tool: 'office_command', arguments: { command: ['Unity.exe'] } } });
+  assert.match((await mock.reply(492)).result.contentItems[0].text, /office_unity_tests/);
+  mock.send({ id: 493, method: 'item/tool/call', params: { threadId, tool: 'office_unity_tests', arguments: {} } });
+  assert.equal((await mock.reply(493)).result.contentItems[0].text, 'host result');
+  finish(mock, child, [{ id: 'child', type: 'agentMessage', text: 'reviewed source' }]);
+  await mock.reply(490);
+  finish(mock, threadId, []);
+  await run;
+});
+
+test('real Windows sandbox runs an approved command and returns its output', {
+  skip: process.platform !== 'win32' || !fs.existsSync(packagedCodex)
+    ? 'Requires the packaged Windows Codex or MINION_HUB_TEST_CODEX' : false,
+  timeout: 30_000
+}, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'minion-approved-command-'));
+  const cwd = path.join(root, 'workspace');
+  fs.mkdirSync(cwd);
+  const bridge = new CodexBridge({ binary: packagedCodex, home: path.join(root, 'auth') });
+  try {
+    const connection = await bridge.connect();
+    const job = { threadId: 'test-card', cwd, commands: new Map(), writable: true, approvalMode: 'ask' };
+    connection.jobs.set(job.threadId, job);
+    try {
+      const command = ['cmd.exe', '/d', '/c', 'echo MINION_APPROVED_OK'];
+      const operation = { threadId: job.threadId, tool: 'office_command', arguments: { command } };
+      job.onApproval = async detail => {
+        assert.equal(detail, cwd + '\n' + JSON.stringify(command));
+        return true;
+      };
+      const result = await connection.serverRequest('item/tool/call', operation, job);
+      assert.equal(result.success, true, result.contentItems[0].text);
+      assert.equal(JSON.parse(result.contentItems[0].text).stdout.trim(), 'MINION_APPROVED_OK');
+      const edit = ['cmd.exe', '/d', '/c', 'echo approved>accepted.txt'];
+      job.onApproval = async detail => detail === cwd + '\n' + JSON.stringify(edit);
+      const write = await connection.serverRequest('item/tool/call', { ...operation, arguments: { command: edit } }, job);
+      assert.equal(write.success, true, write.contentItems[0].text);
+      assert.equal(fs.readFileSync(path.join(cwd, 'accepted.txt'), 'utf8').trim(), 'approved');
+    } finally { connection.jobs.delete(job.threadId); }
+  } finally {
+    bridge.shutdown();
+    const resolved = fs.realpathSync(root);
+    if (path.dirname(resolved) === fs.realpathSync(os.tmpdir()) && path.basename(resolved).startsWith('minion-approved-command-')) {
+      fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }
+});
+
+test('stopping a card waiting for approval prevents a late command from running', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const approval = Promise.withResolvers(), controller = new AbortController();
+  const started = once(mock.events, 'turn/start');
+  const run = mock.bridge.run({ ...input, signal: controller.signal, onApproval: () => approval.promise });
+  const [{ threadId }] = await started;
+  mock.send({ id: 42, method: 'item/tool/call', params: { threadId, tool: 'office_command', arguments: { command: ['whoami'] } } });
+  controller.abort();
+  await assert.rejects(run, /остановлено/);
+  approval.resolve(true);
+  assert.equal((await mock.reply(42)).result.success, false);
+  assert.equal(mock.calls.some(c => c.method === 'command/exec'), false);
+  assert.ok(mock.calls.some(c => c.method === 'turn/interrupt'));
+});
+
+test('an interrupted card retains its workspace until an in-flight approved command exits', async t => {
+  const commandGate = Promise.withResolvers();
+  const mock = harness({ commandGate });
+  t.after(() => mock.bridge.shutdown());
+  const controller = new AbortController();
+  const started = once(mock.events, 'turn/start');
+  const run = mock.bridge.run({ ...input, signal: controller.signal, onApproval: async () => true });
+  const [{ threadId }] = await started;
+  const executing = once(mock.events, 'executingCommand');
+  mock.send({ id: 43, method: 'item/tool/call', params: { threadId, tool: 'office_command', arguments: { command: ['test'] } } });
+  await executing;
+  const interrupted = once(mock.events, 'turn/interrupt');
+  controller.abort();
+  await interrupted;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mock.calls.some(c => c.method === 'thread/unsubscribe'), false);
+  commandGate.resolve();
+  await assert.rejects(run, /остановлено/);
+  assert.ok(mock.calls.some(c => c.method === 'thread/unsubscribe'));
+});
+
+test('exposes quota failure code even when service message is generic', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const started = once(mock.events, 'turn/start');
+  const run = mock.bridge.run(input);
+  const [{ threadId }] = await started;
+  mock.send({ method: 'turn/completed', params: { threadId, turn: { status: 'failed', error: { message: 'Quota exhausted', codexErrorInfo: 'usageLimitExceeded' } } } });
+  await assert.rejects(run, { code: 'RATE_LIMIT' });
+});
+
+test('weekly allowance follows the general Codex window duration, independently of position', async t => {
+  const weekly = { usedPercent: 37, resetsAt: 1800000000, windowDurationMins: 10080 };
+  const short = { usedPercent: 98, resetsAt: 1700000000, windowDurationMins: 300 };
+  const expected = { remainingPercent: 63, resetsAt: new Date(1800000000 * 1000).toISOString() };
+  assert.deepEqual(normalizeWeeklyLimit({ rateLimits: { primary: weekly, secondary: short } }), expected);
+  assert.deepEqual(normalizeWeeklyLimit({ rateLimits: { primary: short }, rateLimitsByLimitId: { codex: { secondary: weekly } } }), expected);
+  assert.equal(normalizeWeeklyLimit({ rateLimits: { limitId: 'image', primary: weekly }, rateLimitsByLimitId: { image: { primary: weekly } } }), null);
+  assert.equal(normalizeWeeklyLimit({ rateLimits: { primary: short, secondary: null } }), null);
+  assert.deepEqual(normalizeWeeklyLimit({ rateLimits: { primary: { ...weekly, usedPercent: 100, resetsAt: null } } }), { remainingPercent: 0, resetsAt: null });
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const update = Promise.withResolvers();
+  mock.bridge.onRateLimits = raw => update.resolve(normalizeWeeklyLimit(raw));
+  await mock.bridge.connect();
+  mock.send({ method: 'account/rateLimits/updated', params: { rateLimits: { primary: weekly } } });
+  assert.deepEqual(await update.promise, expected);
+});
+
+test('delegation uses a new scoped read-only thread and returns its actual result and images', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const actors = [], rootEvents = [], approvals = [];
+  const start = once(mock.events, 'turn/start');
+  const tools = ['ask_office_agent', 'office_read_project'].map(name => ({ name, description: name, inputSchema: { type: 'object' } }));
+  const run = mock.bridge.run({ ...input, prompt: 'Card with assigned skill Research', allowSubagents: true, subagentModel: 'selected-child',
+    images: [path.resolve('attachment.png')], dynamicTools: tools, projectToolNames: ['office_read_project'], onTool: () => 'project file content',
+    onParticipant: p => actors.push(p), onEvent: e => rootEvents.push(e),
+    onApproval: (detail, id) => { approvals.push(id); return false; } });
+  const [{ threadId: root }] = await start;
+  const childStarted = once(mock.events, 'turn/start');
+  mock.send({ id: 57, method: 'item/tool/call', params: { threadId: root, tool: 'delegate_subtask', arguments: {
+    task: 'Verify assumptions', title: 'Проверка данных', model: 'ignored', cwd: 'ignored' } } });
+  const [childTurn] = await childStarted;
+  const child = childTurn.threadId;
+  const specs = mock.calls.filter(c => c.method === 'thread/start').map(c => c.params);
+  assert.notEqual(root, child);
+  assert.ok(specs[0].dynamicTools.some(t => t.name === 'delegate_subtask'));
+  assert.equal(specs[1].model, 'selected-child');
+  assert.equal(specs[1].allowProviderModelFallback, false);
+  assert.equal(specs[1].permissions, 'office_read');
+  assert.equal(specs[1].config.features.shell_tool, false);
+  assert.equal(specs[1].cwd, input.cwd);
+  assert.equal(specs[1].ephemeral, true);
+  assert.deepEqual(specs[1].dynamicTools.map(t => t.name), ['office_read_project', 'office_command']);
+  assert.match(childTurn.input[0].text, /assigned skill Research/);
+  assert.equal(childTurn.input[1].path, path.resolve('attachment.png'));
+  const childActor = actors.find(p => p.threadId === child);
+  assert.equal(childActor.parentId, root);
+  assert.equal(childActor.model, 'selected-child');
+  mock.send({ method: 'item/started', params: { threadId: child, item: { type: 'commandExecution',
+    command: 'type internal-secret-argument', commandActions: [{ type: 'read', path: path.join(input.cwd, 'spec.md') }] } } });
+  const progress = actors.at(-1);
+  assert.equal(progress.id, childActor.id);
+  assert.equal(progress.action, 'read');
+  assert.match(progress.activity, /spec\.md/);
+  assert.doesNotMatch(progress.activity, /internal-secret/);
+  assert.equal(rootEvents.length, 0);
+  mock.send({ id: 58, method: 'item/tool/call', params: { threadId: child, tool: 'office_command', arguments: { command: ['echo', 'ok'] } } });
+  assert.equal((await mock.reply(58)).result.success, false);
+  assert.deepEqual(approvals, [childActor.id]);
+  mock.send({ id: 59, method: 'item/tool/call', params: { threadId: child, tool: 'delegate_subtask', arguments: { title: 'ignored', task: 'ignored' } } });
+  assert.equal((await mock.reply(59)).result.success, false);
+  finish(mock, child, [{ id: 'msg-child', type: 'agentMessage', text: 'Identified two checks.' },
+    { id: 'image-child', type: 'imageGeneration', result: 'aGVsbG8=', status: 'completed' }]);
+  assert.match((await mock.reply(57)).result.contentItems[0].text, /two checks/);
+  finish(mock, root, [{ id: 'msg-root', type: 'agentMessage', text: 'Checked' }]);
+  const result = await run;
+  assert.equal(result.images.length, 1);
+  assert.equal(result.text, 'Checked');
+  assert.ok(actors.some(p => p.id === childActor.id && p.status === 'done'));
+  assert.ok(actors.some(p => p.id === root && p.status === 'done'));
+});
+
+test('cancelling a parent interrupts each child and waits for cleanup', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const controller = new AbortController(), actors = [];
+  const started = once(mock.events, 'turn/start');
+  const run = mock.bridge.run({ ...input, signal: controller.signal, allowSubagents: true, subagentModel: 'child', onParticipant: p => actors.push(p) });
+  const [{ threadId: root }] = await started;
+  const ids = [];
+  for (let n = 0; n < 3; n++) {
+    const childStart = once(mock.events, 'turn/start');
+    mock.send({ id: 100 + n, method: 'item/tool/call', params: { threadId: root, tool: 'delegate_subtask', arguments: { title: 'Review', task: 'Inspect' } } });
+    ids.push((await childStart)[0].threadId);
+  }
+  mock.send({ id: 103, method: 'item/tool/call', params: { threadId: root, tool: 'delegate_subtask', arguments: { title: 'Fourth', task: 'Extra' } } });
+  assert.equal((await mock.reply(103)).result.success, false);
+  controller.abort();
+  await assert.rejects(run, /остановлено/);
+  const interrupted = mock.calls.filter(c => c.method === 'turn/interrupt').map(c => c.params.threadId);
+  assert.deepEqual(new Set(interrupted), new Set([root, ...ids]));
+  assert.ok(ids.every(id => actors.some(p => p.threadId === id && p.status === 'cancelled')));
+  assert.equal(mock.calls.filter(c => c.method === 'thread/unsubscribe').length, 4);
+});

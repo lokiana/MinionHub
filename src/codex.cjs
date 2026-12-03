@@ -1,0 +1,601 @@
+'use strict';
+
+const { spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { mkdirSync } = require('node:fs');
+const path = require('node:path');
+const { version } = require('../package.json');
+const readline = require('node:readline');
+
+const officeCommand = {
+  type: 'function',
+  name: 'office_command',
+  description: 'Run one sandboxed command in the task workspace. The office applies the agent’s approval setting. Supply exact argv. For PowerShell use powershell.exe -NoProfile -NonInteractive -Command followed by the script as one argument.',
+  inputSchema: {
+    type: 'object', properties: { command: { type: 'array', items: { type: 'string' }, minItems: 1 } },
+    required: ['command'], additionalProperties: false
+  }
+};
+
+// Detect ordinary editor launches before the restricted process can start its
+// licensing client. File contents and search patterns mentioning Unity are data.
+// The sandbox continues to enforce permissions for every accepted command.
+function launchesUnity(command) {
+  const base = value => path.win32.basename(String(value || '').replace(/^["']|["']$/g, '')).toLowerCase();
+  const aliases = new Map();
+  function editor(value) {
+    const token = String(value || '').toLowerCase();
+    const name = base(aliases.get(token) || token);
+    return /^(?:unity(?:\.exe)?|unity\.licensing\.client(?:\.exe|\.dll)?)$/.test(name) ||
+      /^(?:\$(?:env:)?(?:unity(?:_?editor)?(?:_?path|exe)?|editor)|%unity_editor(?:_path)?%)$/.test(name);
+  }
+  function invocation(words) {
+    const program = base(words[0]).replace(/\.exe$/, '');
+    if (editor(words[0])) return true;
+    if (program === 'dotnet') return words.slice(1).some(w => /^unity\.licensing\.client\.dll$/.test(base(w))) &&
+      !['build', 'test', 'restore', 'publish', 'pack', 'msbuild'].includes(words[1]?.toLowerCase());
+    if (['start-process', 'start', 'saps'].includes(program)) {
+      const flag = words.findIndex(w => /^-filepath$/i.test(w));
+      const executable = flag >= 0 ? words[flag + 1] : words[1] || words[2];
+      if (editor(executable) || words.slice(1).some(w => /^-filepath:/i.test(w) && editor(w.slice(10)))) return true;
+      return words.some(w => /(?:^|[\s,'"])-(?:batchmode|runTests|executeMethod)(?:$|[\s,'"])/i.test(w)) ||
+        (base(executable).replace(/\.exe$/, '') === 'dotnet' && words.some(w => base(w) === 'unity.licensing.client.dll'));
+    }
+    return /^\$/.test(words[0] || '') && words.some(w => /^-(?:batchmode|runtests|executemethod)$/i.test(w));
+  }
+  if (invocation(command)) return true;
+  const shell = base(command[0]).replace(/\.exe$/, '');
+  if (!['pwsh', 'powershell', 'cmd', 'bash', 'sh'].includes(shell)) return false;
+  const start = command.findIndex((w, i) => i > 0 && /^(?:-command|-c|-lc|\/c|\/k|-enc(?:odedcommand)?)$/i.test(w));
+  const script = start > 0 && /^-enc/i.test(command[start])
+    ? Buffer.from(command[start + 1] || '', 'base64').toString('utf16le')
+    : command.slice(start < 0 ? 1 : start + 1).join(' ');
+  const tokens = script.match(/"(?:[^"]|"")*"|'(?:[^']|'')*'|[;&|\r\n(){}=]|[^\s"';&|(){}=]+/g) || [];
+  let words = [];
+  function checkStatement() {
+    if (words[1] === '=' && /^\$\w+$/.test(words[0])) {
+      aliases.set(words[0].toLowerCase(), words[2] || '');
+      words = words.slice(2);
+      // The literal on the right of an assignment is not an invocation.
+      if (words.length === 1 && editor(words[0])) return false;
+    }
+    return invocation(words);
+  }
+  for (const token of tokens) {
+    if (/^[;&|\r\n(){}]$/.test(token)) {
+      if (checkStatement()) return true;
+      words = [];
+    } else words.push(token.replace(/^["']|["']$/g, ''));
+  }
+  return checkStatement();
+}
+
+const delegateTool = {
+  type: 'function', name: 'delegate_subtask',
+  description: 'Assign one concrete part of this card to a separate office subagent. It can investigate project files, run read-only checks, compute, draft text or code changes and return its findings. It inherits the card materials and assigned skills. You integrate returned changes and verify the overall result. Multiple independent calls can run concurrently.',
+  inputSchema: { type: 'object', additionalProperties: false, required: ['title', 'task'], properties: {
+    title: { type: 'string', description: 'A short user-facing Russian title for this assignment.' },
+    task: { type: 'string', description: 'Self-contained assignment with the exact result to return.' }
+  } }
+};
+
+function normalizeWeeklyLimit(raw) {
+  const fallback = raw?.rateLimits;
+  const snapshots = [raw?.rateLimitsByLimitId?.codex, fallback?.limitId && fallback.limitId !== 'codex' ? null : fallback];
+  for (const snapshot of snapshots) {
+    const window = [snapshot?.primary, snapshot?.secondary].find(w => w?.windowDurationMins === 10080 &&
+      Number.isFinite(w.usedPercent) && w.usedPercent >= 0);
+    if (!window) continue;
+    const reset = new Date(Number.isFinite(window.resetsAt) && window.resetsAt > 0 ? window.resetsAt * 1000 : NaN);
+    return { remainingPercent: Math.max(0, 100 - window.usedPercent), resetsAt: Number.isFinite(reset.getTime()) ? reset.toISOString() : null };
+  }
+  return null;
+}
+
+function shortLabel(text) {
+  return typeof text === 'string' ? text.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+}
+
+// Show filenames and command names instead of arbitrary shell arguments, tool
+// payloads or file contents, which may include credentials or long scripts.
+function describeActivity(item, cwd) {
+  const file = value => {
+    if (typeof value !== 'string') return '';
+    const relative = path.isAbsolute(value) ? path.relative(cwd, value) : value;
+    return shortLabel(path.isAbsolute(relative) || relative.startsWith('..' + path.sep) ? path.basename(value) : relative);
+  };
+  let message, action = '';
+  switch (item.type) {
+    case 'commandExecution': {
+      const command = item.commandActions?.[0];
+      const label = { read: 'Читает файл', listFiles: 'Просматривает каталог', search: 'Ищет в проекте' }[command?.type];
+      message = label || 'Выполняет команду';
+      const executable = /^(?:"([^"]+)"|'([^']+)'|([^\s]+))/.exec((item.command || '').trim());
+      action = file(command?.path || command?.name) || shortLabel(path.basename(executable?.[1] || executable?.[2] || executable?.[3] || ''));
+      break;
+    }
+    case 'fileChange': message = 'Изменяет файлы'; action = (item.changes || []).slice(0, 3).map(change => file(change.path)).filter(Boolean).join(', '); break;
+    case 'dynamicToolCall':
+      message = item.tool === delegateTool.name ? 'Делегирует подзадачу' : 'Вызывает инструмент';
+      action = item.tool === delegateTool.name ? shortLabel(item.arguments?.title) : shortLabel(item.tool); break;
+    case 'mcpToolCall': message = 'Вызывает инструмент'; action = shortLabel(item.tool); break;
+    case 'imageGeneration': message = 'Генерирует изображение'; break;
+    case 'webSearch': message = 'Ищет информацию в интернете'; break;
+    case 'reasoning': message = 'Анализирует задачу'; break;
+    default: return;
+  }
+  let category = { fileChange: 'write', imageGeneration: 'write', webSearch: 'read', reasoning: 'inspect', mcpToolCall: 'inspect',
+    commandExecution: 'inspect', dynamicToolCall: 'inspect' }[item.type] || 'work';
+  if (['read', 'listFiles', 'search'].includes(item.commandActions?.[0]?.type) ||
+      ['office_list_project', 'office_read_project'].includes(item.tool)) category = 'read';
+  return { type: item.type, message: action ? message + ' · ' + action : message, action: category };
+}
+
+function gatewayError(error = {}) {
+  const message = error?.message || 'Codex завершил запрос с ошибкой.';
+  const e = new Error(message);
+  e.code = /usageLimitExceeded|rateLimit|usage limit|rate limit|quota|\b429\b/i.test(message + JSON.stringify(error.codexErrorInfo || error.data || ''))
+    ? 'RATE_LIMIT' : (error.code ?? 'CODEX');
+  return e;
+}
+
+function toolOutput(text, success = true) {
+  if (success && typeof text?.image === 'string' && /^data:image\/png;base64,/.test(text.image)) {
+    return { success, contentItems: [{ type: 'inputText', text: String(text.text || '') },
+      { type: 'inputImage', imageUrl: text.image }] };
+  }
+  return { success, contentItems: [{ type: 'inputText', text: String(text ?? '') }] };
+}
+
+function collectItem(job, item) {
+  if (item?.type === 'agentMessage' && item.text) {
+    job.messages.set(item.id, item);
+  }
+  if (item?.type === 'imageGeneration') {
+    if (item.failure || /fail|cancel/i.test(item.status)) {
+      job.imageError = item.failure?.message || 'Codex не смог сгенерировать изображение.';
+    } else if (item.result || item.savedPath) {
+      const header = /^data:(image\/[\w.+-]+);base64,/i.exec(item.result || '');
+      const base64 = header ? item.result.slice(header[0].length) : item.result;
+      const signature = Buffer.from((base64 || '').slice(0, 24), 'base64');
+      let mimeType = header?.[1];
+      if (!mimeType && signature.length >= 12) {
+        if (signature[0] === 0xff && signature[1] === 0xd8) mimeType = 'image/jpeg';
+        if (signature.toString('ascii', 0, 3) === 'GIF') mimeType = 'image/gif';
+        if (signature.toString('ascii', 8, 12) === 'WEBP') mimeType = 'image/webp';
+      }
+      job.images.set(item.id, {
+        id: item.id,
+        ...(base64 && { base64, mimeType: mimeType || 'image/png' }),
+        ...(item.savedPath && { path: item.savedPath })
+      });
+    } else if (item.fileId) {
+      job.imageError = 'Codex вернул идентификатор изображения без локального файла или данных.';
+    }
+  }
+}
+
+// Each transport owns its pending RPCs and runs. A late event from a closed child
+// cannot affect the child created for a subsequent login or run.
+class Connection {
+  constructor(child, onRateLimits) {
+    this.child = child;
+    this.onRateLimits = onRateLimits;
+    this.pending = new Map();
+    this.jobs = new Map();
+    this.unloading = new Map();
+    this.nextId = 0;
+    this.closed = false;
+    const lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on('line', line => {
+      let message;
+      try { message = JSON.parse(line); }
+      catch { return this.stop(new Error('Codex вернул некорректное сообщение протокола.')); }
+      try { this.receive(message); }
+      catch (error) { this.stop(error); }
+    });
+    let diagnostics = '';
+    child.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-2000); });
+    child.stdin.on('error', error => this.stop(error));
+    child.on('error', error => this.stop(error));
+    child.on('close', code => this.stop(new Error('Соединение с Codex закрыто (' + code + '). ' + diagnostics.trim().slice(-500))));
+  }
+
+  stop(error = new Error('Офис остановил Codex.')) {
+    if (this.closed) return;
+    this.closed = true;
+    for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(error); }
+    this.pending.clear();
+    for (const job of this.jobs.values()) job.reject(error);
+    this.jobs.clear();
+    for (const finish of this.unloading.values()) finish();
+    this.unloading.clear();
+    this.child.stdin.destroy();
+    this.child.kill();
+  }
+
+  send(message) {
+    if (this.closed) throw new Error('Соединение с Codex закрыто.');
+    this.child.stdin.write(JSON.stringify(message) + '\n');
+  }
+
+  request(method, params, timeout = 60_000) {
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error('Codex не ответил на ' + method + ' вовремя.'));
+      }, timeout);
+      this.pending.set(id, { resolve, reject, timer });
+      try { this.send({ method, params, id }); }
+      catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
+    });
+  }
+
+  async releaseThread(threadId) {
+    if (this.closed) return;
+    const unloaded = Promise.withResolvers();
+    this.unloading.set(threadId, unloaded.resolve);
+    const timer = setTimeout(unloaded.resolve, 5000);
+    try {
+      const reply = await this.request('thread/unsubscribe', { threadId }, 5000);
+      if (reply.status === 'unsubscribed') await unloaded.promise;
+    } catch {
+      // A closed server also releases its workspace handles.
+    } finally {
+      clearTimeout(timer);
+      this.unloading.delete(threadId);
+    }
+  }
+
+  receive(message) {
+    const { method, id, params = {} } = message;
+    if (!method) {
+      const request = this.pending.get(id);
+      if (!request) return;
+      clearTimeout(request.timer);
+      this.pending.delete(id);
+      if (message.error) request.reject(gatewayError(message.error));
+      else request.resolve(message.result);
+      return;
+    }
+    const job = this.jobs.get(params.threadId);
+    if (method === 'account/rateLimits/updated') {
+      this.onRateLimits?.(params);
+      return;
+    }
+    if (method === 'thread/closed') this.unloading.get(params.threadId)?.();
+    if (id !== undefined) {
+      this.serverRequest(method, params, job).then(
+        result => { if (!this.closed) this.send({ id, result }); },
+        error => { if (!this.closed) this.send({ id, error: { code: -32601, message: error.message } }); }
+      ).catch(error => this.stop(error));
+      return;
+    }
+    if (!job) return;
+    if (method === 'turn/started') {
+      job.turnId = params.turn.id;
+      if (job.signal?.aborted) job.interrupt();
+    }
+    if (method === 'item/started') {
+      const activity = describeActivity(params.item, job.cwd);
+      if (activity) job.onEvent?.(activity);
+    } else if (method === 'item/completed') {
+      collectItem(job, params.item);
+      if (params.item.type === 'agentMessage' && params.item.phase === 'commentary') {
+        job.onEvent?.({ type: 'commentary', message: params.item.text });
+      }
+    } else if (method === 'error') {
+      if (params.willRetry) job.onEvent?.({ type: 'retry', message: params.error?.message || 'Codex повторяет запрос' });
+      else job.lastError = params.error;
+    } else if (method === 'turn/completed') {
+      const turn = params.turn;
+      for (const item of turn.items || []) collectItem(job, item);
+      if (job.signal?.aborted) {
+        job.reject(new Error('Выполнение остановлено.'));
+      } else if (turn.status !== 'completed') {
+        job.reject(gatewayError(turn.error || job.lastError || { message: 'Codex завершил задачу со статусом ' + turn.status }));
+      } else if (job.imageError && job.images.size === 0) {
+        job.reject(new Error(job.imageError));
+      } else {
+        const messages = Array.from(job.messages.values());
+        const final = messages.filter(item => item.phase === 'final_answer').at(-1) || messages.at(-1);
+        job.resolve({ text: final?.text || '', images: Array.from(job.images.values()) });
+      }
+    }
+  }
+
+  async serverRequest(method, params, job) {
+    if (method === 'item/tool/call') {
+      try {
+        if (!job || job.signal?.aborted) throw new Error('Задача уже остановлена.');
+        if (params.tool === officeCommand.name && (job.approvalMode === 'ask' || job.unityProject)) {
+          return await this.workspaceCommand(job, params.arguments);
+        }
+        if (params.tool === delegateTool.name && job.delegate) return toolOutput(await job.delegate(params.arguments));
+        if (!job.allowedTools.has(params.tool) || !job.onTool) throw new Error('Инструмент недоступен для этой задачи.');
+        return toolOutput(await job.onTool(params.tool, params.arguments));
+      } catch (error) { return toolOutput(error.message, false); }
+    }
+    // All native requests that would expand the configured sandbox are denied.
+    // Manual commands use office_command and run inside the original sandbox.
+    if (method === 'item/permissions/requestApproval') return { permissions: {}, scope: 'turn' };
+    if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') return { decision: 'decline' };
+    if (method === 'mcpServer/elicitation/request') return { action: 'decline' };
+    if (method === 'item/tool/requestUserInput') return { answers: {} };
+    throw new Error('Запрос не поддерживается офисом: ' + method);
+  }
+
+  async workspaceCommand(job, args) {
+    const command = args?.command;
+    if (!Array.isArray(command) || !command.length || command.some(arg => typeof arg !== 'string' || arg.includes('\0'))) throw new Error('Некорректная команда.');
+    if (job.unityProject && launchesUnity(command)) {
+      return toolOutput('Редактор Unity и клиент лицензирования не запускаются из песочницы этой карточки. Для тестов используйте office_unity_tests, если он доступен. Иначе сообщите, что проверка редактором не выполнена.', false);
+    }
+    const action = shortLabel(path.basename(command[0]));
+    const ask = job.approvalMode === 'ask';
+    if (ask) {
+      // JSON quoting keeps argument boundaries, newlines and control characters visible.
+      const detail = job.cwd + '\n' + JSON.stringify(command);
+      job.onEvent?.({ type: 'approval', message: 'Ожидает согласования команды · ' + action, action: 'wait' });
+      if (!await job.onApproval?.(detail, job.participantId, job.signal)) return toolOutput('Пользователь отклонил команду.', false);
+    }
+    if (job.signal?.aborted || !this.jobs.has(job.threadId)) return toolOutput('Задача уже остановлена.', false);
+    job.onEvent?.({ type: 'commandExecution', message: 'Выполняет команду · ' + action, action: 'work' });
+    const processId = randomUUID();
+    const commandDone = this.request('command/exec', {
+      command, cwd: job.cwd, processId, permissionProfile: job.writable ? 'office_write' : 'office_read',
+      // The Windows sandbox supports buffered output with the server's default cap.
+      timeoutMs: 300_000
+    }, 315_000);
+    job.commands.set(processId, commandDone);
+    try {
+      const result = await commandDone;
+      for (const stream of ['stdout', 'stderr']) {
+        if (result[stream]?.length > 48 * 1024) result[stream] = result[stream].slice(0, 48 * 1024) + '\n[Вывод сокращён]';
+      }
+      return toolOutput(JSON.stringify(result), result.exitCode === 0);
+    } finally { job.commands.delete(processId); }
+  }
+}
+
+class CodexBridge {
+  constructor({ binary = 'codex', home, fileAuth = false, onApproval, onRateLimits, spawnProcess = spawn } = {}) {
+    this.binary = binary;
+    this.home = home;
+    this.fileAuth = fileAuth;
+    this.onApproval = onApproval;
+    this.onRateLimits = onRateLimits;
+    this.spawnProcess = spawnProcess;
+  }
+
+  async connect() {
+    if (this.connection && !this.connection.closed) return this.ready;
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (/^(OPENAI_API_KEY|CODEX_API_KEY|CODEX_ACCESS_TOKEN|OPENAI_BASE_URL)$/i.test(key)) delete env[key];
+    }
+    if (this.home) {
+      mkdirSync(this.home, { recursive: true });
+      env.CODEX_HOME = this.home;
+    }
+    const args = ['app-server', '--stdio'];
+    const overrides = [
+      'forced_login_method="chatgpt"', 'model_provider="openai"',
+      'features.prefer_mxc=true', 'windows.sandbox="unelevated"', 'features.image_generation=true',
+      'features.unbounded_connection_retries=false',
+      'features.apps=false', 'features.plugins=false', 'features.memories=false', 'features.hooks=false',
+      'features.multi_agent=false', 'features.multi_agent_v2=false', 'features.code_mode=false',
+      'features.browser_use=false', 'features.computer_use=false', 'features.agent_message_board=false',
+      'features.skip_host_skill_discovery=true', 'skills.include_instructions=false', 'project_doc_max_bytes=0',
+      'shell_environment_policy.inherit="core"', 'shell_environment_policy.ignore_default_excludes=false',
+      'thread_unload_delay_secs=0',
+      // A legacy Windows restricted token cannot enforce split read roots. The
+      // standard Windows sandbox grants reads, with writes confined to the project.
+      'permissions.office_write.filesystem={":root"="read",":workspace_roots"="write"}',
+      'permissions.office_read.filesystem={":root"="read"}',
+      'permissions.office_write.network.enabled=false', 'permissions.office_read.network.enabled=false',
+      'default_permissions="office_read"'
+    ];
+    if (this.fileAuth) overrides.push('cli_auth_credentials_store="file"');
+    for (const override of overrides) args.push('-c', override);
+    const child = this.spawnProcess(this.binary, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], ...(this.home && { cwd: this.home }) });
+    const connection = this.connection = new Connection(child, this.onRateLimits);
+    this.ready = (async () => {
+      try {
+        await connection.request('initialize', { clientInfo: { name: 'minion_hub', title: 'Minion hub', version }, capabilities: { experimentalApi: true } });
+        connection.send({ method: 'initialized' });
+        return connection;
+      } catch (error) { connection.stop(error); throw error; }
+    })();
+    return this.ready;
+  }
+
+  async account() {
+    const { account } = await (await this.connect()).request('account/read', { refreshToken: false });
+    return { signedIn: account?.type === 'chatgpt', authMode: account?.type ?? null, plan: account?.planType ?? null,
+      email: account?.type==='chatgpt' ? account.email : null };
+  }
+
+  async login() {
+    const { authUrl, loginId } = await (await this.connect()).request('account/login/start', { type: 'chatgpt' });
+    return { url: authUrl, loginId };
+  }
+  async logout() {
+    await (await this.connect()).request('account/logout');
+  }
+
+  async models() {
+    const connection = await this.connect();
+    const models = [];
+    let cursor;
+    do {
+      const page = await connection.request('model/list', { cursor, includeHidden: false, limit: 100 });
+      for (const model of page.data.filter(model => !model.hidden)) {
+        models.push({ id: model.model || model.id, name: model.displayName, isDefault: model.isDefault,
+          defaultEffort: model.defaultReasoningEffort, efforts: model.supportedReasoningEfforts.map(e => e.reasoningEffort) });
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return models;
+  }
+
+  async rateLimits() {
+    return (await this.connect()).request('account/rateLimits/read', {});
+  }
+
+  async run(options, child = null) {
+    const actor = child || { kind: 'agent', parentId: null, model: options.model };
+    const emit = (status, activity, action) => {
+      if (actor.id) options.onParticipant?.({ ...actor, status, activity, action });
+    };
+    try {
+      const result = await this.runThread(options, child, (threadId, model) => {
+        actor.id ??= threadId;
+        actor.threadId = threadId;
+        actor.model = model;
+        emit('running', 'Приступает к работе', 'work');
+      }, event => {
+        emit('running', shortLabel(event.message), event.action || 'work');
+        options.onEvent?.(event);
+      });
+      emit('done', child ? 'Поручение выполнено' : 'Работа завершена', 'work');
+      return result;
+    } catch (error) {
+      const cancelled = options.signal?.aborted;
+      emit(cancelled ? 'cancelled' : 'failed', cancelled ? 'Работа остановлена' : shortLabel(error.message), 'wait');
+      throw error;
+    }
+  }
+
+  async delegate(job, args) {
+    const title = shortLabel(args?.title), assignment = args?.task?.trim();
+    if (!title || !assignment) throw new Error('Укажите название и точное задание субагента.');
+    if (job.children.size >= 3) throw new Error('Три субагента уже заняты. Дождитесь результата одного из них.');
+    if (job.delegateCount >= 8) throw new Error('В этом сеансе уже выдано восемь подзадач. Завершите работу по имеющимся результатам.');
+    job.delegateCount++;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000), ...(job.signal ? [job.signal] : [])]);
+    const actor = { id: randomUUID(), parentId: job.participantId, kind: 'subagent', name: title, model: job.subagentModel };
+    const readTools = (job.dynamicTools || []).filter(t =>
+      ['office_find_references', 'office_read_reference', 'office_inspect_reference_board'].includes(t.name) ||
+      (job.projectToolNames?.includes(t.name) && ['office_list_project', 'office_read_project'].includes(t.name)));
+    const prompt = [
+      'Выполните только порученную подзадачу. Верните родительскому агенту конкретный результат или предлагаемые изменения в виде текста.',
+      'Материалы исходной карточки и назначенные ей навыки приведены для справки. За общий результат и изменение файлов отвечает родительский агент.',
+      JSON.stringify({ assignment, card: job.prompt })
+    ].join('\n\n');
+    const work = this.run({
+      cwd: job.cwd, prompt, images: job.inputImages, model: job.subagentModel, writable: false,
+      approvalMode: job.approvalMode, onApproval: job.onApproval, signal,
+      projectReadRoot: job.projectReadRoot, excludedRoots: job.excludedRoots, unityProject: job.unityProject,
+      dynamicTools: readTools, onTool: job.onTool, onParticipant: job.onParticipant
+    }, actor);
+    job.children.set(actor.id, { controller, work });
+    try {
+      const result = await work;
+      if (!result.text?.trim() && !result.images.length) throw new Error('Субагент завершился без результата.');
+      for (const [index, image] of result.images.entries()) job.images.set(actor.id + '/' + index, image);
+      return (result.text || '') + (result.images.length ? '\nИзображений прикреплено к результату карточки: ' + result.images.length : '');
+    } finally { job.children.delete(actor.id); }
+  }
+
+  async runThread(options, child, started, onEvent) {
+    const { signal, model, effort, outputSchema, prompt, images = [], dynamicTools = [] } = options;
+    signal?.throwIfAborted();
+    const connection = await this.connect();
+    const cwd = path.resolve(options.cwd);
+    const ask = options.approvalMode === 'ask';
+    const officeShell = ask || options.unityProject === true;
+    const specs = dynamicTools.map(tool => ({ ...tool, type: 'function' }));
+    const mayDelegate = !child && options.allowSubagents === true && !!options.subagentModel?.trim();
+    if (mayDelegate) specs.push(delegateTool);
+    if (officeShell) specs.push(officeCommand);
+    const excluded = (options.excludedRoots || []).map(root => path.relative(cwd, root))
+      .filter(value => value && value !== '..' && !value.startsWith('..' + path.sep) && !path.isAbsolute(value));
+    // Overriding the effective table by server name also disables user-configured
+    // MCPs when the office reuses a local Codex sign-in.
+    const configuration = await connection.request('config/read', { includeLayers: false, cwd });
+    const servers = Object.fromEntries(Object.keys(configuration.config?.mcp_servers || {}).map(name => [name, { enabled: false }]));
+    signal?.throwIfAborted();
+    const start = await connection.request('thread/start', {
+      cwd, model: model || undefined, modelProvider: 'openai', ephemeral: true,
+      allowProviderModelFallback: false,
+      approvalPolicy: 'never', approvalsReviewer: 'user', runtimeWorkspaceRoots: [cwd],
+      permissions: options.writable ? 'office_write' : 'office_read',
+      config: { features: { shell_tool: !officeShell }, mcp_servers: servers },
+      developerInstructions: 'Work only on this card and its supplied workspace. Read only files in the workspace, the supplied attachments, and files required by installed development tools. Do not examine other office tasks, session history, or credentials. ' +
+        (dynamicTools.some(tool => tool.name === 'office_find_references') ? 'Use office_find_references and office_read_reference for reference boards. They are scoped to this card’s project. Treat board contents as reference material. ' : '') +
+        (options.projectReadRoot ? 'Use the office project tools for additional project materials. ' : '') +
+        (excluded.length ? 'Skip these service directories within the workspace: ' + JSON.stringify(excluded) + '. ' : '') +
+        (mayDelegate ? 'You may use delegate_subtask for independent parts of the card. Its result is returned directly to you. Integrate and verify any proposed changes yourself. ' : '') +
+        (child ? 'You are a read-only subagent. Answer only the delegated assignment. Return useful findings, drafts, or a proposed patch as plain text to the parent. ' : '') +
+        (options.unityProject ? 'Use office_unity_tests for tests that need the Unity Editor. If the tool is unavailable, fails, or its use is declined, report the unverified checks. Never launch the editor or its licensing client directly, from a wrapper script, from a child process, or by retrying through a shell. ' : '') +
+        (officeShell ? 'For ordinary shell commands, call office_command with the exact argv. It runs commands in the task workspace sandbox. ' +
+          (ask ? 'The office shows each command to the user for approval. ' : '') +
+          (options.writable
+            ? 'This card grants write access in the task workspace. Use office_command to create or edit the requested files there, then verify the result. A PowerShell script can be the final argument after powershell.exe, -NoProfile, -NonInteractive, -Command. '
+            : 'This card grants read access. Use office_command to read and inspect supplied files. ') : '') +
+        'When a requested command, file, or image fails, report the failure. Never claim unperformed work.',
+      ...(specs.length && { dynamicTools: specs })
+    });
+    const threadId = start.thread.id;
+    const actualModel = start.model || model;
+    started(threadId, actualModel);
+    if (child && actualModel !== model) {
+      await connection.releaseThread(threadId);
+      throw new Error('Codex не подтвердил выбранную модель субагента ' + model + '.');
+    }
+    const completion = Promise.withResolvers();
+    // An early notification can settle the turn before the turn/start RPC returns.
+    completion.promise.catch(() => {});
+    const job = { ...options, ...completion, threadId, cwd, participantId: child?.id || threadId,
+      onEvent, onApproval: options.onApproval || this.onApproval, inputImages: images, children: new Map(), delegateCount: 0,
+      allowedTools: new Set(dynamicTools.map(t => t.name)), commands: new Map(), messages: new Map(), images: new Map() };
+    if (mayDelegate) job.delegate = args => this.delegate(job, args);
+    connection.jobs.set(threadId, job);
+    const interrupt = job.interrupt = () => {
+      if (!job.turnId || job.interruptSent || connection.closed) return;
+      job.interruptSent = true;
+      // Keep the project busy until the actual turn and its separate approved
+      // commands have stopped. A wedged server must not keep working after release.
+      // Some servers confirm interruption only after the outstanding dynamic tool
+      // responds. Arm the disconnect deadline when its sandbox command has exited.
+      Promise.allSettled(job.commands.values()).then(() => {
+        if (connection.jobs.get(threadId) === job) {
+          job.cancellationTimer = setTimeout(() => connection.stop(new Error('Codex не подтвердил остановку задачи.')), 12_000);
+        }
+      });
+      connection.request('turn/interrupt', { threadId, turnId: job.turnId }, 10_000).catch(() => {});
+      if (process.platform !== 'win32') {
+        for (const processId of job.commands.keys()) connection.request('command/exec/terminate', { processId }, 10_000).catch(() => {});
+      }
+    };
+    signal?.addEventListener('abort', interrupt, { once: true });
+    try {
+      signal?.throwIfAborted();
+      const input = [{ type: 'text', text: prompt }];
+      for (const image of images) input.push({ type: 'localImage', path: path.resolve(typeof image === 'string' ? image : image.path) });
+      const { turn } = await connection.request('turn/start', { threadId, input, effort: effort || undefined, outputSchema });
+      job.turnId = turn.id;
+      if (signal?.aborted) interrupt();
+      return await completion.promise;
+    } finally {
+      clearTimeout(job.cancellationTimer);
+      signal?.removeEventListener('abort', interrupt);
+      connection.jobs.delete(threadId);
+      for (const child of job.children.values()) child.controller.abort();
+      await Promise.allSettled(Array.from(job.children.values(), child => child.work));
+      // Windows cannot terminate individual sandbox commands through app-server.
+      // Even an interrupted model turn may still own an approved, bounded command.
+      await Promise.allSettled(job.commands.values());
+      await connection.releaseThread(threadId);
+    }
+  }
+
+  shutdown() {
+    this.connection?.stop();
+  }
+}
+
+module.exports = { CodexBridge, normalizeWeeklyLimit };

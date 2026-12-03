@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data: blob: minion-media:; connect-src data: blob:; font-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+    <meta name="color-scheme" content="light dark">
+    <title>Minion hub</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="task-requirements.js" defer></script>
+    <script src="vendor/three/viewer-runtime.js" defer></script>
+    <script src="model-viewer.js" defer></script>
+    <script src="image-color-picker.js" defer></script>
+    <script src="image-viewer.js" defer></script>
+    <script src="rich-text.js" defer></script>
+    <script src="avatar-crop.js" defer></script>
+    <script src="refdi.js" defer></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <div id="layout">
+      <aside id="sidebar" aria-label="Навигация"></aside>
+      <div id="sidebar-resize" role="separator" tabindex="0" aria-label="Размер бокового меню" aria-controls="sidebar" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0"></div>
+      <main id="main" tabindex="-1"></main>
+    </div>
+    <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+    <dialog id="avatar-crop" aria-labelledby="avatar-crop-title">
+      <header class="dialog-head"><h2 id="avatar-crop-title">Кадрирование</h2></header>
+      <form method="dialog">
+        <div class="dialog-body avatar-crop-body">
+          <div class="avatar-crop-view"><canvas width="256" height="256" tabindex="0" aria-label="Перетащите изображение или используйте стрелки"></canvas></div>
+          <label class="field">Масштаб<input type="range" min="1" max="5" step="0.01" value="1"></label>
+        </div>
+        <footer class="dialog-buttons"><button class="btn" value="cancel">Отмена</button><button class="btn primary" value="save">Применить</button></footer>
+      </form>
+    </dialog>
+    <dialog id="result-reader" aria-labelledby="result-title">
+      <header class="dialog-head"><h2 id="result-title"></h2><form method="dialog"><button class="btn small">Закрыть</button></form></header>
+      <div class="dialog-body detail-text" id="result-body"></div>
+    </dialog>
+    <dialog id="image-viewer" aria-labelledby="image-title">
+      <header class="image-topline"><h2 id="image-title"></h2><div class="actions">
+        <output id="image-position" aria-live="polite" hidden></output>
+        <button class="btn small" id="image-fit" type="button" title="Вписать в окно" aria-label="Вписать в окно">Вписать</button>
+        <button class="icon-btn" id="image-close" type="button" aria-label="Закрыть" title="Закрыть">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div></header>
+      <p class="image-markup-error" role="alert" hidden></p>
+      <div class="image-stage"></div>
+      <button class="icon-btn image-nav" id="image-previous" type="button" aria-label="Предыдущее изображение" title="Предыдущее изображение (←)" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>
+      </button>
+      <button class="icon-btn image-nav" id="image-next" type="button" aria-label="Следующее изображение" title="Следующее изображение (→)" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+      </button>
+      <div class="image-dock" hidden>
+        <form class="image-note-editor" hidden>
+          <textarea name="note" rows="2" maxlength="300" placeholder="Что изменить в этом месте?" aria-label="Текст пометки" required></textarea>
+          <div class="actions">
+            <button type="button" class="btn small" id="image-note-cancel">Отмена</button>
+            <button type="submit" class="btn small primary">Добавить</button>
+          </div>
+        </form>
+        <div class="image-options-slot" hidden>
+          <section class="image-color-picker" aria-label="Выбор цвета" hidden>
+            <button class="image-color-wheel" type="button" aria-label="Цветовой круг" title="Цветовой круг">
+              <span class="image-color-marker" aria-hidden="true"></span>
+            </button>
+            <div class="image-color-controls">
+              <label>Яркость<input id="image-color-value" type="range" min="0" max="100" value="100"></label>
+              <label>HEX<input id="image-color-hex" type="text" autocomplete="off" maxlength="7" spellcheck="false" value="#ff628a"></label>
+              <button class="image-tool" id="image-eyedropper" type="button" aria-pressed="false" title="Взять цвет с изображения">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 6 4 4m-6-2 4 4m-3-5 3-3a2 2 0 1 1 3 3l-3 3M5 19l1-4 7-7 3 3-7 7-4 1z"/></svg>Пипетка
+              </button>
+            </div>
+            <div class="image-picker-palette" role="group" hidden>
+              <button class="image-no-paint" id="image-no-shape-color" type="button" aria-label="Без цвета" aria-pressed="false" title="Без цвета"></button>
+            </div>
+          </section>
+          <div class="image-brush-options">
+            <div class="image-shape-options" hidden>
+              <div class="image-shape-kinds" role="group" aria-label="Фигура">
+                <button class="image-shape-choice" type="button" data-image-shape="rectangle" aria-label="Прямоугольник" aria-pressed="true" title="Прямоугольник">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="6.5" width="18" height="11" rx="1.5"/></svg>
+                </button>
+                <button class="image-shape-choice" type="button" data-image-shape="square" aria-label="Квадрат" aria-pressed="false" title="Квадрат">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15" rx="1.5"/></svg>
+                </button>
+                <button class="image-shape-choice" type="button" data-image-shape="circle" aria-label="Круг" aria-pressed="false" title="Круг">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/></svg>
+                </button>
+              </div>
+              <button class="image-shape-part" type="button" data-image-color-target="fill" aria-label="Цвет заливки" title="Цвет заливки">Заливка<span class="image-shape-color" aria-hidden="true"></span></button>
+              <button class="image-shape-part" type="button" data-image-color-target="outline" aria-label="Цвет контура" title="Цвет контура">Контур<span class="image-shape-color" aria-hidden="true"></span></button>
+            </div>
+            <div class="image-palette" role="group" aria-label="Цвет кисти">
+              <button id="image-custom-color" type="button" aria-label="Открыть цветовой круг" aria-expanded="false" title="Цветовой круг"></button>
+              <div class="image-swatches"></div>
+            </div>
+            <label class="image-width-label"><span>Толщина</span><input id="image-width" type="range" min="2" max="24" value="7"><output id="image-width-value">7</output></label>
+            <label class="image-style-label"><span>Штрих</span><select id="image-stroke-style"><option value="solid">Сплошной</option><option value="dashed">Пунктир</option></select></label>
+          </div>
+        </div>
+        <div class="image-toolbar" aria-label="Инструменты разметки">
+          <div class="image-tool-group">
+            <button type="button" class="image-tool" id="image-markup" data-image-tool="brush" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5 4 4M4 20l1-4L16 5a2 2 0 0 1 3 3L8 19z"/></svg>Кисть
+            </button>
+            <button type="button" class="image-tool" data-image-tool="shape" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="12" height="12" rx="2"/><circle cx="15.5" cy="15.5" r="5.5"/></svg>Фигуры
+            </button>
+            <button type="button" class="image-tool" data-image-tool="note" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 4H4v12h4v4l5-4h7zM8 8h8m-8 4h5"/></svg>Комментарий
+            </button>
+            <button type="button" class="image-tool" data-image-tool="eraser" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m13 5 6 6a2 2 0 0 1 0 3l-5 5H9l-5-5a2 2 0 0 1 0-3l6-6a2 2 0 0 1 3 0Zm-6 4 8 8m-1 2h7"/></svg>Ластик
+            </button>
+          </div>
+          <button class="image-tool" id="image-undo" type="button" aria-label="Отменить пометку" title="Отменить пометку">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6-4 4 4 4m-4-4h9a5 5 0 0 1 0 10h-2"/></svg>
+          </button>
+          <button class="btn primary small" id="image-apply" type="button">Применить</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="model-viewer" aria-labelledby="model-title">
+      <header class="dialog-head"><h2 id="model-title"></h2><button type="button" class="btn small" data-action="model-close">Закрыть</button></header>
+      <div id="model-full" class="model-preview"></div>
+    </dialog>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <input type="file" id="chat-file-picker" multiple hidden>
+  </body>
+</html>
