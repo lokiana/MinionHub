@@ -454,28 +454,29 @@ class Store {
   }
   remove(officeId, taskId) {
     const office = this.office(officeId);
-    const card = taskId === undefined ? null : this.task(officeId, taskId);
-    const entry = card ? { officeId, taskId } : { officeId };
+    const ids = taskId === undefined ? null : new Set([taskId].flat());
+    if (ids) for (const id of ids) this.task(officeId, id);
+    const entries = ids ? [...ids].map(id => ({ officeId, taskId:id })) : [{ officeId }];
     const oldTasks = office.tasks;
     const oldOffices = this.state.offices;
     const related = [];
-    if (card) {
-      office.tasks = oldTasks.filter(t => t !== card);
-      for (const t of office.tasks) if (t.relatedIds?.includes(taskId)) {
+    if (ids) {
+      office.tasks = oldTasks.filter(t => !ids.has(t.id));
+      for (const t of office.tasks) if (t.relatedIds?.some(id => ids.has(id))) {
         related.push([t, t.relatedIds]);
-        t.relatedIds = t.relatedIds.filter(id => id !== taskId);
+        t.relatedIds = t.relatedIds.filter(id => !ids.has(id));
       }
     } else this.state.offices = oldOffices.filter(o => o !== office);
-    (this.state.pendingDeletes ??= []).push(entry);
+    (this.state.pendingDeletes ??= []).push(...entries);
     try { this.save(); }
     catch (error) {
-      this.state.pendingDeletes.pop();
+      this.state.pendingDeletes.splice(this.state.pendingDeletes.length - entries.length);
       this.state.offices = oldOffices;
       office.tasks = oldTasks;
       for (const [t, ids] of related) t.relatedIds = ids;
       throw error;
     }
-    return { cleanupPending: !this.finishDeletion(entry) };
+    return { cleanupPending: entries.map(entry => this.finishDeletion(entry)).includes(false) };
   }
   finishDeletion(entry) {
     // Committing the board first lets the next launch finish interrupted cleanup.
@@ -827,7 +828,7 @@ class Store {
     const comment = task.comments[index];
     const current = comment?.questions?.find(q => !q.answerId);
     if (!current || current.id !== questionId) throw new Error('Вопрос уже изменился. Проверьте обсуждение.');
-    const answerText = required(text, 'Ответ');
+    const answerText = attachmentIds.length || markupIds.length ? clean(text) : required(text, 'Ответ');
     this.updateTaskMessages(task, () => {
       const answer = this.addComment(task, 'Вы', answerText, markupIds, attachmentIds);
       answer.questionId = questionId;
@@ -986,12 +987,22 @@ class Store {
     return this.requestRevision(officeId, task, required(text, 'Что нужно изменить?'), [], [],
       { versionId, fileId, number: index + 1, variant: variant + 1 });
   }
-  requestRevision(officeId, task, text, markupIds = [], attachmentIds = [], imageBase) {
+  requestRevision(officeId, task, text, markupIds = [], attachmentIds = [], imageBase, sourceId) {
     if (!['Done', AWAITING_APPROVAL].includes(task.status) || task.activeAgentId) {
       throw new Error('Дождитесь результата, чтобы отправить его на доработку.');
     }
     const last = task.comments.at(-1);
-    if (!clean(text) && (last?.author !== 'Вы' || last.text === 'Отправлено в To Do.')) throw new Error('Напишите, что нужно доработать.');
+    const source = sourceId ? task.comments.find(c=>c.id===sourceId) : last;
+    if (!clean(text) && (source?.author !== 'Вы' || source.questionId || source.text === 'Отправлено в To Do.')) {
+      throw new Error('Напишите, что нужно доработать.');
+    }
+    if (sourceId) {
+      const delivery = resultVersions(task).at(-1);
+      const deliveryIndex = task.comments.findIndex(c=>c.id===delivery?.commentId);
+      if (!delivery || deliveryIndex<0 || task.comments.indexOf(source)<=deliveryIndex) {
+        throw new Error('Это сообщение относится к предыдущей версии. Напишите новые правки.');
+      }
+    }
     const original = { ...task, comments: task.comments.slice(), outputs: task.outputs.slice() };
     const copies = [];
     try {
@@ -1017,7 +1028,7 @@ class Store {
         const comment = this.addComment(task, 'Вы', text, markupIds, attachmentIds);
         if (imageBase) comment.imageBase = imageBase;
       }
-      this.queueRevision(task, task.comments.at(-1).id);
+      this.queueRevision(task, clean(text) ? task.comments.at(-1).id : source.id);
       this.save();
     } catch (error) {
       for (const key of Object.keys(task)) if (!Object.hasOwn(original, key)) delete task[key];
@@ -1154,7 +1165,7 @@ class Store {
       shared: !forceFreshContext && input.shared === true, enabled: input.enabled !== false };
     if (existing) this.saveFields(existing, agent);
     else this.saveFields(office, { agents: [...office.agents, agent] });
-    return { id: agent.id };
+    return { id: agent.id, skillIds: agent.skillIds };
   }
   editAcceptanceTemplates(officeId, {kind, operation, text, id}) {
     const office = this.office(officeId);
@@ -1179,7 +1190,23 @@ class Store {
     this.saveFields(office,{acceptanceTemplates:{...office.acceptanceTemplates,[kind]:updated}});
     return updated;
   }
-  saveTask(officeId, input, persist = true) {
+  editDraft(officeId, taskId, before, changes) {
+    const task = this.task(officeId, taskId);
+    if (task.status !== 'Created' || task.activeAgentId) throw new Error('Карточка больше не в черновиках.');
+    if (['title','description','criteria'].some(field => task[field] !== before[field])) {
+      throw new Error('Черновик изменился. Повторите команду, чтобы Админ увидел новую версию.');
+    }
+    this.saveFields(task, changes);
+  }
+  queueTask(task, author) {
+    Object.assign(task, { status: 'To Do', queuedAt: stamp(), blocked: '', attempts: 0 });
+    delete task.humanDecision;
+    delete task.needsDecision;
+    delete task.reworkPending;
+    delete task.projectLock;
+    this.addComment(task, author, 'Отправлено в To Do.');
+  }
+  saveTask(officeId, input, persist = true, { queueAuthor } = {}) {
     const office = this.office(officeId);
     const existing = input.id && this.task(officeId, input.id);
     if (existing && existing.status !== 'Created') throw new Error('Для редактирования верните карточку в Created.');
@@ -1251,6 +1278,7 @@ class Store {
           added.push(this.file(officeId,task.id,file.id,'input'));
         }
       }
+      if (!existing && queueAuthor) this.queueTask(task, queueAuthor);
       if (persist) this.save();
     }
     catch (error) {

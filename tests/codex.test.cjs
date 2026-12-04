@@ -50,13 +50,25 @@ function harness({ commandGate } = {}) {
     callback();
   } });
   const bridge = new CodexBridge({ spawnProcess: () => child });
-  return { bridge, send, calls, events, reply: async id => replies.get(id) || (await once(events, 'reply/' + id))[0] };
+  return { bridge, send, calls, events, stdout: child.stdout,
+    reply: async id => replies.get(id) || (await once(events, 'reply/' + id))[0] };
 }
 
 const input = { cwd: process.cwd(), prompt: 'Task', model: 'test', writable: true, approvalMode: 'ask' };
 function finish(mock, threadId, items) {
   mock.send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-' + threadId, status: 'completed', items } } });
 }
+
+test('plain diagnostics and malformed frames do not interrupt an active Codex turn', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const started = once(mock.events, 'turn/start');
+  const work = mock.bridge.run(input);
+  const [{threadId}] = await started;
+  mock.stdout.write('Process diagnostic on stdout\r\n\r\n{"method":broken}\n');
+  finish(mock, threadId, [{type:'agentMessage', text:'Done'}]);
+  assert.equal((await work).text, 'Done');
+});
 
 test('account logout is sent to the configured Codex connection', async t => {
   const mock=harness();

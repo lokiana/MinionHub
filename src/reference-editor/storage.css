@@ -788,3 +788,11 @@ body.minion-embedded .projectMenu button:hover,body.minion-embedded .projectMenu
 .hexEyedropper svg {width:15px;height:15px}
 .hexEyedropper:hover,.hexEyedropper:focus-visible {background:var(--hub-active)}
 body.minion-embedded .panelColorFields {grid-template-columns:minmax(45px,1.55fr) 22px repeat(3,minmax(0,1fr))}
+.referenceChatButton { display: none }
+body.minion-embedded .referenceChatButton {
+  position: fixed; display: grid; place-items: center; z-index: 35; right: 26px; bottom: 42px;
+  width: 40px; height: 40px; padding: 0; border-radius: 50%;
+  background: var(--hub-chrome); color: var(--hub-text); border: 1px solid var(--hub-control);
+  box-shadow: 0 4px 14px #0004;
+}
+.referenceChatButton svg { width: 17px; height: 17px }

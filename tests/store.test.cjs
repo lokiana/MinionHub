@@ -168,6 +168,23 @@ test('a clarification answer can include a file and still match a suggested answ
   assert.equal(task.status,'In Progress');
   assert.equal(task.clarificationCheck,undefined);
 });
+test('a clarification accepts a Blender attachment without text', t => {
+  const {store,office,root} = setup(t);
+  const {id} = store.saveTask(office.id,{title:'Стадион',kind:'image'});
+  const task = store.task(office.id,id);
+  const source = path.join(root,'stadium.blend');
+  fs.writeFileSync(source,'BLENDER fixture');
+  const prompt = store.addComment(task,'Agent','Приложите модель стадиона');
+  store.askClarification(task,prompt,[{text:'Где исходная модель?',options:[]}],'In Progress',0);
+  const questionId = prompt.questions[0].id;
+  assert.throws(()=>store.answerClarification(task,questionId,''),/Ответ/);
+  store.sendDiscussionFiles(office.id,task,{questionId,text:'',files:[{id:'model',path:source}]});
+  const answer = task.comments.find(comment=>comment.questionId===questionId);
+  assert.equal(answer.text,'');
+  assert.deepEqual(answer.attachmentIds,[task.attachments[0].id]);
+  assert.equal(task.status,'In Progress');
+  assert.equal(task.clarificationCheck,prompt.id);
+});
 test('typed task requirements and picked attachments survive a reload and edit', t => {
   const {store,office,root}=setup(t);
   const input=path.join(root,'reference.png');

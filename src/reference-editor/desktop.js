@@ -1,5 +1,6 @@
 // Application chrome and project library; existing boards retain their data format.
 const icons={
+ chat:'<path d="M4 4h16v12H9l-5 4z"/>',
  boardsGrid:'<rect x="3" y="3" width="7" height="7" rx="1.2"/><rect x="14" y="3" width="7" height="7" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/><rect x="14" y="14" width="7" height="7" rx="1.2"/>',
  home:'<path d="m3 10 9-7 9 7v11h-6v-7H9v7H3z"/>',
  eye:'<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
@@ -21,6 +22,9 @@ const icons={
 };
 function icon(name){return `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${icons[name]||icons.image}</svg>`;}
 function uiButton(label,iconName,action){const b=document.createElement('button');b.type='button';b.title=label;b.setAttribute('aria-label',label);b.innerHTML=icon(iconName);b.onclick=action;return b;}
+const referenceChatButton=uiButton('Открыть быстрый чат','chat',()=>window.refdi.requestChat());
+referenceChatButton.className='referenceChatButton';
+document.body.append(referenceChatButton);
 let home=true,section='all',query='',sort='updated',tabIds=[],activeFolder=null,viewPositions=new Map(),galleryToken=0;
 try{tabIds=JSON.parse(localStorage.getItem('minion-reference-tabs-'+window.refdi.bootstrap.officeId)||'[]').filter(id=>data.projects.some(p=>p.id===id));}catch{}
 if(!tabIds.length&&data.active)tabIds=[data.active];

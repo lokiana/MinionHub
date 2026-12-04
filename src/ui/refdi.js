@@ -3,6 +3,17 @@ let refdiHostSignature = '';
 let refdiHostFrame;
 let refdiHostObserver;
 
+window.addEventListener('keydown', event => {
+  if (view !== 'references' || !(event.ctrlKey || event.metaKey) || event.altKey ||
+      event.code !== 'KeyV' || event.defaultPrevented ||
+      event.target?.closest?.('input,textarea,select,[contenteditable],.quick-chat-floating,dialog') ||
+      document.querySelector('dialog[open]')) return;
+  const office = selectedOffice();
+  if (!office || !refdiView(office).ready) return;
+  event.preventDefault();
+  invoke('refdi.paste', {officeId:office.id}).catch(showImageDropError);
+});
+
 function refdiView(office) {
   if (!refdiViews.has(office.id)) refdiViews.set(office.id, {});
   return refdiViews.get(office.id);
@@ -38,10 +49,16 @@ function syncRefdiHost() {
     let data = {};
     if (view === 'references' && host && pane && !pane.error) {
       const rect = host.getBoundingClientRect();
-      const x = Math.max(0, Math.round(rect.left));
+      let x = Math.max(0, Math.round(rect.left));
       const y = Math.max($('.topbar',main)?.getBoundingClientRect().bottom || 0, Math.round(rect.top));
-      const width = Math.max(0, Math.round(Math.min(innerWidth,rect.right)-x));
-      const height = Math.max(0, Math.round(Math.min(innerHeight,rect.bottom)-y));
+      const panel = $('.quick-chat-floating',main)?.getBoundingClientRect();
+      let right=Math.min(innerWidth,rect.right);
+      if(panel && panel.left<right && panel.right>x) {
+        if(panel.left-x >= right-panel.right) right=panel.left;
+        else x=Math.ceil(panel.right);
+      }
+      const width = Math.max(0, Math.floor(right-x));
+      const height = Math.max(0, Math.floor(Math.min(innerHeight,rect.bottom)-y));
       data = { officeId: office.id, canAttach: office.tasks.some(task => ['Created', clarificationStage].includes(task.status)), visible: !document.querySelector('dialog[open]') && width > 0 && height > 0,
         bounds: { x, y, width, height } };
     }
@@ -113,10 +130,7 @@ async function refdiAction(action, node, office) {
     try {
       const { active, boards } = await invoke('refdi.boards', common);
       if (!boards.length) {
-        closeDialog();
-        view = 'references';
-        message('Создайте доску для референсов');
-        render();
+        message('Изображение не отправлено: в этом проекте пока нет досок. Создайте доску на вкладке «Референсы» и повторите отправку.', true);
         return;
       }
       const projectId = boards.length === 1 ? boards[0].id : await pickReferenceBoard(boards, active);

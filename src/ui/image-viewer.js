@@ -654,7 +654,8 @@ function createImageViewer(dialog) {
       const images=await Promise.all(panels
         .map(panel=>annotatedImage(panel,current.callbacks.loadSource)));
       if(session!==current || !dialog.open) return;
-      current.callbacks.apply(images,cleared);
+      await current.callbacks.apply(images,cleared);
+      if(session!==current || !dialog.open) return;
       dialog.close();
       current.callbacks.focusChat();
     } catch(reason) {

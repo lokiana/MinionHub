@@ -3,6 +3,7 @@ const fsp = require('node:fs/promises')
 const path = require('node:path')
 const os = require('node:os')
 const { pathToFileURL } = require('node:url')
+const { downloadDroppedImage } = require('./dropped-image.cjs')
 
 const editorPage = path.join(__dirname, 'reference-editor', 'index.html')
 const editorUrl = pathToFileURL(editorPage).href
@@ -31,7 +32,7 @@ function boardImage(data, limit) {
     ? image.resize(width >= height ? { width: limit } : { height: limit }) : image
 }
 
-function createReferenceView(window, library, officeFor, onError, getAvatar = () => "") {
+function createReferenceView(window, library, officeFor, onError, getAvatar = () => "", openExternal = url => require('electron').shell.openExternal(url)) {
   const records = new Map()
   let current
   let requested
@@ -67,10 +68,13 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
     requestAttach: (office, _args, sender) => {
       if (current?.view.webContents === sender && requested?.visible && requested.canAttach) window.webContents.send('office:reference-attach', office.id)
     },
+    requestChat: (_office, _args, sender) => {
+      if (current?.view.webContents === sender && requested?.visible) window.webContents.send('office:reference-chat')
+    },
     openLink: (_office, value) => {
       const url = new URL(value)
       if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Нужна веб-ссылка.')
-      return require('electron').shell.openExternal(url.href)
+      return openExternal(url.href)
     },
     save: (office, args, sender) => library.update(office,
       records.get(sender.id).temporary ? { ...args, active: null } : args, sender),
@@ -81,6 +85,7 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
       await library.flush(office)
       return board
     },
+    downloadDroppedImage: (_office, url) => downloadDroppedImage(url),
     pickImages: async () => {
       const result = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'], filters: [filter] })
       return Promise.all(result.filePaths.map(async file => ({
@@ -154,12 +159,15 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
 
   async function retire(record) {
     if (!record) return
-    record.view.setVisible(false)
-    if (!record.view.webContents.isDestroyed() && !record.view.webContents.isCrashed()) {
-      await run(record, 'window.refdiPrepareClose?.()')
+    try {
+      record.view.setVisible(false)
+      if (!record.view.webContents.isDestroyed() && !record.view.webContents.isCrashed()) {
+        await run(record, 'window.refdiPrepareClose?.()')
+      }
+    } finally {
+      try { await library.flush(record.office) }
+      finally { remove(record) }
     }
-    await library.flush(record.office)
-    remove(record)
   }
 
   async function create(office, temporary = false) {
@@ -222,9 +230,11 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
       }))
       current.view.setBounds(bounds)
       current.view.setVisible(target.visible)
-      if (target.visible && !current.shown) {
-        current.shown = true
+      const becameVisible = target.visible && !current.shown
+      current.shown = Boolean(target.visible)
+      if (becameVisible) {
         await run(current, 'if(!home)focusLayersOnBoard(null)')
+        if (window.isFocused()) current.view.webContents.focus()
       }
     })
   }
@@ -233,6 +243,10 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
     return enqueue(async () => {
       if (current?.office.id !== office.id) throw new Error('Откройте вкладку «Референсы».')
       if (action === 'home') return run(current, 'showHome()')
+      if (action === 'paste') {
+        if (!current.shown) return
+        return run(current, 'home ? toast("Откройте доску для вставки") : pasteCopiedLayers()')
+      }
       if (action === 'create') {
         void run(current, 'createProject()').catch(error => console.error(error))
         current.view.webContents.focus()
@@ -240,7 +254,9 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
       }
       if (action === 'open') {
         library.board(office, id)
-        return run(current, 'window.refdiRefreshLibrary?.();openProject(' + JSON.stringify(id) + ');focusLayersOnBoard(null)')
+        const result = await run(current, 'window.refdiRefreshLibrary?.();openProject(' + JSON.stringify(id) + ');focusLayersOnBoard(null)')
+        if (window.isFocused()) current.view.webContents.focus()
+        return result
       }
       if (action === 'addImages') {
         const opened = await run(current, '(()=>{if(home)return false; $("#addImage").click();return true;})()')

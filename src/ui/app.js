@@ -65,6 +65,7 @@ const symbols = {
   close: '<path d="m6 6 12 12M6 18 18 6"/>',
   chat: '<path d="M4 4h16v12H9l-5 4V4Z"/>',
   reply: '<path d="m9 5-5 5 5 5m-5-5h8a7 7 0 0 1 7 7v2"/>',
+  chatDockRight: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4z" class="quick-chat-dock-edge"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
   clip: '<path d="m8 14 8-8a3 3 0 0 1 4 4l-10 10a5 5 0 0 1-7-7L13 3"/>',
   lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/>',
@@ -197,9 +198,9 @@ async function refresh() {
     state = next;
     participantsByTask=Map.groupBy(state.participants||[],p=>p.officeId+'\0'+p.taskId);
     applyTheme(state.theme);
-    if (!selectedOffice()) useOffice(state.offices[0]?.id || '');
+    if (!selectedOffice() && !detachedQuickChat) useOffice(state.offices[0]?.id || '');
     render();
-    if (!previewReady) {
+    if (!previewReady && !detachedQuickChat) {
       previewReady = true;
       window.office.invoke('preview.ready').catch(console.error);
     }
@@ -370,7 +371,7 @@ function avatarPicker(avatar, scope, mark) {
     ${avatar?iconButton('Убрать аватарку',scope+'-avatar-clear','close'):''}</div>`;
 }
 function initNavigation() {
-  sidebar.innerHTML=`<div class="brand" aria-label="Minion hub"><span class="brandmark" aria-hidden="true"><b></b><b></b><b></b></span><span class="brand-label">Minion hub</span></div>
+  sidebar.innerHTML=`<div class="brand" aria-label="Minion hub"><span class="brandmark" aria-hidden="true"><b></b><b></b><b></b></span><span class="brand-label">Minion hub <small class="brand-version"></small></span></div>
     <button type="button" class="sidebar-toggle" data-action="sidebar-toggle" aria-controls="sidebar-content"></button>
     <section id="sidebar-content" class="side-group project-group" aria-label="Проекты">
       <div class="side-label"><span id="projects-label">Проекты</span>${iconButton('Создать проект','office-new','plus','side-icon')}</div>
@@ -477,24 +478,28 @@ function queueLabel(o) {
 function projectTabs() {
   return `<nav class="project-tabs" aria-label="Разделы проекта">
     <button type="button" data-action="view" data-id="board"${view==='board'?' aria-current="page"':''}>${icon('board')}${names.board}</button>
-    <button type="button" data-action="view" data-id="references"${view==='references'?' aria-current="page"':''}>${icon('image')}Референсы</button></nav>`;
+    <button type="button" data-action="view" data-id="references"${view==='references'?' aria-current="page"':''}>${icon('image')}Референсы</button>
+    <button type="button" data-action="quick-chat"${view==='chat'?' aria-current="page"':''}>${icon('chat')}Чат</button></nav>`;
 }
-function renderProject(o) {
+function projectToolbar(o) {
   const settingsOpen=view==='settings';
   const toolbarView=settingsOpen?settingsReturnView:view;
   const queueWaiting=o.paused||!o.projectPath||!state.account?.signedIn;
   const queue=`<div class="queue-control"${o.pauseReason?` title="${esc(o.pauseReason)}"`:''}>
     <span class="queue-state${queueWaiting?' queue-waiting':''}"><span class="dot" aria-hidden="true"></span>${queueLabel(o)}</span>
     ${iconButton(o.paused?'Возобновить очередь':'Приостановить очередь','pause',o.paused?'play':'pause')}</div>`;
-  const topbar=`<header class="topbar project-toolbar"${settingsOpen?' data-settings-open':''}><div class="project-toolbar-start">
+  return `<header class="topbar project-toolbar"${settingsOpen?' data-settings-open':''}><div class="project-toolbar-start">
     <strong class="toolbar-project-name" title="${esc(o.name)}">${esc(o.name)}</strong>
     <button class="icon-btn project-settings-toggle" type="button" data-action="project-settings-toggle" data-id="${esc(o.id)}"
       aria-label="Настройки проекта" aria-pressed="${settingsOpen}" title="${settingsOpen?'Закрыть настройки проекта':names.settings}">${icon('settings')}</button>
     ${projectTabs()}</div>
     ${toolbarView==='board'?`<div class="project-toolbar-actions">${o.projectPath?'':button('Привязать папку проекта','folder','folder','small')}${queue}</div>`:''}</header>`;
-  if(settingsOpen) return `${topbar}<div class="workspace">
+}
+function renderProject(o) {
+  const topbar=projectToolbar(o);
+  if(view==='settings') return `${topbar}<div class="workspace">
     <header class="workspace-head settings-workspace-head"><h1>${names.settings}</h1>
-      ${button(settingsReturnView==='references'?'Назад к референсам':'Назад к доске','view','back','small',{id:settingsReturnView})}</header>
+      ${button(settingsReturnView==='chat'?'Назад к чату':settingsReturnView==='references'?'Назад к референсам':'Назад к доске','view','back','small',{id:settingsReturnView})}</header>
     ${renderSettings(o)}</div>`;
   if(view==='references') return `${topbar}<div class="project-workspace references-workspace">${renderReferences(o)}</div>`;
   return `${topbar}<div class="project-workspace board-workspace">${renderBoard(o)}</div>`;
@@ -502,8 +507,11 @@ function renderProject(o) {
 function render() {
   renderNav();
   const o=selectedOffice();
-  const content=o?renderProject(o):`<div class="workspace"><div class="welcome"><h1>Проекты</h1><p>Создайте проект, выберите его папку и передайте первую карточку агенту.</p>${button('Создать проект','office-new','plus','primary')}</div></div>`;
+  selectQuickChatProject(o?.id || '');
+  $('.brand-version',sidebar).textContent=state.version||'';
+  const content=detachedQuickChat?renderFloatingChat():view==='chat'?renderQuickChat(o):(o?renderProject(o):`<div class="workspace"><div class="welcome"><h1>Проекты</h1><p>Создайте проект, выберите его папку и передайте первую карточку агенту.</p>${button('Создать проект','office-new','plus','primary')}</div></div>`)+renderFloatingChat();
   if(content !== mainSignature && !dragTask) {
+    saveQuickChatScroll();
     const sameOffice=main.dataset.office===officeId;
     const pos=sameOffice?$('.board-scroll',main)?.scrollLeft || 0:0;
     const lanePositions=sameOffice?$$('.lane-list',main).map(list=>list.scrollTop):[];
@@ -511,9 +519,28 @@ function render() {
     const value=input?.value;
     const focused=input && document.activeElement===input;
     const focusedButton=main.contains(document.activeElement) && document.activeElement.closest('button[data-action]');
+    const chatForm=sameOffice && main.contains(document.activeElement) &&
+      document.activeElement.matches('.quick-chat-editor') && document.activeElement.closest('.quick-chat-composer');
+    const chatInput=chatForm?.elements?.text;
+    const chatSelection=chatInput && RichText.selection(chatInput);
+    const selectedMessage=sameOffice && captureQuickChatSelection();
     main.innerHTML=content;
     main.dataset.office=officeId;
     RichText.mount(main);
+    if(view==='chat' || floatingChatOpen) {
+      restoreQuickChatChips();
+      restoreQuickChatScroll();
+      positionFloatingChat();
+    }
+    if(chatInput) {
+      const matchingChat=$$('.quick-chat-composer',main).find(form=>form.dataset.id===chatForm.dataset.id);
+      const replacementInput=matchingChat?.elements.text;
+      if(replacementInput) {
+        RichText.visible(replacementInput).focus({preventScroll:true});
+        if(replacementInput.value===chatInput.value && chatSelection) RichText.restoreSelection(replacementInput,chatSelection);
+        else RichText.end(replacementInput);
+      }
+    }
     observeRefdiHost();
     const scroller=$('.board-scroll',main);
     if(scroller) scroller.scrollLeft=pos;
@@ -525,12 +552,14 @@ function render() {
         b.dataset.id===focusedButton.dataset.id && b.dataset.task===focusedButton.dataset.task);
       replacementButton?.focus({preventScroll:true});
     }
+    if(selectedMessage) restoreQuickChatSelection(selectedMessage);
     mainSignature=content;
   }
   if (mode?.officeId !== officeId && mode?.type!=='office-new' && mode?.type!=='account') closeDialog();
   if(mode && dialog.open) renderDialog(false);
   if(imageViewer.open && (imageViewer.dataset.office!==officeId ||
       (imageViewer.dataset.task && !taskBy(imageViewer.dataset.task)))) imageViewer.close();
+  floatChatAboveReferences();
 }
 function renderBoard(o) {
   const approvals=(state.approvals||[]).filter(a=>a.officeId===o.id);
@@ -566,7 +595,8 @@ function taskCommentGroups(office,task) {
     if(comment.source==='discussion') discussion.push(comment);
     else if(!comment.agentId && !comment.questions?.length && (comment.author==='Офис' ||
       (comment.author==='Вы' && comment.text==='Отправлено в To Do.'))) events.push(comment);
-    else if(!reviewers.has(comment.agentId) || comment.questions?.length) discussion.push(comment);
+    else if((comment.source!=='review' && !reviewers.has(comment.agentId)) ||
+      comment.questions?.length || comment.outcome==='changes') discussion.push(comment);
   }
   return {events,discussion,reviewers};
 }
@@ -741,7 +771,7 @@ function renderOfficeSkills(o) {
   return `<section class="office-settings-pane"><header class="office-pane-head"><div><h2>Навыки проекта</h2><p class="subtle">Включённые навыки доступны в профилях агентов.</p></div>
     </header>${state.skills.length?`<div class="skill-list">${state.skills.map(s=>{
       const enabled=o.enabledSkillIds.includes(s.id);
-      return `<div class="office-skill">${skillInfo(s)}<button class="btn small skill-switch" type="button" ${attrs({action:'skill-toggle',id:s.id})} role="switch" aria-label="${esc(s.name)}" aria-checked="${enabled}">${enabled?'Включён':'Выключен'}</button></div>`;
+      return `<div class="office-skill">${skillInfo(s)}<button class="skill-switch" type="button" ${attrs({action:'skill-toggle',id:s.id})} role="switch" aria-label="${esc(s.name)}" aria-checked="${enabled}"><span class="skill-switch-track" aria-hidden="true"></span><span aria-hidden="true">${enabled?'Включён':'Выключен'}</span></button></div>`;
     }).join('')}</div>`:`<p class="office-empty subtle">Общая библиотека пока пуста.</p>${button('Открыть библиотеку навыков','account','book','small',{section:'skills'})}`}</section>`;
 }
 function renderSkillLibrary() {
@@ -916,7 +946,10 @@ function renderDialog(force=false) {
   } else if(mode.type==='account') {
     text=renderProfile();
   } else if(mode.type==='confirm') {
-    text=`${dialogHeader(mode.title)}<div class="dialog-body"><p class="detail-text">${esc(mode.body)}</p></div><footer class="dialog-buttons">${button('Отмена','confirm-back')}${button(mode.caption,'confirm-do','','primary')}</footer>`;
+    text=mode.operation==='quick-chat-delete'
+      ? `<div class="quick-chat-confirm-title" id="quick-chat-confirm-title">Удалить чат?</div>
+         <footer class="dialog-buttons">${button('Нет','confirm-back')}${button('Да','confirm-do','','primary')}</footer>`
+      : `${dialogHeader(mode.title)}<div class="dialog-body"><p class="detail-text">${esc(mode.body)}</p></div><footer class="dialog-buttons">${button('Отмена','confirm-back')}${button(mode.caption,'confirm-do','','primary')}</footer>`;
   }
   if(text===dialogSignature && !force) return;
   const oldComment=$('[name="comment"]',dialog);
@@ -938,6 +971,7 @@ function renderDialog(force=false) {
   const expanded=!force?$$('details.previous-result[open]',dialog).map(el=>el.dataset.batch):[];
   const expandedMessages=new Set(!force?$$('.agent-message[open]',dialog).map(el=>el.closest('[data-message]').dataset.message):[]);
   dialog.className={task:'task-window','task-new':'task-form-window','task-edit':'task-form-window','tag-color':'tag-color-window',account:'account-window'}[mode.type]||'';
+  dialog.classList.toggle('quick-chat-confirm',mode.operation==='quick-chat-delete');
   CSS.highlights?.delete('chat-recipient');
   dialog.innerHTML=text;
   RichText.mount(dialog);
@@ -1730,7 +1764,8 @@ function commentBlock(comment,office,task,questions,clarification='',{replyId=co
   let kind='agent', mark='users';
   if(!comment.agentId && comment.author==='Вы') { kind='human'; mark='user'; }
   else if(!comment.agentId && comment.author==='Офис') { kind='office'; mark='office'; }
-  else if(agent?.role==='reviewer' || (comment.agentId && comment.agentId===task.reviewerId)) { kind='review'; mark='checklist'; }
+  else if(comment.source==='review' || agent?.role==='reviewer' || (comment.agentId && comment.agentId===task.reviewerId)) { kind='review'; mark='checklist'; }
+  const reviewChanges=kind==='review' && comment.outcome==='changes';
   const replyTo=questions.get(comment.questionId);
   const quoted=discussionReplyTarget(task,comment.replyToId);
   const avatar=kind==='human'?state.userAvatar:agent?.avatar;
@@ -1751,6 +1786,7 @@ function commentBlock(comment,office,task,questions,clarification='',{replyId=co
     ${canCopy||canReply?`<span class="chat-message-actions">${canCopy?iconButton('Скопировать сообщение','chat-copy','copy','icon-btn',{id:replyId}):''}
       ${canReply?iconButton(activeId?'Ответить на вопрос':'Ответить на сообщение','chat-reply','reply','icon-btn',{id:replyId,question:activeId||''}):''}</span>`:''}</header>
     <div class="entry-bubble">
+    ${reviewChanges?`<div class="review-changes-label">${icon('reply')} На доработку</div>`:''}
     ${replyTo?`<blockquote>${renderInline(replyTo.text)}</blockquote>`:''}
     ${quoted?`<blockquote><b>${esc(quoted.author)}</b><br>${esc(replyExcerpt(quoted.text))}</blockquote>`:''}
     ${collapse?`<details class="agent-message"><summary><span class="agent-message-preview">${renderInline(comment.text,{links:false})}</span>
@@ -1818,6 +1854,7 @@ function taskDiscussion(office,task,comments,activity) {
   const previews=discussionPreviews(task.id);
   const canRevise=!current && canReviseResult(task) && !viewingOlderResult(task);
   const revising=canRevise && !reply && Boolean(mode.reviseDiscussion);
+  const revisionSource=revising && task.comments.find(comment=>comment.id===mode.reviseSourceId);
   const chatTitle=reply?'Ответ на сообщение':current?'Ответ на вопрос агента':revising?'Что нужно доработать?':'Сообщение или @имя агента';
   const sendLabel=reply||current?'Ответить':revising?'Отправить правки':'Отправить';
   const disabled=!reply && (Boolean(task.clarificationCheck) || (task.status===clarificationStage && (!current || task.activeAgentId)));
@@ -1837,11 +1874,14 @@ function taskDiscussion(office,task,comments,activity) {
     <div class="chat-log" role="log" tabindex="0" aria-label="Сообщения">
       ${comments.length||activity.length?discussionMessages(comments,office,task,current,activity):typing?'':'<p class="chat-empty subtle">Здесь будут сообщения по карточке.</p>'}${typing}
     </div>
-    <form class="comment-form" id="task-comment-form" data-form="comment" ${attrs({question:questionId,reply:reply?replyToId:'',revision:revising?'yes':''})}>
+    <form class="comment-form" id="task-comment-form" data-form="comment" ${attrs({question:questionId,reply:reply?replyToId:'',revision:revising?'yes':'','revision-source':revisionSource?.id})}>
+      ${revisionSource?`<div class="chat-reply-preview"><div><b>Правки из обсуждения</b><p>${esc(replyExcerpt(revisionSource.text))}</p></div>
+        ${iconButton('Написать новые правки','chat-revise-clear-source','close')}</div>`:''}
       ${reply?`<div class="chat-reply-preview" id="chat-reply-preview"><div><b>${esc(reply.author)}</b><p>${esc(replyExcerpt(reply.text))}</p></div>
         ${iconButton('Отменить ответ','chat-reply-clear','close')}</div>`:''}
       ${previews?`<div class="chat-attachments chat-attachments-drafts" aria-label="Вложения к сообщению">${previews}</div>`:''}
-      ${formatEditor(`<textarea name="comment" ${previews && !questionId?'':'required'} aria-label="${chatTitle}" ${reply?'aria-describedby="chat-reply-preview"':questionId?'aria-describedby="active-question"':''} placeholder="${chatTitle}" ${disabled?'disabled':''}></textarea>`,{disabled,mention:!disabled && !questionId && !revising,chatActions})}
+      ${formatEditor(`<textarea name="comment" aria-label="${chatTitle}" ${reply?'aria-describedby="chat-reply-preview"':questionId?'aria-describedby="active-question"':''} placeholder="${revisionSource?'Или напишите новые правки…':chatTitle}" ${disabled?'disabled':''}></textarea>`,{disabled,mention:!disabled && !questionId && !revising,chatActions})}
+      <p class="comment-input-error" role="alert" hidden>Напишите сообщение или прикрепите файл.</p>
       <div class="chat-mentions" id="chat-mentions" role="group" aria-label="Позвать агента" hidden></div>
     </form></section>`;
 }
@@ -1885,6 +1925,13 @@ function activeMention(surface) {
   const match=/(?:^|[\s([{,;])@([^@\r\n!?;:,.()[\]{}]*)$/u.exec(node.data.slice(0,offset));
   return match?{node,offset,start:offset-match[1].length-1,query:match[1].trim().toLowerCase()}:null;
 }
+function renderAgentMentionRows(agents,action,chatId) {
+  return agents.map(agent=>`<button type="button" class="agent-mention-row"
+    ${attrs(chatId?{action,id:chatId,value:agent.id}:{action,id:agent.id})}>
+    ${messageAvatar(agent.avatar,roleIcons[agent.role],'agent-mention-avatar')}
+    <span>${esc(agent.name)}</span>
+  </button>`).join('');
+}
 function showChatMentions(form,all=false) {
   const menu=$('.chat-mentions',form), trigger=$('[data-action="chat-mention"]',form);
   if(!trigger) return;
@@ -1893,7 +1940,7 @@ function showChatMentions(form,all=false) {
     (all || agent.name.toLowerCase().includes(mention.query))).slice(0,12):[];
   menu.hidden=!agents.length;
   trigger.setAttribute('aria-expanded',String(!menu.hidden));
-  menu.innerHTML=agents.map(agent=>button(agent.name,'chat-mention-agent',roleIcons[agent.role],'small',{id:agent.id})).join('');
+  menu.innerHTML=renderAgentMentionRows(agents,'chat-mention-agent');
 }
 function insertChatMention(form,agent) {
   const input=form.elements.comment;
@@ -2162,31 +2209,34 @@ function showImageSeries(node,task,sourceKind,file) {
   }
   open(start);
 }
+async function addDiscussionFiles(selected,session,stage=false) {
+  const key=discussionKey(session.id);
+  const entries=stage?await Promise.all(selected.map(async file=>[file,await droppedFilePath(file)])):
+    selected.map(file=>[file,window.office.fileFromDrop(file)]);
+  if(mode!==session || inFlight) return;
+  const drafts=taskFiles(session.id)||new Map();
+  const paths=new Set([...drafts.values()].map(item=>item.path));
+  for(const [file,picked] of entries) {
+    if(!picked || paths.has(picked.path)) continue;
+    let image;
+    if(isImageFile(picked) && !/\.tiff?$/i.test(picked.name)) {
+      image=/\.svg$/i.test(picked.name)?file.slice(0,file.size,'image/svg+xml'):file;
+    }
+    drafts.set(crypto.randomUUID(),{...picked,image,url:image?URL.createObjectURL(image):null});
+    paths.add(picked.path);
+  }
+  if(drafts.size) fileDrafts.set(key,drafts);
+  renderDialog();
+  RichText.visible($('[name="comment"]',dialog))?.focus({preventScroll:true});
+}
 function pickDiscussionFiles() {
   const input=$('#chat-file-picker');
-  const session=mode, key=discussionKey(session.id);
+  const session=mode;
   input.onchange=()=>{
     const selected=[...input.files];
     input.value='';
     input.onchange=null;
-    if(mode!==session || inFlight) return;
-    try {
-      const drafts=taskFiles(session.id)||new Map();
-      const paths=new Set([...drafts.values()].map(item=>item.path));
-      for(const file of selected) {
-        const picked=window.office.fileFromDrop(file);
-        if(!picked || paths.has(picked.path)) continue;
-        let image;
-        if(isImageFile(picked) && !/\.tiff?$/i.test(picked.name)) {
-          image=/\.svg$/i.test(picked.name)?file.slice(0,file.size,'image/svg+xml'):file;
-        }
-        drafts.set(crypto.randomUUID(),{...picked,image,url:image?URL.createObjectURL(image):null});
-        paths.add(picked.path);
-      }
-      if(drafts.size) fileDrafts.set(key,drafts);
-      renderDialog();
-      RichText.visible($('[name="comment"]',dialog))?.focus({preventScroll:true});
-    } catch(error) { message(shortError(error),true); }
+    addDiscussionFiles(selected,session).catch(error=>message(shortError(error),true));
   };
   input.click();
 }
@@ -2222,6 +2272,12 @@ function showAdjacentComparison(task,index,fileId) {
 }
 async function doAction(node) {
   const action=node.dataset.action;
+  if(action==='confirm-do' && mode?.operation==='quick-chat-delete') {
+    const target=mode.id;
+    closeDialog();
+    return handleQuickChat({dataset:{action:'quick-chat-delete-confirmed',id:target}});
+  }
+  if(action==='quick-chat' || action.startsWith('quick-chat-')) return handleQuickChat(node);
   if(action==='sidebar-toggle' || action==='sidebar-search') {
     setSidebarCollapsed(action==='sidebar-toggle' && !sidebarCollapsed);
     if(action==='sidebar-search') $('#project-search',sidebar).focus();
@@ -2240,6 +2296,17 @@ async function doAction(node) {
   if(action==='chat-revise' && mode?.type==='task' && canReviseResult(taskBy(mode.id))) {
     if(mode.replyToId) selectDiscussionReply('');
     mode.reviseDiscussion=!mode.reviseDiscussion;
+    const task=taskBy(mode.id);
+    const deliveryIndex=task.comments.findIndex(comment=>comment.id===task.versions.at(-1)?.commentId);
+    mode.reviseSourceId=mode.reviseDiscussion && deliveryIndex>=0 ?
+      task.comments.slice(deliveryIndex+1).findLast(comment=>comment.author==='Вы' && !comment.questionId &&
+        comment.text!=='Отправлено в To Do.' && (comment.text || comment.markupIds?.length || comment.attachmentIds?.length))?.id : undefined;
+    renderDialog();
+    RichText.visible($('[name="comment"]',dialog))?.focus({preventScroll:true});
+    return;
+  }
+  if(action==='chat-revise-clear-source' && mode?.type==='task') {
+    delete mode.reviseSourceId;
     renderDialog();
     RichText.visible($('[name="comment"]',dialog))?.focus({preventScroll:true});
     return;
@@ -2500,7 +2567,7 @@ async function doAction(node) {
     const project=state.offices.find(item=>item.id===id);
     if(!project) return;
     if(action!=='office' && (view!=='settings' || officeId!==id)) {
-      settingsReturnView=officeId===id && view==='references'?'references':'board';
+      settingsReturnView=officeId===id && ['references','chat'].includes(view)?view:'board';
     }
     closeDialog();
     useOffice(id);
@@ -2714,6 +2781,17 @@ async function doAction(node) {
   } finally { inFlight=false; node.disabled=false; }
 }
 async function submitForm(form) {
+  if(form.dataset.form==='quick-chat-rename') {
+    const chat=chatById(form.dataset.id);
+    const title=form.elements.title.value.trim();
+    if(!chat || !title) return;
+    chat.title=title;
+    chat.renaming=false;
+    saveQuickChats();
+    render();
+    return;
+  }
+  if(form.dataset.form==='quick-chat') return sendQuickChat(form);
   if(form.dataset.form==='profile-name' && mode?.type==='account') {
     const field=form.elements.name;
     const name=field.value.trim();
@@ -2762,8 +2840,15 @@ async function submitForm(form) {
       const agent={name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),writable:str('writable')==='yes',approvalMode:str('approvalMode'),shared:data.has('shared'),enabled:data.has('enabled'),allowSubagents,subagentModel};
       if(mode.id) agent.id=mode.id;
       if(mode.agentAvatar!==undefined) agent.avatar=mode.agentAvatar;
-      await invoke('agent.save',{...common,agent});
+      const saved=await invoke('agent.save',{...common,agent});
+      if(agent.skillIds.some(id=>!saved.skillIds.includes(id))) {
+        throw new Error('Не все выбранные навыки сохранились. Проверьте, включены ли они в настройках проекта.');
+      }
+      const assigned=state.skills.filter(skill=>saved.skillIds?.includes(skill.id) &&
+        selectedOffice()?.enabledSkillIds.includes(skill.id)).map(skill=>skill.name);
       closeDialog();
+      message(assigned.length?'Профиль сохранён. Навыки агента: '+assigned.join(', ')+'.':
+        'Профиль сохранён. Активные навыки не назначены.');
     } else if(type==='skill') {
       const skill={name:str('name'),description:str('description'),body:str('body')};
       if(mode.id) skill.id=mode.id;
@@ -2844,11 +2929,19 @@ async function submitForm(form) {
       const key=discussionKey(task.id);
       const files=[...(fileDrafts.get(key)||[])].map(([id,item])=>({id,path:item.path}));
       const marks=[...(markupDrafts.get(key)||[])];
+      const warning=$('.comment-input-error',form);
+      warning.hidden=Boolean(sentText || files.length || marks.length || (revision && form.dataset.revisionSource));
+      if(!warning.hidden) {
+        RichText.visible(form.elements.comment).focus({preventScroll:true});
+        return;
+      }
       if(files.length || marks.length) {
         const images=await Promise.all(marks.map(async ([sourceId,{blob,notes}])=>({sourceId,notes,png:new Uint8Array(await blob.arrayBuffer())})));
         await invoke('task.sendDiscussionFiles',{...common,taskId:task.id,text:sentText,questionId,replyToId,revision,files,images});
         for(const {id} of files) removeDiscussionDraft(fileDrafts,key,id);
         for(const [id] of marks) removeDiscussionDraft(markupDrafts,key,id);
+      } else if(revision && !sentText && form.dataset.revisionSource) {
+        await invoke('task.reviseFromComment',{...common,taskId:task.id,sourceId:form.dataset.revisionSource});
       } else {
         const action=questionId || revision?'task.sendMessage':'task.comment';
         await invoke(action,{...common,taskId:task.id,text:sentText,questionId,replyToId});
@@ -2924,6 +3017,9 @@ main.addEventListener('input',event=>{
 });
 window.addEventListener('resize',syncRefdiHost);
 window.addEventListener('scroll',syncRefdiHost,true);
+window.office.onReferenceChat?.(()=>{
+  if(view==='references') handleQuickChat({dataset:{action:'quick-chat-floating'}}).catch(error=>message(shortError(error),true));
+});
 window.office.onReferenceAttach?.(officeId => {
   const office = selectedOffice();
   if (view === 'references' && office?.id === officeId) {
@@ -2953,7 +3049,11 @@ dialog.addEventListener('click',event=>{
   if(event.clientX<bounds.left || event.clientX>bounds.right || event.clientY<bounds.top || event.clientY>bounds.bottom) dismissDialog();
 });
 dialog.addEventListener('input',event=>{
-  if(event.target.name==='comment') { updateAnswerOptions(event.target); showChatMentions(event.target.form); }
+  if(event.target.name==='comment') {
+    if(event.target.value.trim()) $('.comment-input-error',event.target.form).hidden=true;
+    updateAnswerOptions(event.target);
+    showChatMentions(event.target.form);
+  }
   if(event.target.name==='criteria' && event.target.form?.dataset.form==='task') renderAcceptanceTemplates(event.target.form);
   if(event.target.dataset.filterList && mode?.type==='task') {
     mode[event.target.dataset.filterList==='version'?'versionSearch':'attachmentSearch']=event.target.value;
@@ -3098,6 +3198,108 @@ dialog.addEventListener('change',event=>{
     $('#ctx-help',dialog).textContent=contextHint(isolated);
   }
 });
+function droppedImages(transfer) {
+  return ImageDrop.files(transfer,url=>invoke('image.downloadDrop',{url}));
+}
+async function droppedFilePath(file) {
+  return window.office.fileFromDrop(file) ||
+    invoke('image.stageDrop',{name:file.name,type:file.type,bytes:await file.arrayBuffer()});
+}
+function showImageDropError(error) { message(shortError(error),true); }
+
+function quickChatImageZone(event) {
+  const zone=event.target.closest('.quick-chat-conversation');
+  return zone?.querySelector('.quick-chat-composer') && zone;
+}
+async function receiveQuickChatImages(zone,loadImages) {
+  const id=$('.quick-chat-composer',zone).dataset.id;
+  const chat=chatById(id);
+  if (!chat) return;
+  const projectId=quickChatProjectId;
+  const files=await loadImages();
+  if(quickChatProjectId===projectId) await attachQuickChatImages(chat,files);
+}
+function localDropFiles(transfer) {
+  const items=[...transfer.items].filter(item=>item.kind==='file' && !item.webkitGetAsEntry?.()?.isDirectory)
+    .map(item=>item.getAsFile()).filter(Boolean);
+  return (transfer.items.length?items:[...transfer.files]).filter(file=>window.office.fileFromDrop(file));
+}
+ImageDrop.bind(main,quickChatImageZone,(zone,transfer)=>{
+  const files=localDropFiles(transfer);
+  if(files.length) {
+    const chat=chatById($('.quick-chat-composer',zone).dataset.id);
+    if(chat) return attachQuickChatFiles(chat,files);
+  }
+  return receiveQuickChatImages(zone,()=>droppedImages(transfer));
+},showImageDropError,false,(_zone,transfer)=>transfer.types.includes('Files'));
+
+function dialogImageZone(event) {
+  if(inFlight) return null;
+  const zone=event.target.closest('.task-discussion,.profile-avatar-control,.profile-avatar-picker,.office-profile,.office-settings-pane,.assignment-attachments,[data-action="attach"],.task-materials');
+  if(zone?.matches('.task-discussion')) return zone.querySelector('.comment-form:has(.attach-comment:enabled)');
+  if(zone?.matches('.comment-form') && !zone.querySelector('.attach-comment:enabled')) return null;
+  if(zone?.matches('.office-settings-pane') && !zone.querySelector('[data-action="office-upload"]')) return null;
+  if(zone?.matches('.assignment-attachments') && !dialog.querySelector('[data-action="attach"]')) return null;
+  if(zone?.matches('.task-materials') && event.dataTransfer.files.length && [...event.dataTransfer.files].every(file=>window.office.fileFromDrop(file))) return null;
+  return zone;
+}
+async function receiveDialogImages(zone,loadImages) {
+  const session=mode, targetOffice=officeId;
+  const files=await loadImages();
+  if(mode!==session || officeId!==targetOffice || inFlight) return;
+  if(zone.matches('.comment-form')) return addDiscussionFiles(files,session,true);
+  if(zone.matches('.profile-avatar-control,.profile-avatar-picker,.office-profile')) {
+    if(files[0].size>18000000) throw new Error('Картинка слишком большая.');
+    const avatar=await cropAvatar(await chatImageData(files[0]));
+    if (!avatar || mode!==session || officeId!==targetOffice) return;
+    if(zone.matches('.profile-avatar-control')) return invoke('profile.setAvatar',{avatar});
+    if(zone.matches('.office-profile')) return invoke('office.setAvatar',{officeId:targetOffice,avatar});
+    session.agentAvatar=avatar;
+    const picker=$('.profile-avatar-picker',dialog);
+    picker.innerHTML=avatarPicker(avatar,'agent',roleIcons[$('[name="role"]',dialog).value]);
+    return;
+  }
+  const category=zone.querySelector('[data-action="office-upload"]')?.dataset.id;
+  const picked=await Promise.all(files.map(droppedFilePath));
+  if(mode!==session || officeId!==targetOffice || inFlight) return;
+  if(zone.matches('.task-materials')) return addPickedFiles(picked);
+  const droppedPaths=picked.map(file=>file.path);
+  if(category) {
+    const upload=await invoke('office.uploadMaterials',{officeId:targetOffice,category,droppedPaths});
+    if(upload) { officeMaterials.set(targetOffice,upload.groups); renderDialog(); message('Добавлено файлов: '+upload.count); }
+  } else {
+    await invoke('task.attach',{officeId:targetOffice,taskId:session.id,droppedPaths});
+  }
+}
+async function receiveDialogDrop(zone,transfer) {
+  if(zone.matches('.comment-form')) {
+    const files=localDropFiles(transfer);
+    if(files.length) return addDiscussionFiles(files,mode);
+  }
+  return receiveDialogImages(zone,()=>droppedImages(transfer));
+}
+ImageDrop.bind(dialog,dialogImageZone,receiveDialogDrop,showImageDropError,false,
+  (zone,transfer)=>zone.matches('.comment-form') && transfer.types.includes('Files'));
+
+function pasteImages(root,target,receive) {
+  root.addEventListener('paste',event=>{
+    const files=ImageDrop.clipboardImages(event.clipboardData);
+    if(!files.length) return;
+    const zone=target(event);
+    if(!zone) return;
+    event.preventDefault();
+    event.stopPropagation();
+    receive(zone,()=>files).catch(showImageDropError);
+  },true);
+}
+pasteImages(main,quickChatImageZone,receiveQuickChatImages);
+pasteImages(dialog,event=>{
+  if(inFlight) return null;
+  const comment=event.target.closest('.comment-form');
+  if(comment) return comment.querySelector('.attach-comment:enabled') && comment;
+  return $('.task-materials',dialog) || $('[data-action="attach"]:enabled',dialog);
+},receiveDialogImages);
+
 dialog.addEventListener('dragover',event=>{
   const zone=event.target.closest('.task-materials');
   if(!zone || !event.dataTransfer.types.includes('Files')) return;
@@ -3164,14 +3366,49 @@ document.addEventListener('keydown',event=>{
   if(!event.ctrlKey && !event.altKey && !event.metaKey && /^(Tab|Arrow(Up|Down|Left|Right)|Home|End|Page(Up|Down))$/.test(event.key)) {
     document.documentElement.dataset.keyboardFocus='';
   }
-  if(dialog.open || imageViewer.open || !selectedOffice() || event.ctrlKey || event.altKey || event.metaKey || event.repeat) return;
+  if(detachedQuickChat || dialog.open || imageViewer.open || !selectedOffice() || event.ctrlKey || event.altKey || event.metaKey || event.repeat) return;
   if(event.target.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName)) return;
   if(event.key.toLowerCase()==='n' && view==='board') {event.preventDefault();showDialog({type:'task-new'});}
 });
 if(window.office) {
   initNavigation();
   window.office.onChange(scheduleRefresh);
-  refresh();
+  if(detachedQuickChat) {
+    document.documentElement.classList.add('quick-chat-native');
+    window.office.invoke('chat.window.state').then(data=>{
+      if(data?.officeId) officeId=data.officeId;
+      selectQuickChatProject(officeId);
+      acceptQuickChatTransfer(data);
+      nativeQuickChatMode=data?.windowMode==='float'?'float':'detach';
+      floatingChatHistory=Boolean(data?.showHistory);
+      floatingChatOpen=true;
+      return refresh();
+    }).catch(error=>message(shortError(error),true));
+  } else {
+    window.office.onChatWindowClosed(()=>{
+      const projectId=quickChatWindowProjectId;
+      const saved=projectId && loadQuickChatProject(projectId);
+      if(saved) acceptQuickChatTransfer({officeId:projectId,...saved});
+      quickChatWindowOpen=false;
+      quickChatWindowProjectId='';
+      render();
+    });
+    window.office.onChatWindowReturn(data=>{
+      acceptQuickChatTransfer(data);
+      quickChatWindowOpen=false;
+      quickChatWindowProjectId='';
+      if(data.mode!=='close' && state.offices.some(office=>office.id===data.officeId)) {
+        useOffice(data.officeId);
+        selectQuickChatProject(data.officeId);
+        floatingChatHistory=false;
+        floatingChatOpen=['dock','float'].includes(data.mode);
+        if(floatingChatOpen) floatingChatMode=data.mode;
+        if(data.mode==='full') view='chat';
+      }
+      render();
+    });
+    refresh();
+  }
 } else {
   main.innerHTML='<div class="workspace"><h1>Minion hub</h1><p class="detail-text">Запустите MinionHub.exe, чтобы открыть рабочие офисы.</p></div>';
 }

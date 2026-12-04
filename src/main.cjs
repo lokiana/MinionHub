@@ -1,6 +1,13 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, shell, clipboard, nativeImage, nativeTheme, session, protocol } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, shell, clipboard, nativeImage, nativeTheme, session, protocol, crashReporter } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
+const { spawn } = require('node:child_process');
+const readline = require('node:readline');
+const { createHash } = require('node:crypto');
+const { attachChatFile, getChatFile, chatFileContext } = require('./chat-files.cjs');
+const { chatProjectTools } = require('./chat-project-tools.cjs');
+const { downloadDroppedImage, imageExtensions, maxBytes } = require('./dropped-image.cjs');
 const { pathToFileURL } = require('node:url');
 const { Store, required, CLARIFICATION, materialCategories, isProtectedTag, agentInstructionLimit } = require('./store.cjs');
 const { resultVersions } = require('./results.cjs');
@@ -9,6 +16,23 @@ const { CodexBridge, normalizeWeeklyLimit } = require('./codex.cjs');
 const { imageResponse, markupSource } = require('./media.cjs');
 const { createReferenceLibrary } = require('./reference-library.cjs');
 const { createReferenceView } = require('./reference-view.cjs');
+const TaskRequirements = require('./ui/task-requirements.js');
+
+const chatCardKinds = ['text','image','3d','code','fx'];
+const adminChatSchema = {
+  type: 'object', additionalProperties: false,
+  required: ['action','reply','cardId','cardIds','title','description','kind','criteria'],
+  properties: {
+    action: { type: 'string', enum: ['reply','draft','queue','queue_existing','edit_draft','append_draft','delete_drafts','delete_all_drafts'] },
+    reply: { type: 'string' },
+    cardId: { type: 'string' },
+    cardIds: { type: 'array', items:{ type:'string' } },
+    title: { type: 'string' },
+    description: { type: 'string' },
+    kind: { type: 'string', enum: chatCardKinds },
+    criteria: { type: ['array','null'], items: { type: 'string' } }
+  }
+};
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'minion-media', privileges: { standard: true, secure: true } }]);
 
@@ -16,6 +40,9 @@ const portableRoot = app.isPackaged ? path.dirname(process.execPath) : path.reso
 const localRoot = process.env.MINION_HUB_LOCAL || path.join(process.env.LOCALAPPDATA || path.join(app.getPath('appData'), '..', 'Local'), 'MinionHub');
 const dataRoot = process.env.MINION_HUB_DATA || path.join(portableRoot, 'data');
 const page = pathToFileURL(path.join(__dirname, 'ui', 'index.html')).href;
+const chatPage = page + '?detachedChat=1';
+let chatWindow;
+let chatWindowState;
 const icon = path.join(__dirname, 'office.png');
 const rendererProfile = path.resolve(localRoot, 'desktop');
 const ownCodexHome = path.resolve(localRoot, 'codex');
@@ -38,6 +65,40 @@ let limitTimer, limitRequest, weeklyLimit = null, limitRevision = 0;
 let quitting = false, stopped = false, modelStamp = 0;
 let restartTimer;
 let restartPending = false, restartAcknowledged = false;
+let relaunchOnQuit = false;
+const diagnostics = path.join(localRoot, 'process-events.log');
+function processEvent(event, fields = {}) {
+  try {
+    if ((fs.statSync(diagnostics, { throwIfNoEntry:false })?.size || 0) >= 256 * 1024) {
+      fs.renameSync(diagnostics, diagnostics + '.previous');
+    }
+    fs.appendFileSync(diagnostics, JSON.stringify({time:new Date().toISOString(),pid:process.pid,event,...fields})+'\n');
+  } catch (error) { console.warn('Cannot write process diagnostics:', error.code); }
+}
+function watchBrowserProcesses() {
+  if (process.platform !== 'win32' || !app.isPackaged) return;
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const monitor = spawn(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', path.join(__dirname, 'browser-process-watch.ps1'), '-OwnerProcessId', String(process.pid)],
+    {windowsHide:true,stdio:['ignore','pipe','ignore']});
+  const lines = readline.createInterface({input:monitor.stdout,crlfDelay:Infinity});
+  lines.on('line', line => {
+    try {
+      const {event,...fields}=JSON.parse(line);
+      if (['browser-watch-ready','browser-process-seen','browser-process-gone'].includes(event)) processEvent(event,fields);
+    } catch {}
+  });
+  monitor.on('error', error=>processEvent('browser-watch-error',{code:error.code}));
+  monitor.on('exit', code=>{if(!quitting) processEvent('browser-watch-exit',{code});});
+  app.once('will-quit', ()=>monitor.kill());
+}
+function openBrowser(url, source) {
+  processEvent('external-browser-request',{source});
+  return shell.openExternal(url).catch(error=>{
+    processEvent('external-browser-failed',{source,code:error.code});
+    throw error;
+  });
+}
 const updateSignal = path.join(__dirname, '..', '.restart-request');
 function updateRequest() {
   try { return fs.readFileSync(updateSignal, 'utf8').trim(); }
@@ -47,15 +108,15 @@ function updateRequest() {
   }
 }
 const startingRequest = app.isPackaged ? updateRequest() : '';
+const quickChatRuns = new Map();
 function restartWhenIdle() {
   clearTimeout(restartTimer);
   if (quitting) return;
-  if (scheduler.running.size || scheduler.deleting.size) {
+  if (scheduler.running.size || scheduler.deleting.size || quickChatRuns.size) {
     restartTimer = setTimeout(restartWhenIdle, 1000);
     return;
   }
-  const args = process.argv.slice(1).filter(arg=>arg!=='--background');
-  app.relaunch({ args: [...args, '--background'] });
+  relaunchOnQuit = true;
   app.quit();
 }
 function acknowledgePreview() {
@@ -70,9 +131,12 @@ function acknowledgePreview() {
 }
 let account = { signedIn: false, plan: null, authMode: null }, models = [];
 function changed() {
+  if (quitting) return;
   if (!changeTimer) changeTimer = setTimeout(() => {
     changeTimer = null;
+    if (quitting) return;
     if (win && !win.isDestroyed()) win.webContents.send('office:changed');
+    if (chatWindow && !chatWindow.isDestroyed()) chatWindow.webContents.send('office:changed');
   }, 70);
 }
 function show() {
@@ -83,10 +147,24 @@ function show() {
 }
 function appTheme() { return store.state.theme === 'light' ? 'light' : 'dark'; }
 function windowBackground() { return appTheme() === 'dark' ? '#12151b' : '#f8f7f3'; }
+function addSpellingMenu(window) {
+  const contents = window.webContents;
+  contents.on('context-menu', (_event, params) => {
+    if (!params.isEditable || !params.misspelledWord) return;
+    const suggestions = params.dictionarySuggestions.map(word=>({
+      label:word, click:()=>contents.replaceMisspelling(word)
+    }));
+    Menu.buildFromTemplate([
+      ...suggestions,
+      ...(suggestions.length?[{type:'separator'}]:[]),
+      {label:'Добавить в словарь', click:()=>contents.session.addWordToSpellCheckerDictionary(params.misspelledWord)}
+    ]).popup({window});
+  });
+}
 function snapshot() {
   const limit = account.signedIn && weeklyLimit && (!weeklyLimit.resetsAt || Date.parse(weeklyLimit.resetsAt) > Date.now())
     ? weeklyLimit : null;
-  return { theme: appTheme(), userAvatar: store.state.userAvatar, account: { ...account, weeklyLimit: limit }, models, approvals: scheduler.approvals,
+  return { version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, account: { ...account, weeklyLimit: limit }, models, approvals: scheduler.approvals,
     participants: scheduler.participants, activeModelRuns: scheduler.activeModelRuns, skills: store.state.skills,
     offices: store.state.offices.map(office => ({ ...office, projectPath: store.project(office.id),
       removableTags: office.tags.filter(tag => !isProtectedTag(tag)),
@@ -209,7 +287,8 @@ function createCodexBridge() {
   fs.mkdirSync(home,{recursive:true});
   const bundled = path.join(process.resourcesPath,'codex','bin','codex.exe');
   return new CodexBridge({binary:fs.existsSync(bundled)?bundled:'codex.exe',home,
-    fileAuth:home===ownCodexHome,onRateLimits:receiveLimits});
+    fileAuth:home===ownCodexHome,onRateLimits:receiveLimits,
+    onProtocolError:fields=>processEvent('codex-invalid-frame',fields)});
 }
 
 async function pickAgentInstructions() {
@@ -236,13 +315,176 @@ async function pickAgentInstructions() {
 async function action(name, data = {}) {
   if (name === 'snapshot') return snapshot();
   if (quitting) throw new Error('Офис завершает работу.');
+  if (name === 'image.stageDrop') {
+    const ext = Object.hasOwn(imageExtensions, data.type) && imageExtensions[data.type];
+    const bytes = Buffer.from(data.bytes);
+    if (!ext || !bytes.length || bytes.length > maxBytes) throw new Error('Выберите изображение размером до 18 МБ.');
+    const stem = path.parse(path.basename(String(data.name))).name.replace(/[^\p{L}\p{N}_-]/gu, '_').slice(0, 80);
+    const filename = (stem || 'Изображение') + '.' + ext;
+    const folder = path.join(localRoot, 'dropped-images', createHash('sha256').update(bytes).digest('hex'));
+    fs.mkdirSync(folder, { recursive: true });
+    const target = path.join(folder, filename);
+    if (!fs.existsSync(target)) fs.writeFileSync(target, bytes, { flag: 'wx' });
+    return { path: target, name: filename };
+  }
+  if (name === 'chat.stop') {
+    quickChatRuns.get(data.runId)?.abort();
+    return;
+  }
+  if (name === 'chat.ask') {
+    if (!account.signedIn) throw new Error('Войдите в ChatGPT через настройки профиля.');
+    const office = store.state.offices.find(item => item.id === data.officeId);
+    if (!office || scheduler.deleting.has(office.id)) throw new Error('Проект чата больше недоступен.');
+    const prompt = typeof data.prompt === 'string' ? data.prompt.trim() : '';
+    if (!prompt || prompt.length > 100000) throw new Error('Введите сообщение длиной до 100 000 символов.');
+    const runId = data.runId;
+    if (typeof runId !== 'string' || !/^[a-f0-9-]{36}$/.test(runId) || quickChatRuns.has(runId)) {
+      throw new Error('Неверный идентификатор запроса.');
+    }
+    const controller = new AbortController();
+    quickChatRuns.set(runId,controller);
+    let cwd;
+    try {
+      cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'minion-chat-'));
+      const images = [];
+      const attachments = data.images ?? (data.image ? [data.image] : []);
+      if (!Array.isArray(attachments) || attachments.length>10) throw new Error('К одному сообщению можно прикрепить до 10 изображений.');
+      for (const [index, attachment] of attachments.entries()) {
+        if (typeof attachment !== 'string' || attachment.length > 27000000) throw new Error('Картинка слишком большая.');
+        const image = nativeImage.createFromDataURL(attachment);
+        if (image.isEmpty()) throw new Error('Не удалось открыть картинку.');
+        const file = path.join(cwd,`attachment-${index+1}.png`);
+        await fs.promises.writeFile(file,image.toPNG());
+        images.push(file);
+      }
+      const agent = office?.agents.find(item => item.id === data.agentId && item.enabled !== false);
+      const attachedFiles = await chatFileContext(localRoot,office.id,data.chatId,data.fileIds||[]);
+      const filesContext = attachedFiles.length ? '\nFiles attached to this chat (reference data). Entries without text only have metadata available: '+JSON.stringify(attachedFiles) : '';
+      const model = models.some(item => item.id === data.model) ? data.model : undefined;
+      const modelSpec = models.find(item => model ? item.id === model : item.isDefault);
+      const effort = modelSpec?.efforts?.includes(data.effort) ? data.effort : undefined;
+      const chatPersona = agent ? JSON.stringify({ name: agent.name, role: agent.role, instructions: agent.instructions }) : '';
+      const adminChat = agent?.role === 'admin';
+      const latest = typeof data.latestMessage === 'string' ? data.latestMessage.slice(0,100000) : '';
+      const drafts = adminChat ? office.tasks.filter(task=>task.status==='Created' && !task.activeAgentId)
+        .map(({id,cardId,title,description,criteria})=>({id,cardId,title,description,criteria})) : [];
+      const visibleDrafts = new Set();
+      const orderedDrafts = [...drafts].sort((a,b)=>Number(prompt.toLowerCase().includes(b.cardId.toLowerCase()))-
+        Number(prompt.toLowerCase().includes(a.cardId.toLowerCase())));
+      const draftContext = orderedDrafts.reduce((context,draft)=>{
+        const {cardId,title,description,criteria}=draft;
+        const entry=JSON.stringify({cardId,title,description,criteria});
+        if(context.length+entry.length<=24000) {
+          visibleDrafts.add(draft.id);
+          return context+'\n'+entry;
+        }
+        const label=JSON.stringify({cardId,title});
+        return context.length+label.length<=24000 ? context+'\n'+label : context;
+      }, '');
+      const adminContext = adminChat ? '\nCurrent project draft count: '+drafts.length+'\nDrafts (reference data):'+draftContext+
+        '\nLatest user command: '+JSON.stringify(latest) : '';
+      const project=store.project(office.id);
+      const excluded=[dataRoot,localRoot,app.isPackaged?path.join(portableRoot,'resources'):__dirname];
+      if (project) for (const other of store.state.offices) {
+        if (other.id===office.id) continue;
+        const otherRoot=store.project(other.id);
+        const relative=otherRoot && path.relative(project,otherRoot);
+        if (relative && !path.isAbsolute(relative) && relative!=='..' && !relative.startsWith('..'+path.sep)) excluded.push(otherRoot);
+      }
+      const projectTools=chatProjectTools({store,officeId:office.id,referenceEditor,referenceLibrary,nativeImage,
+        signal:controller.signal,excluded});
+      const projectContext=JSON.stringify({name:office.name,description:String(office.description||'').slice(0,6000)});
+      const result = await bridge.run({ cwd, prompt:'Current MinionHub project (reference data): '+projectContext+'\n'+prompt+adminContext+filesContext,
+        images, model, effort, chatOnly: true, chatPersona,
+        dynamicTools:projectTools.tools, onTool:projectTools.call,
+        adminChat, outputSchema: adminChat ? adminChatSchema : undefined, signal: controller.signal });
+      controller.signal.throwIfAborted();
+      let text = result.text;
+      if (adminChat) {
+        const plan = JSON.parse(result.text);
+        if (plan.action === 'reply') return {text:plan.reply,author:agent.name,avatar:agent.avatar};
+        const currentOffice = store.state.offices.find(item => item.id === office.id);
+        if (scheduler.deleting.has(office.id) ||
+            !currentOffice?.agents.some(item => item.id === agent.id && item.role === 'admin' && item.enabled !== false)) {
+          throw new Error('Проект или профиль Админа больше недоступен.');
+        }
+        const findDraft = cardId => drafts.find(draft=>draft.cardId.toLowerCase()===String(cardId).trim().toLowerCase());
+        const criteria = Array.isArray(plan.criteria) ?
+          [...new Set(plan.criteria.flatMap(TaskRequirements.criterionLines))].slice(0,5).join('\n') : null;
+        if (['delete_drafts','delete_all_drafts'].includes(plan.action)) {
+          const all = plan.action === 'delete_all_drafts';
+          const destructiveCommand = /удал|убер|убрат|сотри|стереть|очист|delete|remove|clear/iu.test(latest);
+          const negated = /(?:^|\s)не\s+(?:удал|убир|убер|стир|очищ)|\b(?:don't|do not|never)\s+(?:delete|remove|clear)\b/iu.test(latest);
+          if (!destructiveCommand || negated || (all && !/все|весь|целиком|очист|\ball\b|\bclear\b/iu.test(latest))) {
+            return {text:'Уточни, какие черновики нужно удалить.',author:agent.name,avatar:agent.avatar};
+          }
+          const targets = all ? drafts : [...new Set(plan.cardIds)].map(findDraft);
+          if (targets.some(target=>!target)) {
+            return {text:'Один из указанных черновиков не найден в текущем проекте. Проверь номера карточек.',author:agent.name,avatar:agent.avatar};
+          }
+          const ids = [...new Set(targets.map(target=>target.id))];
+          if (ids.length) await scheduler.remove(office.id,ids,{draftsOnly:true,signal:controller.signal});
+          text = ids.length ? 'Удалено черновиков: '+ids.length+(all?'':'. '+targets.map(target=>target.cardId).join(', ')) : 'В этом проекте нет подходящих черновиков.';
+          return {text,author:agent.name,avatar:agent.avatar};
+        }
+        if (['edit_draft','append_draft'].includes(plan.action)) {
+          const target = findDraft(plan.cardId);
+          if (!target) return {text:'Черновик с таким номером в текущем проекте не найден.',author:agent.name,avatar:agent.avatar};
+          const append = plan.action === 'append_draft';
+          if (!append && !visibleDrafts.has(target.id) && (plan.description.trim() || criteria!==null)) {
+            return {text:'Укажи полный номер этого черновика, чтобы я мог учесть его текущее содержимое.',author:agent.name,avatar:agent.avatar};
+          }
+          const changes = {};
+          if (!append && plan.title.trim()) changes.title = plan.title.trim().slice(0,180);
+          if (plan.description.trim()) changes.description = append ?
+            [target.description,plan.description.trim()].filter(Boolean).join('\n\n') : plan.description.trim().slice(0,5000);
+          if (criteria!==null) changes.criteria = append ?
+            [...new Set([target.criteria,criteria].flatMap(TaskRequirements.criterionLines))].join('\n') : criteria;
+          if (!Object.keys(changes).length) return {text:'Что именно нужно изменить в черновике?',author:agent.name,avatar:agent.avatar};
+          store.editDraft(office.id,target.id,target,changes);
+          return {text:`${append?'Дополнил':'Обновил'} черновик «${target.cardId}».`,author:agent.name,avatar:agent.avatar};
+        }
+        if (plan.action === 'queue_existing') {
+          const targetId = typeof plan.cardId === 'string' ? plan.cardId.trim().toLowerCase() : '';
+          const task = currentOffice.tasks.find(item => item.cardId.toLowerCase() === targetId);
+          if (!task) text = 'Карточка с таким номером в текущем проекте не найдена. Укажи полный номер.';
+          else if (task.status === 'To Do') text = `Карточка «${task.cardId}» уже в очереди.`;
+          else if (task.status === 'In Progress') text = `Карточка «${task.cardId}» уже в работе.`;
+          else if (task.status !== 'Created') text = `Карточку «${task.cardId}» можно поставить в очередь только из черновиков.`;
+          else {
+            store.updateTaskMessages(task, () => store.queueTask(task,agent.name));
+            text = `Поставил карточку «${task.cardId}» в очередь.`;
+          }
+          return {text,author:agent.name,avatar:agent.avatar};
+        }
+        if (!['draft','queue'].includes(plan.action) || !chatCardKinds.includes(plan.kind)) {
+          throw new Error('Админ вернул неизвестное действие для карточки.');
+        }
+        const title = required(plan.title, 'Название задачи').slice(0,180);
+        const description = required(plan.description, 'Описание задачи').slice(0,5000);
+        const queued = plan.action === 'queue';
+        const { cardId } = store.saveTask(office.id, { title, description, kind:plan.kind, criteria,
+          contextDisabled:true, tags:[TaskRequirements.definition(plan.kind).tag] }, true,
+          { queueAuthor:queued ? agent.name : undefined });
+        text = queued ? `Создал карточку «${title}» (${cardId}) и поставил её в очередь.` :
+          `Создал карточку «${title}» (${cardId}) в колонке «Черновики».`;
+      }
+      return {text,author:agent?.name||'MinionHub',avatar:agent?.avatar};
+    } catch(error) {
+      if (controller.signal.aborted) return {stopped:true};
+      throw error;
+    } finally {
+      if(cwd) await fs.promises.rm(cwd,{recursive:true,force:true}).catch(()=>{});
+      quickChatRuns.delete(runId);
+    }
+  }
   if (name === 'refdi.embed' && !data.officeId) return referenceEditor.set(null);
   if (name === 'app.openExternal') {
     const url = typeof data.url === 'string' ? URL.parse(data.url) : null;
     if (!url || !['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) {
       throw new Error('Поддерживаются только ссылки на веб-страницы.');
     }
-    return shell.openExternal(url.href);
+    return openBrowser(url.href,'app-link');
   }
   if (name === 'profile.chooseAvatar') return pickAvatar('Аватарка профиля');
   if (name === 'profile.setAvatar') return store.setUserAvatar(data.avatar);
@@ -289,7 +531,7 @@ async function action(name, data = {}) {
     const { url } = await bridge.login();
     const auth = new URL(url);
     if (auth.protocol !== 'https:' || !/(^|\.)(openai\.com|chatgpt\.com)$/i.test(auth.hostname)) throw new Error('Неизвестный адрес страницы входа.');
-    await shell.openExternal(auth.href);
+    await openBrowser(auth.href,'account-sign-in');
     clearInterval(accountTimer);
     let checks = 0;
     accountTimer = setInterval(async () => {
@@ -323,6 +565,7 @@ async function action(name, data = {}) {
   });
   if (name === 'refdi.boards') return referenceLibrary.info(office);
   if (name === 'refdi.addImages') return referenceEditor.act(office, 'addImages');
+  if (name === 'refdi.paste') return referenceEditor.act(office, 'paste');
   if (name === 'refdi.home') return referenceEditor.act(office, 'home');
   if (name === 'refdi.create') return referenceEditor.act(office, 'create');
   if (name === 'refdi.selectedImage') {
@@ -363,7 +606,7 @@ async function action(name, data = {}) {
     const category = materialCategories.find(item => item.id === data.category);
     if (!category) throw new Error('Неизвестная папка материалов.');
     if (!store.project(office.id)) throw new Error('Привяжите папку проекта.');
-    const choice = await dialog.showOpenDialog(win, { title: 'Добавить файлы в «' + category.name + '»',
+    const choice = data.droppedPaths ? { filePaths: data.droppedPaths } : await dialog.showOpenDialog(win, { title: 'Добавить файлы в «' + category.name + '»',
       properties: ['openFile', 'multiSelections'] });
     if (choice.canceled) return;
     if (scheduler.deleting.has(office.id)) throw new Error('Дождитесь завершения удаления в этом офисе.');
@@ -443,6 +686,7 @@ async function action(name, data = {}) {
   if (name === 'task.sendMessage') return data.questionId
     ? store.answerClarification(task, data.questionId, data.text)
     : store.sendFeedback(office.id, task, data.text);
+  if (name === 'task.reviseFromComment') return store.requestRevision(office.id, task, '', [], [], undefined, data.sourceId);
   if (name === 'task.comment') {
     return store.sendComment(task, { ...data, discuss: true });
   }
@@ -477,22 +721,13 @@ async function action(name, data = {}) {
     if (data.status === 'Created') { await scheduler.cancelTask(office.id, task.id); return; }
     if (data.status === 'To Do' && (task.status === 'Created' || (task.status === 'Review / Testing' && !task.activeAgentId && task.blocked))) {
       if (task.status !== 'Created') await scheduler.cancelTask(office.id, task.id);
-      task.status = 'To Do';
-      task.queuedAt = new Date().toISOString();
-      task.blocked = '';
-      task.attempts = 0;
-      delete task.humanDecision;
-      delete task.needsDecision;
-      delete task.reworkPending;
-      delete task.projectLock;
-      store.addComment(task, 'Вы', 'Отправлено в To Do.');
-      store.save();
+      store.updateTaskMessages(task, () => store.queueTask(task,'Вы'));
       return;
     }
     throw new Error('Переместите карточку из Created в To Do или верните её в Created.');
   }
   if (name === 'task.attach') {
-    const result = await dialog.showOpenDialog(win, { title: 'Прикрепить материалы задачи', properties: ['openFile', 'multiSelections'] });
+    const result = data.droppedPaths ? { filePaths: data.droppedPaths } : await dialog.showOpenDialog(win, { title: 'Прикрепить материалы задачи', properties: ['openFile', 'multiSelections'] });
     if (!result.canceled) for (const f of result.filePaths) store.addFile(office.id, task.id, f, path.basename(f), false);
     return;
   }
@@ -540,20 +775,126 @@ async function boot() {
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false } });
   referenceEditor = createReferenceView(win, referenceLibrary, id => store.office(id), officeId => {
     if (!win.isDestroyed()) win.webContents.send('office:refdi-detached', officeId);
-  }, () => store.state.userAvatar);
-  let closing = false;
+  }, () => store.state.userAvatar, url => openBrowser(url,'reference-board-link'));
+  let viewsClosed = false;
+  let closingViews;
+  const closeViews = () => closingViews ??= (async () => {
+    const panel = chatWindow;
+    if (panel && !panel.isDestroyed()) {
+      await new Promise(resolve => {
+        panel.once('closed', resolve);
+        panel.close();
+      });
+    }
+    try { await referenceEditor.close(); }
+    finally { viewsClosed = true; }
+  })();
+  closeMainViews = closeViews;
   win.on('close', event => {
-    if (closing || !referenceEditor.busy()) return;
+    if (viewsClosed) return;
     event.preventDefault();
-    closing = true;
-    referenceEditor.close().catch(console.error).finally(() => { if (!win.isDestroyed()) win.close(); });
+    app.quit();
+  });
+  let lastRendererRecovery = 0;
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (quitting || details.reason === 'clean-exit' || Date.now()-lastRendererRecovery<30000) return;
+    lastRendererRecovery=Date.now();
+    processEvent('main-renderer-reload');
+    win.webContents.reload();
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, url) => { if (url !== page) event.preventDefault(); });
   session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  session.defaultSession.setSpellCheckerEnabled(true);
+  const spellingLanguages = ['ru','en-US'].filter(language=>session.defaultSession.availableSpellCheckerLanguages.includes(language));
+  if (spellingLanguages.length) session.defaultSession.setSpellCheckerLanguages(spellingLanguages);
+  addSpellingMenu(win);
   ipcMain.handle('office:action', async (event, name, data) => {
-    if (event.sender !== win.webContents || event.senderFrame?.url !== page) throw new Error('Неизвестное окно.');
+    const detached = event.sender === chatWindow?.webContents && event.senderFrame?.url === chatPage;
+    if (!detached && (event.sender !== win.webContents || event.senderFrame?.url !== page)) throw new Error('Неизвестное окно.');
+    if (name === 'image.downloadDrop') return downloadDroppedImage(data.url);
+    if (name === 'image.stageDrop' && !detached) return action(name, data);
+    if (['chat.file.attach','chat.file.save'].includes(name)) {
+      if (detached && data?.officeId!==chatWindowState?.officeId) throw new Error('Выбран другой проект чата.');
+      const office=store.office(data.officeId);
+      if (name==='chat.file.attach') return attachChatFile(localRoot,office.id,data.chatId,data.path);
+      const file=await getChatFile(localRoot,office.id,data.chatId,data.fileId);
+      const choice=await dialog.showSaveDialog(detached?chatWindow:win,{defaultPath:path.join(app.getPath('downloads'),file.name)});
+      if (!choice.canceled && choice.filePath) await fs.promises.copyFile(file.filename,choice.filePath);
+      return;
+    }
+    if (detached && !['snapshot','chat.ask','chat.stop','chat.window.state','chat.window.mode','chat.window.return','chat.window.close'].includes(name)) {
+      throw new Error('Это действие доступно в основном окне.');
+    }
+    if (name === 'chat.window.open' && !detached) {
+      if (chatWindow && !chatWindow.isDestroyed()) { chatWindow.focus(); return; }
+      if (quitting) throw new Error('MinionHub завершает работу.');
+      if (!store.state.offices.some(office=>office.id===data?.officeId)) throw new Error('Выберите проект для чата.');
+      const inside=data?.windowMode==='float';
+      const panel = new BrowserWindow({title:'Чат MinionHub',width:390,height:660,minWidth:320,minHeight:300,
+        frame:false,parent:inside?win:undefined,alwaysOnTop:!inside,skipTaskbar:inside,show:false,backgroundColor:windowBackground(),
+        webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false}});
+      chatWindow=panel;
+      addSpellingMenu(panel);
+      chatWindowState={...data,windowMode:inside?'float':'detach'};
+      const keepInside=()=>{
+        if (panel.isDestroyed() || win.isDestroyed() || chatWindowState?.windowMode!=='float') return;
+        const area=win.getContentBounds(), bounds=panel.getBounds();
+        const width=Math.min(bounds.width,area.width);
+        const height=Math.min(bounds.height,area.height);
+        const x=Math.max(area.x,Math.min(bounds.x,area.x+area.width-width));
+        const y=Math.max(area.y,Math.min(bounds.y,area.y+area.height-height));
+        if(x!==bounds.x || y!==bounds.y || width!==bounds.width || height!==bounds.height) panel.setBounds({x,y,width,height});
+      };
+      if(inside) {
+        const area=win.getContentBounds(), zoom=win.webContents.getZoomFactor();
+        const {x,y}=data.position||{};
+        panel.setPosition(Number.isFinite(x)?Math.round(area.x+x*zoom):area.x+area.width-405,
+          Number.isFinite(y)?Math.round(area.y+y*zoom):area.y+72);
+        keepInside();
+      }
+      panel.on('move',keepInside);
+      panel.on('resize',keepInside);
+      win.on('resize',keepInside);
+      win.on('move',keepInside);
+      panel.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+      panel.webContents.on('will-navigate',(event,url)=>{if(url!==chatPage) event.preventDefault();});
+      panel.once('closed',()=>{
+        win.removeListener('resize',keepInside);
+        win.removeListener('move',keepInside);
+        chatWindow=null;
+        chatWindowState=null;
+        if(!quitting && !win.isDestroyed()) win.webContents.send('office:chat-window-closed');
+      });
+      panel.once('ready-to-show',()=>panel.show());
+      try { await panel.loadURL(chatPage); }
+      catch(error) { if(!panel.isDestroyed()) panel.destroy(); throw error; }
+      return;
+    }
+    if (name === 'chat.window.state' && detached) return chatWindowState;
+    if (name === 'chat.window.mode' && detached) {
+      if (!['float','detach'].includes(data.mode)) throw new Error('Неизвестный режим чата.');
+      const inside=data.mode==='float';
+      chatWindowState.windowMode=data.mode;
+      chatWindow.setAlwaysOnTop(!inside);
+      chatWindow.setParentWindow(inside?win:null);
+      chatWindow.setSkipTaskbar(inside);
+      if(inside) chatWindow.emit('move');
+      return;
+    }
+    if (name === 'chat.window.return' && detached) {
+      if(!['dock','float','full','close'].includes(data?.mode)) throw new Error('Неизвестный режим чата.');
+      win.webContents.send('office:chat-window-return',{...data,officeId:chatWindowState.officeId});
+      chatWindow.close();
+      if(data.mode!=='close') show();
+      return;
+    }
+    if (name === 'chat.window.close' && detached) {
+      chatWindow.close();
+      return;
+    }
     if (name === 'preview.ready') return acknowledgePreview();
+    if (name === 'chat.ask' && detached && data?.officeId!==chatWindowState?.officeId) throw new Error('Выбран другой проект чата.');
     try { return await action(name, data); } finally { if (!['snapshot', 'app.openExternal', 'task.copyComment', 'task.readResult', 'task.previewModel', 'task.matchResultFiles', 'task.markupSource', 'task.pickAttachments', 'task.attachmentPreview', 'office.materials', 'office.openMaterial', 'followUp.plan', 'refdi.embed', 'refdi.selectedImage', 'refdi.boards', 'refdi.home', 'refdi.create'].includes(name)) changed(); }
   });
   win.once('ready-to-show', () => {
@@ -577,7 +918,18 @@ async function boot() {
   limitTimer.unref();
 }
 
+let closeMainViews;
 if (single) {
+  try { crashReporter.start({uploadToServer:false}); }
+  catch (error) { processEvent('crash-reporter-unavailable',{code:error.code}); }
+  processEvent('start',{electron:process.versions.electron});
+  watchBrowserProcesses();
+  app.on('render-process-gone', (_event, contents, {reason,exitCode}) => {
+    if(reason!=='clean-exit') processEvent('renderer-exit',{contentsId:contents.id,reason,exitCode,quitting});
+  });
+  app.on('child-process-gone', (_event, {type,reason,exitCode}) => {
+    if(reason!=='clean-exit') processEvent('child-exit',{type,reason,exitCode,quitting});
+  });
   app.on('second-instance', show);
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', event => {
@@ -585,12 +937,20 @@ if (single) {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
+    processEvent('quit-start',{relaunch:relaunchOnQuit});
     clearTimeout(restartTimer);
     fs.unwatchFile(updateSignal);
     clearInterval(accountTimer);
     clearInterval(limitTimer);
-    Promise.allSettled([scheduler?.stop(), referenceEditor?.close()]).finally(() => {
+    clearTimeout(changeTimer);
+    for (const run of quickChatRuns.values()) run.abort();
+    Promise.allSettled([scheduler?.stop(), closeMainViews?.()]).finally(() => {
       bridge?.shutdown();
+      if (relaunchOnQuit) {
+        const args = process.argv.slice(1).filter(arg=>arg!=='--background');
+        app.relaunch({args:[...args,'--background']});
+      }
+      processEvent('quit-ready',{relaunch:relaunchOnQuit});
       stopped = true;
       app.quit();
     });

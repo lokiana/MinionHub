@@ -136,9 +136,30 @@ async function pasteCopiedLayers(){
   const node=board.querySelector(`[data-id="${it.id}"]`);
   Object.assign(it,placement(node.offsetWidth,node.offsetHeight));
   position(node,it);renderProperties();persist('Вставить текст');
- }
+ }else toast('Буфер обмена не содержит изображения, текста или слоёв');
  return [];
 }
+let pasteFallback;
+function pasteFromKeyboard(){
+ clearTimeout(pasteFallback);
+ pasteFallback=setTimeout(()=>void pasteCopiedLayers(),120);
+}
+window.addEventListener('paste',event=>{
+ if(home||document.querySelector('dialog[open],.compactInputColor')||editable(event))return;
+ event.preventDefault();
+ clearTimeout(pasteFallback);
+ const files=ImageDrop.clipboardImages(event.clipboardData);
+ if(!files.length){void pasteCopiedLayers();return;}
+ const project=current(),placement=clipboardPlacement();
+ Promise.all(files.map(file=>new Promise((resolve,reject)=>{
+  const reader=new FileReader();
+  reader.onload=()=>resolve({name:file.name||'Скриншот.png',data:reader.result});
+  reader.onerror=()=>reject(reader.error);
+  reader.readAsDataURL(file);
+ }))).then(images=>{
+  if(!home&&current()===project)return addItems(images,placement);
+ }).catch(error=>toast('Не удалось вставить изображение: '+error.message));
+});
 const editBeforeClipboard=menuEntries['Правка'];menuEntries['Правка']=()=>[...editBeforeClipboard(),['Копировать слои',copySelectedLayers,'Ctrl+C'],['Вставить слои',pasteCopiedLayers,'Ctrl+V'],['Дублировать слои',duplicateSelectedLayers,'Ctrl+J / Alt+J']];
 
 const eraserButton=uiButton('Ластик (E)','eraser',()=>setTool('eraser'));

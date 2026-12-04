@@ -94,16 +94,18 @@ board.onpointerdown=async e=>{if(e.target.closest('.card,.note')&&tool==='select
 board.onpointermove=e=>{if(!drawing)return;let r=board.getBoundingClientRect();drawing.points.push({x:(e.clientX-r.left)/zoom,y:(e.clientY-r.top)/zoom});let svg=board.querySelector('.stroke');let el=svg.querySelector('[data-live]');if(!el){el=document.createElementNS('http://www.w3.org/2000/svg','polyline');el.setAttribute('data-live','true');el.setAttribute('fill','none');el.setAttribute('stroke',drawing.color);el.setAttribute('stroke-width',drawing.width);el.setAttribute('stroke-linecap','round');svg.append(el)}el.setAttribute('points',drawing.points.map(q=>`${q.x},${q.y}`).join(' '))};board.onpointerup=()=>{if(drawing){drawing=null;render();persist()}};
 function itemDown(e,it,el){if(tool!=='select')return;if(e.target.classList.contains('resize'))return;e.stopPropagation();selected=it.id;document.querySelectorAll('.sel').forEach(n=>n.classList.remove('sel'));el.classList.add('sel');layers();let sx=e.clientX,sy=e.clientY,ox=it.x,oy=it.y;el.setPointerCapture(e.pointerId);el.onpointermove=ev=>{it.x=ox+(ev.clientX-sx)/zoom;it.y=oy+(ev.clientY-sy)/zoom;el.style.left=it.x+'px';el.style.top=it.y+'px'};el.onpointerup=()=>{el.onpointermove=null;persist()}}
 function resizeStart(e,it,el){e.stopPropagation();e.preventDefault();selected=it.id;let sx=e.clientX,sy=e.clientY,ow=it.w,oh=it.h;el.setPointerCapture(e.pointerId);el.onpointermove=ev=>{it.w=Math.max(40,ow+(ev.clientX-sx)/zoom);it.h=it.w*oh/ow;el.style.width=it.w+'px';el.style.height=it.h+'px'};el.onpointerup=()=>{el.onpointermove=null;persist()}}
-function clearFileDropHint(){workspace.classList.remove('dragging')}
-workspace.ondragover=e=>{
-  const importing=e.dataTransfer.types.includes('Files') && !document.body.classList.contains('movingInspectorPanel');
-  workspace.classList.toggle('dragging',importing);
-  if(importing)e.preventDefault();
-};
-window.addEventListener('dragend',clearFileDropHint,true);
-window.addEventListener('drop',clearFileDropHint,true);
-window.addEventListener('blur',clearFileDropHint);
-workspace.ondragleave=e=>{if(!workspace.contains(e.relatedTarget))workspace.classList.remove('dragging')};workspace.ondrop=async e=>{e.preventDefault();workspace.classList.remove('dragging');let files=[...e.dataTransfer.files].filter(f=>f.type.startsWith('image/'));if(!files.length)return;let read=await Promise.all(files.map(f=>new Promise(res=>{let r=new FileReader();r.onload=()=>res({name:f.name,data:r.result});r.readAsDataURL(f)})));addItems(read)};
+ImageDrop.bind(workspace, () => !document.body.classList.contains('movingInspectorPanel') && workspace,
+  async (_zone, transfer) => {
+    const project = current();
+    const files = await ImageDrop.files(transfer, window.refdi.downloadDroppedImage, true);
+    const images = await Promise.all(files.map(file => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({ name: file.name, data: reader.result });
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    })));
+    if (!home && current()?.id === project?.id) await addItems(images);
+  }, error => toast(error.message), true);
 $('#zoomIn').onclick=()=>{zoom=Math.min(2,zoom+.1);board.style.transform=`scale(${zoom})`;board.style.transformOrigin='0 0';$('#zoom').textContent=Math.round(zoom*100)+'%'};$('#zoomOut').onclick=()=>{zoom=Math.max(.3,zoom-.1);board.style.transform=`scale(${zoom})`;board.style.transformOrigin='center';$('#zoom').textContent=Math.round(zoom*100)+'%'};$('#fit').onclick=()=>{zoom=1;board.style.transform='';$('#zoom').textContent='100%'};
 let panX=0,panY=0,space=false;
 function camera(){board.style.transform=`translate(${panX}px,${panY}px) scale(${zoom})`;$('#zoom').textContent=Math.round(zoom*100)+'%'}

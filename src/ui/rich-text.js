@@ -4,7 +4,7 @@ const RichText = (() => {
   const listPrefix = /^([ \t]*)(?:([-+*•])|(\d+)([.)]))[ \t]+/;
   const editors = new WeakMap();
   const valueProperty = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value');
-  const commands = {bold:'bold', bullets:'insertUnorderedList', numbers:'insertOrderedList'};
+  const commands = {bold:'bold', italic:'italic', bullets:'insertUnorderedList', numbers:'insertOrderedList'};
 
   function write(surface, value) {
     const fragment=document.createDocumentFragment();
@@ -25,17 +25,22 @@ const RichText = (() => {
         if(prefix?.[3] && Number(prefix[3])!==1) list.setAttribute('start',prefix[3]);
         fragment.append(list);
       } else if(!prefix && !mode) list=null;
-      const row=document.createElement(list?'li':'div');
+      const heading=!literal && !mode && !prefix && /^(#{1,6})[ \t]+(.+)$/.exec(line);
+      const row=document.createElement(list?'li':heading?'h'+heading[1].length:'div');
       if(prefix) row.dataset.prefix=prefix[0];
-      const text=prefix?line.slice(prefix[0].length):line;
+      const text=prefix?line.slice(prefix[0].length):heading?heading[2]:line;
       let end=0;
       if(!literal) {
-        for(const mark of text.matchAll(/`[^`\r\n]+`|\*\*([^*\r\n]+)\*\*/g)) {
+        for(const mark of text.matchAll(/`[^`\r\n]+`|\*\*([^*\r\n]+)\*\*|\*([^*\r\n]+)\*/g)) {
           row.append(text.slice(end,mark.index));
           if(mark[1]) {
             const strong=document.createElement('strong');
             strong.textContent=mark[1];
             row.append(strong);
+          } else if(mark[2]) {
+            const em=document.createElement('em');
+            em.textContent=mark[2];
+            row.append(em);
           } else row.append(mark[0]);
           end=mark.index+mark[0].length;
         }
@@ -53,7 +58,8 @@ const RichText = (() => {
     if(node.nodeName==='BR') return '\n';
     const bold=node.matches?.('b,strong');
     const content=[...node.childNodes].map(child=>inline(child,inBold||bold)).join('');
-    return bold && !inBold ? content.replace(/[^\n]+/g,line=>line.replace(/\S(?:.*\S)?/,text=>'**'+text+'**')) : content;
+    const mark=bold && !inBold?'**':node.matches?.('i,em')?'*':'';
+    return mark?content.replace(/[^\n]+/g,line=>line.replace(/\S(?:.*\S)?/,text=>mark+text+mark)):content;
   }
 
   function read(surface) {
@@ -80,6 +86,10 @@ const RichText = (() => {
             const marker=ordered?(number++)+(old?.[4]||'.')+' ':old?.[2]||'-';
             blocks(item,mode==='literal'?'':(old?.[1]||'')+marker+(ordered?'':' '),true);
           }
+          first=false;
+        } else if(node.matches?.('h1,h2,h3,h4,h5,h6')) {
+          if(text) emit();
+          blocks(node,'#'.repeat(Number(node.nodeName[1]))+' ',inItem);
           first=false;
         } else if(node.matches?.('div,p')) {
           if(text) emit();
@@ -220,7 +230,12 @@ const RichText = (() => {
       });
       surface.addEventListener('paste',event=>{
         event.preventDefault();
-        document.execCommand('insertText',false,event.clipboardData.getData('text/plain'));
+        const text=event.clipboardData.getData('text/plain').replace(/\r\n?/g,'\n');
+        if(input.name==='description' && /^(?:#{1,6}[ \t]+|[ \t]*(?:[-+*•]|\d+[.)])[ \t]+)|\*\*[^*\n]+\*\*/m.test(text)) {
+          const formatted=document.createElement('div');
+          write(formatted,text);
+          document.execCommand('insertHTML',false,formatted.innerHTML);
+        } else document.execCommand('insertText',false,text);
         sync(input,surface);
       });
       surface.addEventListener('drop',event=>event.preventDefault());

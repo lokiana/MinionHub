@@ -26,6 +26,11 @@ function Open-MinionHub {
     Start-Process -FilePath $exe -WorkingDirectory ([IO.Path]::GetDirectoryName($exe))
 }
 
+function Find-MinionHub {
+    Get-Process -Name MinionHub -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $exe }
+}
+
 function Test-InstalledFile($File) {
     $relative = $File.FullName.Substring($source.Length + 1)
     $target = Join-Path $directory $relative
@@ -36,8 +41,10 @@ if ($Install) {
     $sources = @(Get-Item -LiteralPath (Join-Path $source 'package.json'))
     $sources += Get-ChildItem -LiteralPath (Join-Path $source 'src') -File -Recurse
     if ($Open -and !($sources | Where-Object { !(Test-InstalledFile $_) } | Select-Object -First 1)) {
-        Open-MinionHub
-        return
+        if (!(Find-MinionHub)) {
+            Open-MinionHub
+            return
+        }
     }
     Push-Location -LiteralPath $source
     try {
@@ -104,14 +111,9 @@ try {
 }
 if ($Install) { Write-Output "Updated $($changes.Count) application files." }
 
-if ($Open) {
+if ($Open -and !(Find-MinionHub)) {
     Open-MinionHub
     return
-}
-
-function Find-MinionHub {
-    Get-Process -Name MinionHub -ErrorAction SilentlyContinue |
-        Where-Object { !$_.Path -or $_.Path -eq $exe }
 }
 if (!(Find-MinionHub)) {
     throw 'MinionHub is closed. The update is ready for the next launch in your Windows session.'
