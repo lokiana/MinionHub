@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { resultVersions, followUpItems } = require('./results.cjs');
+const ProjectGit = require('./project-git.cjs');
 const TaskRequirements = require('./ui/task-requirements.js');
 const { readDefinition, copyTree, writeDefinition } = require('./skills.cjs');
 
@@ -1001,9 +1002,11 @@ class Store {
         relative.split(/[\\/]/).some(part => !part || part === '..' || part === '.' || part.includes(':') || part.toLowerCase() === '.git')) {
       throw new Error('Файл не указан в результатах этой карточки.');
     }
-    const root = this.project(officeId);
-    if (!root) throw new Error('Привяжите папку проекта.');
+    const binding = this.materialProject(officeId);
+    if (!binding) throw new Error('Привяжите папку проекта.');
+    const root = task.worktreeBranch ? ProjectGit.cardDirectory(binding,this.localRoot,officeId,task.id,task.worktreeBranch) : binding;
     const base = fs.realpathSync.native(root);
+    if (path.relative(root,base)) throw new Error('Рабочая папка карточки изменилась.');
     const file = path.resolve(base, relative);
     if (!isUnder(base, file)) throw new Error('Путь выходит за пределы проекта.');
     if (!fs.existsSync(file)) {
@@ -1296,7 +1299,10 @@ class Store {
     const requirements = TaskRequirements.normalize(effectiveKind,
       input.parameters ?? (existing?.kind === effectiveKind ? existing.parameters : null),
       input.suggestedCriteria ?? (existing?.kind === effectiveKind ? existing.suggestedCriteria : null));
+    const gitBranch = !context.contextTarget && clean(input.gitBranch ?? existing?.gitBranch);
+    if (gitBranch) ProjectGit.checkName(gitBranch);
     const values = { title, description, ...context, contextDisabled,
+      ...(gitBranch || existing?.gitBranch ? {gitBranch:gitBranch || '', gitCreate:!!gitBranch && (input.gitCreate ?? existing?.gitCreate)===true} : {}),
       contextOriginalKind: context.contextTarget ? (kinds.includes(input.contextOriginalKind) ? input.contextOriginalKind :
         existing?.contextOriginalKind || input.kind || kind) : '',
       criteria: clean(input.criteria), kind: effectiveKind, ...requirements,
@@ -1304,6 +1310,7 @@ class Store {
       tags: selection(assignedAgentId ? [context.contextTarget ? contextTag : TaskRequirements.definition(effectiveKind).tag] : input.tags, office.tags),
       refs: [...new Set((input.refs || []).filter(clean).map(ref => normalizeRef(ref, this.project(officeId))))],
       relatedIds: selection(input.relatedIds, office.tasks.filter(t => t !== existing).map(t => t.id)) };
+    if (existing?.gitBase && gitBranch!==existing.gitBranch) values.gitBase='';
     const task = existing || { id: newId(), status: 'Created', createdAt: stamp(),
       attempts: 0, attachments: [], outputs: [], comments: [] };
     if (context.contextTarget) {
@@ -1356,10 +1363,10 @@ class Store {
   followUpResult(task, versionId) {
     return this.currentResult(task, versionId, ['Done']);
   }
-  acceptResult(task, versionId) {
+  acceptResult(task, versionId, gitCommit) {
     this.currentResult(task, versionId, [AWAITING_APPROVAL, 'Done']);
     if (task.status === 'Done' && task.humanDecision?.versionId === versionId) return;
-    this.saveFields(task, { status: 'Done', progress: 'Результат принят', humanDecision: { versionId, acceptedAt: stamp() } });
+    this.saveFields(task, { status: 'Done', progress: 'Результат принят', humanDecision: { versionId, acceptedAt: stamp(), ...(gitCommit && {gitCommit}) } });
   }
   async compareResultFiles(officeId, task, pairs) {
     if (!Array.isArray(pairs) || pairs.length > 120) throw new Error('Слишком много файлов для сравнения.');

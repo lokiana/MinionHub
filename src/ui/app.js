@@ -132,8 +132,9 @@ const names = {board:'Доска задач',settings:'Настройки про
 const profileSections = [['account','Аккаунт','user'],['appearance','Оформление','moon'],['skills','Навыки','book'],['integrations','Интеграции','link']];
 const profileSkills = {type:'account',section:'skills'};
 const officeMaterials = new Map();
+const projectGit = new Map();
 const officeDrafts = new Map();
-const settingsSections = [['profile','Профиль'],['agents','Агенты и теги'],['files','Файлы'],['skills','Навыки']];
+const settingsSections = [['profile','Профиль'],['agents','Агенты и теги'],['files','Файлы'],['git','Git'],['skills','Навыки']];
 let settingsSection = 'profile';
 let materialCategory = 'references';
 let state = {offices:[], skills:[], accounts:[], approvals:[], participants:[]};
@@ -329,6 +330,12 @@ function showDialog(next) {
   renderDialog(true);
   if(!dialog.open) dialog.showModal();
   if(['agent','agent-new'].includes(next.type)) void updateDesktopPermissions();
+  if (['task-new','task-edit'].includes(next.type) && selectedOffice()?.projectPath) {
+    const list=$('#task-git-branches',dialog);
+    void invoke('git.branches',{officeId}).then(names=>{
+      if (list?.isConnected) list.replaceChildren(...names.map(name=>new Option(name,name)));
+    }).catch(()=>{});
+  }
   const focusTarget = $(next.type==='task-new' && next.sourceTaskId?'[name="description"]':'input:not([type="checkbox"]),textarea,select',dialog);
   if(next.type!=='task' && focusTarget) RichText.visible(focusTarget).focus();
   if(next.type==='task') $('.task-header-actions [data-action="close"]',dialog)?.focus({preventScroll:true});
@@ -806,14 +813,36 @@ function renderSkillLibrary() {
 function materialImageUrl(office,category,name) {
   return 'minion-media://material/'+[office,category,name].map(encodeURIComponent).join('/');
 }
+async function loadProjectGit(id) {
+  try { projectGit.set(id,await invoke('git.inspect',{officeId:id})); }
+  catch(error) { projectGit.set(id,{error:shortError(error)}); }
+  if(officeId===id && view==='settings' && settingsSection==='git') render();
+}
+function renderProjectGit(o) {
+  const git=projectGit.get(o.id);
+  const header='<header class="office-pane-head"><h2>Git</h2>'+button('Обновить','git-refresh','reload','small')+'</header>';
+  if(!git || git.error) return '<section class="office-settings-pane">'+header+'<p class="subtle">'+esc(git?.error || 'Читаем репозиторий…')+'</p></section>';
+  const other=git.branches.filter(name=>name!==git.branch);
+  const staged=git.changes.some(row=>![' ','?','!'].includes(row.code[0]));
+  return `<section class="office-settings-pane git-settings">${header}
+    <p>Текущая ветка <strong>${esc(git.branch || 'detached HEAD')}</strong></p>
+    ${other.length?`<form data-form="git-switch">${selectField('branch','Перейти на ветку',other.map(n=>[n,n]),other[0])}${submitButton('Перейти')}</form>`:''}
+    <form data-form="git-create">${textField('branch','Новая ветка','',true,'feature/search')}${submitButton('Создать и перейти')}</form>
+    <h3>Изменения</h3>${git.changes.length?`<ul class="materials-documents">${git.changes.map(row=>`<li><code>${esc(row.code)} ${esc(row.file)}</code> ${row.code[1]!==' '?button('В индекс','git-stage','plus','small',{file:row.file}):''}</li>`).join('')}</ul>`:'<p class="subtle">Рабочая папка чистая.</p>'}
+    ${staged?`<form data-form="git-commit">${textField('message','Сообщение коммита','',true)}${submitButton('Закоммитить индекс')}</form>`:''}
+    <div class="actions">${[['diff','Рабочие изменения'],['staged','Изменения в индексе'],['history','История коммитов']].map(([id,label])=>button(label,'git-read','file','small',{id})).join('')}</div>
+    ${git.output!==undefined?`<pre class="git-output">${esc(git.output || 'Изменений нет.')}</pre>`:''}</section>`;
+}
 function renderOfficeMaterials(o) {
   const groups=officeMaterials.get(o.id);
   if(!o.projectPath) return `<section class="office-settings-pane"><h2>Файлы проекта</h2><p class="office-empty subtle">Выберите рабочую папку для хранения материалов.</p>${button('Привязать папку','folder','folder','small')}</section>`;
-  if(!groups?.length) return `<section class="office-settings-pane"><h2>Файлы проекта</h2><p class="office-empty subtle">${groups===null?'Не удалось прочитать папки проекта.':'Читаем список файлов…'}</p></section>`;
+  const header=`<header class="office-pane-head"><div><h2>Файлы проекта</h2><p class="local-path subtle">${esc(o.projectPath)}</p></div>
+    ${button('Сменить корневую папку…','folder','folder','small')}</header>`;
+  if(!groups?.length) return `<section class="office-settings-pane">${header}<p class="office-empty subtle">${groups===null?'Не удалось прочитать папки проекта.':'Читаем список файлов…'}</p></section>`;
   const group=groups.find(item=>item.id===materialCategory)||groups[0];
   const pictures=group.files.filter(name=>isImageFile({name}));
   const documents=group.files.filter(name=>!isImageFile({name}));
-  return `<section class="office-settings-pane"><header class="office-pane-head"><div><h2>Файлы проекта</h2><p class="local-path subtle">${esc(o.projectPath)}</p></div></header>
+  return `<section class="office-settings-pane">${header}
     <div class="materials-toolbar"><nav aria-label="Папки проекта" class="materials-filter">${groups.map(item=>`<button type="button" ${attrs({action:'office-material-category',id:item.id})} aria-pressed="${item===group}">${esc(item.name)} <span>${item.files.length}</span></button>`).join('')}</nav>
     ${group.unavailable?'':button('Добавить файлы…','office-upload','plus','small primary',{id:group.id})}</div>
     ${group.unavailable?'<p class="office-empty subtle">Папка недоступна.</p>':!group.files.length?'<p class="office-empty subtle">В этой папке пока нет файлов.</p>':''}
@@ -893,7 +922,7 @@ function renderProfile() {
   </nav><div class="dialog-body profile-content">${panels[section]()}</div>`;
 }
 function renderSettings(o) {
-  const sections={profile:renderOfficeProfile,agents:renderAgentSettings,files:renderOfficeMaterials,skills:renderOfficeSkills};
+  const sections={profile:renderOfficeProfile,agents:renderAgentSettings,files:renderOfficeMaterials,git:renderProjectGit,skills:renderOfficeSkills};
   return `<div class="office-settings"><nav class="office-settings-nav" aria-label="Разделы настроек проекта">${settingsSections.map(([id,label])=>`<button type="button" ${attrs({action:'office-settings-section',id})} aria-pressed="${settingsSection===id}">${label}</button>`).join('')}</nav>
     ${sections[settingsSection](o)}</div>`;
 }
@@ -1162,6 +1191,11 @@ function taskForm(o,t) {
     <section id="task-context-target" ${selected==='context'?'':'hidden'}>
       ${taskCardPicker('target','Карточка для дополнения')}
     </section>
+    <div data-task-git ${selected==='context'?'hidden':''}>
+      <label class="field">Ветка Git<input name="gitBranch" list="task-git-branches" value="${esc(t?.gitBranch||'')}" placeholder="Автоматическая ветка карточки" autocomplete="off"></label>
+      <datalist id="task-git-branches"></datalist>
+      <label><input type="checkbox" name="gitCreate" ${t?.gitCreate?'checked':''}> Создать новую ветку</label>
+    </div>
     ${areaField('description','Описание',t?.description||'','Что должен сделать агент?')}
     <div class="description-conflict" hidden></div>
     ${liveFields}
@@ -1205,6 +1239,7 @@ function updateTaskForm(form) {
   }
   const target=$('#task-context-target',form);
   target.hidden=!context;
+  $('[data-task-git]',form).hidden=context;
   const related=$('.task-related',form);
   if(related) related.hidden=context;
   if(previous!==kind) {
@@ -2087,12 +2122,12 @@ function taskDialog(o,t) {
   return `<header class="dialog-head task-card-head">
     <div class="task-card-identity"><span class="task-kind-icon" data-kind="${esc(t.kind)}">${icon(kindIcons[t.kind]||'file')}</span>
       <div><h2 id="dialog-title">${esc(t.title)}</h2>
-      <div class="task-header-meta">${cardCode(t)}<span class="subtle">${esc(kinds[t.kind]||t.kind)}</span>
-        ${executor?`<span class="task-executor">${icon('user')}${esc(executor)}</span>`:''}${pill(status,[clarificationStage,approvalStage].includes(t.status))}</div></div>
+      <div class="task-header-meta">${cardCode(t)}<span class="subtle">${esc(kinds[t.kind]||t.kind)}</span>${approved && t.humanDecision.gitCommit?`<span class="subtle">Коммит <code>${esc(t.humanDecision.gitCommit.slice(0,12))}</code></span>`:''}${t.gitBranch?`<span class="subtle">Git · ${esc(t.gitBranch)}</span>`:''}
+        ${executor?`<span class="task-executor">${icon('user')}${esc(executor)}</span>`:''}${pill(status,[clarificationStage,approvalStage].includes(t.status))}${t.worktreeBranch && t.worktreeBranch===t.gitBranch?button('Открыть worktree','task-worktree','folder','small',{id:t.id}):''}</div></div>
     </div><div class="task-header-actions">
       ${t.status==='Created'?`<button type="button" class="btn small primary task-draft-queue" data-action="to-do" data-close-on-queue="yes" title="Поставить в очередь" aria-label="Поставить в очередь">${icon('send')}<span>Поставить в очередь</span></button>`:''}
       ${canRevise?`<button type="button" class="btn small chat-revise" data-action="chat-revise" aria-pressed="${Boolean(mode.reviseDiscussion && !mode.replyToId)}" title="На доработку" aria-label="На доработку">${icon('reply')}<span>На доработку</span></button>`:''}
-      ${canAccept?`<button type="button" class="btn small primary task-result-accept" data-action="result-accept" data-version="${esc(latestVersion.id)}" title="Принять текущий результат" aria-label="Принять результат">${icon('check')}<span>Принять результат</span></button>`:''}
+      ${canAccept?`<button type="button" class="btn small primary task-result-accept" data-action="result-accept" data-version="${esc(latestVersion.id)}" title="${t.kind==='code' && t.gitBranch?'Принять результат и сохранить изменения карточки коммитом':'Принять текущий результат'}" aria-label="Принять результат">${icon('check')}<span>Принять результат</span></button>`:''}
       <button type="button" class="btn task-create-related" data-action="task-new-related" title="Создать связанную задачу на основе этой карточки" aria-label="Создать связанную задачу на основе этой карточки">${icon('clip')}<span>Создать задачу</span></button>
       ${t.status==='Created'?iconButton('Изменить карточку','task-edit','edit'):''}
       ${iconButton('Удалить карточку','task-delete','trash')}${iconButton('Закрыть','close','close')}
@@ -2455,8 +2490,12 @@ async function doAction(node) {
     return;
   }
   if(action==='result-accept' && mode?.type==='task') {
-    await invoke('task.accept',{...common,taskId:mode.id,versionId:node.dataset.version});
-    await refresh();
+    if (node.disabled) return;
+    node.disabled=true;
+    try {
+      await invoke('task.accept',{...common,taskId:mode.id,versionId:node.dataset.version});
+      await refresh();
+    } finally { node.disabled=false; }
     return;
   }
   if(action==='model-expand' && mode?.type==='task') {
@@ -2475,6 +2514,7 @@ async function doAction(node) {
   if(action==='office-settings-section' && settingsSections.some(([section])=>section===id)) {
     settingsSection=id;
     render();
+    if(id==='git') await loadProjectGit(o.id);
     if(id==='files' && o?.projectPath) await loadOfficeMaterials(o.id);
     return;
   }
@@ -2638,6 +2678,7 @@ async function doAction(node) {
     view=action==='office'?'board':'settings';
     mainSignature='';
     render();
+    if(view==='settings' && settingsSection==='git') await loadProjectGit(id);
     if(view==='settings' && settingsSection==='files' && project.projectPath) await loadOfficeMaterials(id);
     return;
   }
@@ -2813,9 +2854,23 @@ async function doAction(node) {
         $('button[type="submit"]',dialog).disabled=false;
       }
     }
+    else if(action==='task-worktree') { await invoke('task.openWorktree',{...common,taskId:id}); }
+    else if(action==='git-refresh') { await loadProjectGit(common.officeId); }
+    else if(action==='git-stage') {
+      await invoke('git.stage',{...common,file:node.dataset.file,expectedBranch:projectGit.get(common.officeId).branch});
+      await loadProjectGit(common.officeId);
+    }
+    else if(action==='git-read') {
+      const git=projectGit.get(common.officeId);
+      git.output=await invoke('git.read',{...common,operation:id});
+      render();
+    }
     else if(action==='folder') {
-      await invoke('office.folder',common);
-      if(view==='settings') await loadOfficeMaterials(common.officeId);
+      if(await invoke('office.folder',common)) {
+        projectGit.delete(common.officeId);
+        officeMaterials.delete(common.officeId);
+        if(view==='settings') await loadOfficeMaterials(common.officeId);
+      }
     }
     else if(action==='office-upload') {
       const upload=await invoke('office.uploadMaterials',{...common,category:id});
@@ -2898,7 +2953,11 @@ async function submitForm(form) {
   enabledBefore.forEach(b=>{b.disabled=true;});
   try {
     let result;
-    if(type==='office-new') {
+    if(['git-switch','git-create','git-commit'].includes(type)) {
+      await invoke(type.replace('-','.'),{...common,branch:str('branch'),message:str('message'),expectedBranch:projectGit.get(common.officeId).branch});
+      officeMaterials.delete(common.officeId);
+      await loadProjectGit(common.officeId);
+    } else if(type==='office-new') {
       if(!str('projectPath')) throw new Error('Выберите локальную папку проекта.');
       result=await invoke('office.create',{name:str('name'),projectPath:str('projectPath'),description:str('description'),
         accountId:str('accountId'),email:form.elements.accountId.selectedOptions[0]?.dataset.email});
@@ -2970,7 +3029,8 @@ async function submitForm(form) {
       if(!context && mode.sourceTaskId && mode.relatedIds.has(mode.sourceTaskId) && !taskBy(mode.sourceTaskId)) {
         throw new Error('Исходная карточка больше недоступна.');
       }
-      const patch={title,kind:context?'text':selected,assignedAgentId:str('executorId'),description,criteria:str('criteria'),tags,refs:str('refs').split(/\r?\n/).map(s=>s.trim()).filter(Boolean),relatedIds,contextTarget:context?mode.contextTarget:'',
+      if(!context && data.has('gitCreate') && !str('gitBranch')) throw new Error('Введите имя новой ветки Git.');
+      const patch={title,gitBranch:context?'':str('gitBranch'),gitCreate:!context && data.has('gitCreate'),kind:context?'text':selected,assignedAgentId:str('executorId'),description,criteria:str('criteria'),tags,refs:str('refs').split(/\r?\n/).map(s=>s.trim()).filter(Boolean),relatedIds,contextTarget:context?mode.contextTarget:'',
         parameters,suggestedCriteria:[],pickedFiles:mode.pickedFiles.map(file=>file.path)};
       if(mode.contextDisabled || (mode.sourceTaskId && !context)) patch.contextDisabled=true;
       if (context) patch.contextOriginalKind=mode.previousKind;

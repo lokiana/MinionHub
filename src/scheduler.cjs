@@ -10,6 +10,20 @@ const { fetchReferencePreview } = require('./public-images.cjs')
 const { inspectBlend } = require('./blend-inspection.cjs')
 const TaskRequirements = require('./ui/task-requirements.js')
 
+const ProjectGit = require('./project-git.cjs')
+const branchSchema = {
+  type:'object', additionalProperties:false, required:['action','branch','base'],
+  properties:{action:{type:'string',enum:['none','create','switch']},branch:{type:'string'},base:{type:'string'}}
+}
+const gitReadTool = {name:'office_git',description:'Read local Git status, branches, history, staged or unstaged diff within the card scope.',
+  inputSchema:{type:'object',additionalProperties:false,required:['operation'],
+    properties:{operation:{type:'string',enum:['status','branches','history','diff','staged']}}}}
+const commitTool = {name:'office_request_commit',description:'Request a local commit of the changed files delivered by this code card after they are applied.',
+  inputSchema:{type:'object',additionalProperties:false,required:['message'],properties:{message:{type:'string'}}}}
+function branchRequested(task) {
+  return !task.contextTarget && (task.gitBranch || /(?:вет(?:к|ок|оч|вь|ви)|\bbranch(?:es)?\b|checkout|git\s+switch)/iu.test(task.title+' '+task.description))
+}
+
 const REVIEW = 'Review / Testing'
 const WORK = 'In Progress'
 const discussionModel = 'gpt-6.1-terra'
@@ -252,7 +266,7 @@ function resolveImageDelivery(root, authored, reported) {
   return files.some(file => usablePrimary('image', file)) ? [...new Set(files)] : null
 }
 
-function codeRefs(task, project) {
+function codeRefs(task, project, branchNames=[]) {
   const text = [task.description, task.criteria, task.title, task.kind === 'code' ? task.parameters?.module : ''].join('\n')
   const quoted = [...text.matchAll(/`([^`\r\n]+)`/g)]
     .map(match => match[1]).filter(s => !/[<>|;&*?]/.test(s) && (s.includes('/') || s.includes('\\') || /\.\w{1,10}$/.test(s)))
@@ -262,6 +276,7 @@ function codeRefs(task, project) {
     .map(m => m[1].replace(/\.$/, ''))
   const refs = [...new Set([...(task.refs || []), ...quoted, ...bare, ...paths])]
   const specified = refs.flatMap(ref => {
+    if (branchNames.includes(ref) && !(task.refs || []).includes(ref)) return []
     const requested = localPath(ref, project)
     if (!requested || !within(project, requested)) return []
     const resolved = projectPath(project, requested)
@@ -381,7 +396,7 @@ async function inspectAttachedBlends(store, office, task, signal) {
 
 const blendGuidance = 'blendAttachments содержит измерения из уже приложенных файлов Blender. Если status=read и meshObjectsWithVertices больше нуля, геометрия доступна. Используйте размеры, границы, имена и материалы мешей как основу. Если нужная секция неочевидна, спросите имя секции или её расположение, не просите прислать тот же файл. При status=unavailable укажите причину чтения и не описывайте содержимое файла по догадке.'
 
-function prepareMaterials(store, office, task, dir, project, outputDirectory, excluded, previous = latestResults(task)) {
+function prepareMaterials(store, office, task, dir, project, outputDirectory, excluded, previous = latestResults(task), shared) {
   fs.mkdirSync(dir, { recursive: true })
   const materials = []
   for (const [section, records] of [['inputs', task.attachments || []], ['outputs', previous]]) {
@@ -401,10 +416,15 @@ function prepareMaterials(store, office, task, dir, project, outputDirectory, ex
     for (const ref of task.refs || []) {
       const requested = localPath(ref, project)
       if (!requested) continue
-      const source = projectPath(project, requested)
+      let root=project, source=projectPath(project,requested), omit=excluded
+      if (!fs.existsSync(source) && shared && shared.allowed.some(r=>within(r,path.resolve(shared.root,ref)))) {
+        root=shared.root
+        source=projectPath(root,path.resolve(root,ref))
+        omit=shared.excluded
+      }
       if (!fs.existsSync(source)) throw new Error('Файл из карточки недоступен: ' + ref)
-      for (const file of filesUnder(project, source, excluded)) {
-        const copy = path.join(dir, 'references', path.relative(project, file))
+      for (const file of filesUnder(root, source, omit)) {
+        const copy = path.join(dir, 'references', path.relative(root, file))
         copyFile(file, copy)
         materials.push(copy)
       }
@@ -462,7 +482,10 @@ function resolveProjectPath(args, project, excluded, allowedRoots) {
   return source
 }
 
-function readProject(name, args, project, excluded, materials, cwd, allowedRoots) {
+function readProject(name, args, project, excluded, materials, cwd, allowedRoots, shared) {
+  if (shared && args.path?.startsWith('@office/')) {
+    return readProject(name,{...args,path:args.path.slice(8)},shared.root,shared.excluded,materials,cwd,shared.allowed)
+  }
   const source = resolveProjectPath(args, project, excluded, allowedRoots)
   const allowed = file => !excluded.some(dir => within(dir, file))
   const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0
@@ -561,6 +584,7 @@ class Scheduler {
     this.referenceTools = referenceTools
     this.runtimeRoot = runtimeRoot || (process.versions.electron && /minion/i.test(path.basename(process.execPath)) ? path.dirname(process.execPath) : '')
     this.running = new Map()
+    this.accepting = new Map()
     this.pending = new Map()
     this.peers = new Set()
     this.live = new Map()
@@ -706,10 +730,77 @@ class Scheduler {
   }
 
   acceptResult(office, task, versionId) {
-    if (!task.contextDraft || task.status === 'Done') return this.store.acceptResult(task, versionId)
+    if (!task.contextDraft || task.status === 'Done') {
+      const {version}=this.store.currentResult(task,versionId,[AWAITING_APPROVAL,'Done'])
+      if (task.status==='Done') return this.store.acceptResult(task,versionId)
+      const delivery=task.comments.find(c=>c.id===version.id)?.result
+      if (!delivery?.gitFiles?.length && !delivery?.gitCommit && (task.kind!=='code' || !task.codeFiles?.length)) return this.store.acceptResult(task,versionId)
+      if (this.accepting.has(task)) return this.accepting.get(task)
+      const pending=this.acceptGitResult(office,task,version,delivery).finally(()=>this.accepting.delete(task))
+      this.accepting.set(task,pending)
+      return pending
+    }
     this.store.currentResult(task, versionId, [AWAITING_APPROVAL])
     const target = assertTargetVersion(office, task, task.contextDraft.signature)
     this.applyContext(task, target, versionId)
+  }
+
+  async acceptGitResult(office, task, version, delivery) {
+    const boundRoot=this.store.materialProject(office.id)
+    if (!boundRoot || !fs.existsSync(path.join(boundRoot,'.git'))) {
+      if (task.gitBranch || task.worktreeBranch) throw new Error('Для принятия результата привяжите репозиторий этой карточки.')
+      return this.store.acceptResult(task,version.id)
+    }
+    const root=task.worktreeBranch ? (await ProjectGit.cardWorktree({root:boundRoot,localRoot:this.store.localRoot,
+      officeId:office.id,taskId:task.id,name:task.gitBranch,existing:true})).folder : boundRoot
+    const branch=await ProjectGit.current(root)
+    if (!branch || (task.gitBranch && branch!==task.gitBranch)) throw new Error('Рабочая ветка изменилась. Откройте ветку результата для принятия.')
+    // Git and the portable board have separate durable stores. Recover a completed commit if saving the board was interrupted.
+    let hash=await ProjectGit.acceptedCommit(root,version.id)
+    if (!hash) {
+      const dirty=new Map((await ProjectGit.workChanges(root)).map(row=>[row.file,row.code]))
+      let files=delivery?.gitFiles
+      if (!files) {
+        // Old deliveries stored copies of their reported files, but no Git manifest.
+        const snapshots=new Map(version.files.map(f=>[(f.relativePath || f.name).split(path.sep).join('/'),f]))
+        files=[]
+        for (const relative of new Set(task.codeFiles || [])) {
+          const file=relative.split(path.sep).join('/')
+          const snapshot=snapshots.get(file)
+          if (!dirty.has(file) && !snapshot) continue
+          const stamp=await ProjectGit.fileStamp(root,file)
+          if (snapshot) {
+            if (stamp.split(':')[1]!==digest(this.store.file(office.id,task.id,snapshot.id,'output'))) {
+              throw new Error('Файл отличается от сохранённой версии карточки: '+file)
+            }
+          } else if (stamp!=='absent' && !stamp.endsWith(':'+crypto.createHash('sha256').digest('hex'))) {
+            throw new Error('Сохранённая копия файла отсутствует. Сверьте его перед принятием: '+file)
+          }
+          files.push({file,stamp})
+        }
+      }
+      const validate=async()=>{
+        this.store.currentResult(task,version.id,[AWAITING_APPROVAL])
+        for (const entry of files) {
+          if (entry.stamp==='directory' || await ProjectGit.fileStamp(root,entry.file)!==entry.stamp) {
+            throw new Error('Файл изменился после сдачи результата. Сверьте его или отправьте карточку на доработку: '+entry.file)
+          }
+          const code=dirty.get(entry.file)
+          if (code && (entry.mixed || (code!=='??' && code[0]!==' ' && code[1]!==' '))) {
+            throw new Error('У файла есть отдельные правки до запуска или в индексе. Сверьте и сохраните их перед принятием: '+entry.file)
+          }
+        }
+      }
+      const selected=files.filter(entry=>dirty.has(entry.file)).map(entry=>entry.file)
+      if (selected.length) {
+        const message=task.cardId+' · '+task.title.slice(0,200)+'\n\nMinionHub-Result: '+version.id
+        hash=await ProjectGit.commit(root,message,branch,selected,undefined,validate)
+      } else {
+        await validate()
+        hash=delivery?.gitCommit || ''
+      }
+    }
+    this.store.acceptResult(task,version.id,hash)
   }
 
   applyContext(task, target, versionId) {
@@ -813,7 +904,7 @@ class Scheduler {
     this.pauseDispatch()
     const current = [...this.running.values()]
     current.forEach(job => job.controller.abort())
-    await Promise.allSettled(current.map(job => job.promise))
+    await Promise.allSettled([...current.map(job=>job.promise),...this.accepting.values()])
   }
 
   decideApproval(id, allow) {
@@ -849,6 +940,7 @@ class Scheduler {
     this.store.office(officeId)
     const ids = taskId === undefined ? null : new Set([taskId].flat())
     const cards = ids && [...ids].map(id => this.store.task(officeId, id))
+    if ((cards || this.store.office(officeId).tasks).some(t=>this.accepting.has(t))) throw new Error('Дождитесь сохранения принятого результата.')
     const checkDrafts = () => {
       if (draftsOnly && (!cards || cards.some(card => card.status !== 'Created' || card.activeAgentId))) {
         throw new Error('Удаление доступно только для черновиков.')
@@ -901,12 +993,76 @@ class Scheduler {
     }
   }
 
-  projectKey(office, task) {
-    if (task.contextTarget || task.kind !== 'code') return ''
+  projectKey(office, task, isolated) {
+    if (task.contextTarget || (!isolated && task.kind !== 'code' && !branchRequested(task))) return ''
     const dir = this.store.project(office.id)
     if (!dir || !fs.existsSync(dir)) return ''
     const real = fs.realpathSync.native(dir)
     return crypto.createHash('sha256').update(process.platform === 'win32' ? real.toLowerCase() : real).digest('hex')
+  }
+
+  async prepareWorktree(job,project) {
+    const { task,agent,controller:{signal} } = job
+    let name=task.gitBranch, create=task.gitCreate, base=''
+    if (!name && branchRequested(task)) {
+      const result=await job.bridge.run({cwd:this.store.workDir(job.office.id,task.id),model:agent.model,effort:agent.effort,
+        branchPlanning:true,writable:false,signal,outputSchema:branchSchema,
+        prompt:'Определи только прямое поручение выполнить Git-операцию для ЭТОЙ карточки. Для упоминания, отрицания, примера, документации или поручения создать другую карточку верни none. Для создания новой Git-ветки верни create и указанное имя. Если имя не задано, используй task/'+task.id+'. В base укажи явно запрошенную исходную локальную ветку или пустую строку. Для работы в существующей ветке верни switch и её имя. Для остальных действий none.\n'+JSON.stringify({title:task.title,description:task.description})})
+      signal.throwIfAborted()
+      const plan=JSON.parse(result.text)
+      if (!['none','create','switch'].includes(plan.action)) throw new Error('Не удалось определить действие с веткой Git.')
+      if (plan.action!=='none') {
+        name=ProjectGit.checkName(plan.branch)
+        base=plan.base || ''
+        create=plan.action==='create'
+      }
+    }
+    if (!job.isolated) {
+      if (name) ProjectGit.repository(project)
+      return project
+    }
+    const existing=!!name && task.worktreeBranch===name
+    if (!existing && create && !agent.writable) throw new Error('Для создания запрошенной ветки выберите агента с правом записи.')
+    if (!existing && name && !job.review && agent.approvalMode==='ask' &&
+        !await this.approval(job,'Подготовить отдельное рабочее дерево для ветки '+name+(base?' от '+base:'')+'?')) {
+      throw new Error('Создание рабочего дерева отклонено.')
+    }
+    const restore=[]
+    if (!existing && task.kind==='code' && task.codeFiles?.length && (job.review || job.before.reworkPending || task.revisionRequest) &&
+        (!name || name===await ProjectGit.current(project,signal))) {
+      // A card started by an older Hub may have delivered uncommitted changes in the main checkout.
+      const saved=new Map(latestResults(task).map(f=>[path.normalize(f.relativePath || f.name),f]))
+      const delivered=new Set(task.codeFiles.map(f=>path.normalize(f)))
+      for (const row of await ProjectGit.changes(project,[],signal)) {
+        const rel=path.normalize(row.file)
+        if (!delivered.has(rel)) continue
+        const file=saved.get(rel)
+        if (!file) throw new Error('В основной папке есть правки предыдущего запуска без сохранённой копии. Зафиксируйте их в ветке перед повторным запуском.')
+        restore.push({rel,source:this.store.file(job.office.id,task.id,file.id,'output')})
+      }
+    }
+    const tree=await ProjectGit.cardWorktree({root:project,localRoot:this.store.localRoot,officeId:job.office.id,taskId:task.id,
+      name,create,base,existing,signal})
+    if (restore.length) {
+      const dirty=new Set((await ProjectGit.changes(tree.folder,[],signal)).map(r=>path.normalize(r.file)))
+      for (const {rel,source} of restore) {
+        const file=projectPath(tree.folder,path.join(tree.folder,rel))
+        if (dirty.has(rel)) {
+          if (fs.existsSync(file) && digest(file)===digest(source)) continue
+          throw new Error('Файл в рабочем дереве изменился. Сверьте его с предыдущим результатом карточки: '+rel)
+        }
+        copyFile(source,file)
+      }
+    }
+    if (!existing) {
+      task.gitBranch=tree.branch
+      task.worktreeBranch=tree.branch
+      task.gitCreate=false
+      if (tree.base) task.gitBase=tree.base
+      this.log(task,'Git','Рабочее дерево карточки: '+tree.branch+(tree.base?' (от '+tree.base+')':'')+'.')
+      this.changed()
+    }
+    return tree.folder
   }
 
   async tick() {
@@ -917,6 +1073,9 @@ class Scheduler {
       if (office.paused || this.deleting.has(office.id)) continue
       const bridge = this.getBridge(office)
       if (!bridge) continue
+      const boundRoot=this.store.project(office.id)
+      if (ProjectGit.busy(boundRoot)) continue
+      const gitProject=!!boundRoot && fs.existsSync(path.join(boundRoot,'.git'))
       this.dispatchDiscussions(office, launches, bridge)
       for (const task of office.tasks) {
         const key = office.id + '/' + task.id
@@ -957,16 +1116,17 @@ class Scheduler {
               'Ожидает исполнителя с точно такими же тегами, как у карточки.')
           continue
         }
+        const isolated=!task.contextTarget && gitProject
         const available = candidates.filter(a => !this.peers.has(office.id + '/' + a.id))
         const active = [...this.running.values()].filter(job => job.office.id === office.id)
         const agent = available.find(a => !active.some(job => job.agent.id === a.id)) ||
-          (!review && task.kind === 'image' && !task.contextTarget && available.find(a => {
+          (!review && !task.contextTarget && (task.kind==='image' || (task.kind==='code' && isolated)) && available.find(a => {
             const jobs = active.filter(job => job.agent.id === a.id)
-            return jobs.length === 1 && !jobs[0].review && !jobs[0].discussion && jobs[0].task.kind === 'image' && !jobs[0].task.contextTarget
+            return jobs.length === 1 && !jobs[0].review && !jobs[0].discussion && jobs[0].task.kind===task.kind && !jobs[0].task.contextTarget && (task.kind!=='code' || jobs[0].isolated)
           }))
         if (!agent) { this.blocked(task, 'Подходящий агент занят.'); continue }
         let project
-        try { project = this.projectKey(office, task) } catch (err) {
+        try { project = this.projectKey(office, task, isolated) } catch (err) {
           this.park(task, cleanText(err.message)); this.changed(); continue
         }
         if (!task.contextTarget && task.kind === 'code' && !project) {
@@ -978,7 +1138,7 @@ class Scheduler {
           this.park(task, 'Папка проекта изменилась после начала задачи. Сверьте результат перед повторным запуском.')
           this.changed(); continue
         }
-        if (project && this.store.state.offices.some(o => o.tasks.some(t => t !== task &&
+        if (!isolated && project && this.store.state.offices.some(o => o.tasks.some(t => t !== task &&
           [WORK, REVIEW].includes(t.status) && t.projectLock === project))) {
           this.blocked(task, 'Другой агент работает с этим проектом.'); continue
         }
@@ -1003,7 +1163,7 @@ class Scheduler {
         task.blocked = ''
         task.progress = task.clarificationCheck ? 'Агент проверяет ответы' : review ? 'Агент проверяет результат' : 'Агент приступил к работе'
         this.log(task, 'Офис', task.progress + ': ' + agent.name + '.')
-        const job = { office, bridge, task, agent, review, before, controller: new AbortController() }
+        const job = { office, bridge, task, agent, review, before, isolated, controller: new AbortController() }
         this.running.set(key, job)
         job.promise = Promise.resolve().then(() => this.execute(job)).catch(err => {
           if (job.controller.signal.aborted) {
@@ -1212,7 +1372,7 @@ class Scheduler {
         images: [], dynamicTools: materialRoots.length ? projectTools : [],
         onTool: (name, args) => {
           controller.signal.throwIfAborted()
-          return readProject(name, args, project, protectedRoots, path.join(dir, 'materials'), dir, materialRoots)
+          return readProject(name, args, project, protectedRoots, path.join(dir, 'materials'), dir, materialRoots, job.sharedMaterials)
         }
       }, true)
       controller.signal.throwIfAborted()
@@ -1233,15 +1393,18 @@ class Scheduler {
     const agentInstructions = cleanText(agent.instructions).trim()
     const signal = controller.signal
     signal.throwIfAborted()
-    const project = fs.realpathSync.native(this.store.project(office.id))
+    const boundRoot=this.store.materialProject(office.id)
+    const workRoot = this.store.workDir(office.id, task.id)
+    fs.mkdirSync(workRoot, { recursive: true })
+    const gitRepo=job.isolated
+    const project=(gitRepo || branchRequested(task)) ? await this.prepareWorktree(job,boundRoot) : boundRoot
+    const branch=gitRepo ? task.gitBranch : ''
     job.unityProject = process.platform === 'win32' && isUnityProject(project)
     const canShare = shared(agent, task)
     const codeTask = !task.contextTarget && task.kind === 'code'
-    const cardPaths = (card, code) => codeRefs(card, project).filter(s => code || fs.existsSync(path.join(project, s.rel)) ||
+    const cardPaths = (card, code) => codeRefs(card, project,[card.gitBranch,card.gitBase]).filter(s => code || fs.existsSync(path.join(project, s.rel)) ||
       s.rel.includes(path.sep) || (card.refs || []).some(r => localPath(r, project) === path.join(project, s.rel)))
     const scopes = cardPaths(task, codeTask)
-    const workRoot = this.store.workDir(office.id, task.id)
-    fs.mkdirSync(workRoot, { recursive: true })
     await pruneScratch(workRoot)
     signal.throwIfAborted()
     const root = fs.mkdtempSync(path.join(workRoot, 'run-'))
@@ -1264,18 +1427,19 @@ class Scheduler {
         if (task.contextDraft.requestKey !== requestKey) throw new Error('Поручение изменилось. Повторно отправьте задачу в To Do.')
         assertTargetVersion(office, task, task.contextDraft.signature)
       }
-      const protectedRoots = [this.store.dataRoot, this.store.localRoot]
-        .filter(p => p && fs.existsSync(p)).map(p => fs.realpathSync.native(p))
-      if (protectedRoots.some(r => within(r, project))) throw new Error('Папка проекта находится внутри служебных данных Minion hub.')
+      const serviceRoots=[this.store.dataRoot,this.store.localRoot].map(p=>fs.realpathSync.native(p))
+      if (serviceRoots.some(r=>within(r,boundRoot))) throw new Error('Папка проекта находится внутри служебных данных Minion hub.')
+      // The verified linked checkout is the only service-owned directory acting as a project.
+      const primaryExcluded=[...serviceRoots]
       for (const home of [process.env.CODEX_HOME, path.join(os.homedir(), '.codex')].filter(Boolean)) {
         if (!fs.existsSync(home)) continue
         const resolved = fs.realpathSync.native(home)
-        if (within(project, resolved)) protectedRoots.push(resolved)
+        if (within(boundRoot, resolved)) primaryExcluded.push(resolved)
       }
       if (this.runtimeRoot && fs.existsSync(this.runtimeRoot)) {
         const runtime = fs.realpathSync.native(this.runtimeRoot)
-        if (within(project, runtime) && path.relative(project, runtime)) protectedRoots.push(runtime)
-        else if (!path.relative(project, runtime)) {
+        if (within(boundRoot, runtime) && path.relative(boundRoot, runtime)) primaryExcluded.push(runtime)
+        else if (!path.relative(boundRoot, runtime)) {
           const files = ['resources/app', 'resources/codex', 'MinionHub.exe', 'chrome_100_percent.pak', 'chrome_200_percent.pak',
             'd3dcompiler_47.dll', 'dxcompiler.dll', 'electron_wer.dll', 'ffmpeg.dll', 'icudtl.dat', 'resources.pak',
             'snapshot_blob.bin', 'v8_context_snapshot.bin', 'vk_swiftshader_icd.json', 'vk_swiftshader.dll', 'vulkan-1.dll']
@@ -1283,15 +1447,20 @@ class Scheduler {
           if (fs.existsSync(locales) && fs.statSync(locales).isDirectory()) {
             for (const name of fs.readdirSync(locales)) if (/^[a-z]{2,3}(?:-[a-z]{2,4})?\.pak$/i.test(name)) files.push(path.join('locales', name))
           }
-          protectedRoots.push(...files.map(f => path.join(runtime, f)).filter(f => fs.existsSync(f)))
+          primaryExcluded.push(...files.map(f => path.join(runtime, f)).filter(f => fs.existsSync(f)))
         }
       }
+      const protectedRoots=primaryExcluded.filter(r=>!within(r,project))
+      if (gitRepo) protectedRoots.push(...primaryExcluded.filter(r=>within(boundRoot,r)).map(r=>path.join(project,path.relative(boundRoot,r))))
       const targetScopes = target ? cardPaths(target, false) : []
       const officeMaterials = this.store.listProjectMaterials(office.id)
       const materialRoots = officeMaterials.filter(group => group.hasContent).map(group => path.join(project, group.name))
+      const sharedMaterials=gitRepo && {
+        root:boundRoot, allowed:officeMaterials.filter(g=>g.hasContent).map(g=>path.join(boundRoot,g.name)), excluded:primaryExcluded
+      }
       const officeContext = { description: office.description || '',
-        materialFolders: officeMaterials.filter(group => !group.unavailable).map(group => ({ path: group.name, hasMaterials: !!group.hasContent })) }
-      Object.assign(job, { project, protectedRoots, materialRoots, officeContext })
+        materialFolders: officeMaterials.filter(group => !group.unavailable).map(group => ({ path: (gitRepo?'@office/':'')+group.name, hasMaterials: !!group.hasContent })) }
+      Object.assign(job, { project, protectedRoots, materialRoots, sharedMaterials, officeContext })
       const access = [...scopes, ...targetScopes].map(scope => path.join(project, scope.rel))
       for (const ref of [...(task.refs || []), ...(target?.refs || [])]) {
         const source = localPath(ref, project)
@@ -1322,7 +1491,7 @@ class Scheduler {
       const previousResults = selectedImage ? [selectedImage] : latestResults(task)
       const requirements = imageBase ? { ...task, parameters: { ...task.parameters, count: 1 } } : task
       const files = prepareMaterials(this.store, office, { ...task, refs: refsWithPaths(task, scopes) },
-        materialDir, project, !codeTask ? deliverables : null, protectedRoots, previousResults)
+        materialDir, project, !codeTask ? deliverables : null, protectedRoots, previousResults, sharedMaterials)
       if (review && imageBase) {
         const base = task.outputs.find(file => file.id === imageBase.fileId)
         if (!base) throw new Error('Исходное изображение выбранного варианта недоступно.')
@@ -1346,6 +1515,13 @@ class Scheduler {
       if (canTestUnity) tools.push(unityTestTool)
       if (desktop) tools.push(computerTool)
       const assignedAdmin = !review && agent.role==='admin' && task.assignedAgentId===agent.id
+      const gitPaths=scopes.map(s=>':(literal)'+s.rel.split(path.sep).join('/'))
+      for (const dir of protectedRoots.filter(r=>within(project,r))) gitPaths.push(':(exclude,literal)'+path.relative(project,dir).split(path.sep).join('/'))
+      if (gitRepo && !target) tools.push(gitReadTool)
+      const commitRequested=gitRepo && codeTask && !review && agent.writable && /коммит|комит|commit/iu.test(task.description+' '+task.title)
+      const beforeGit=gitRepo && !review && (agent.writable || agent.computerUse) ? await ProjectGit.dirtySnapshot(project,gitPaths,signal) : null
+      if (commitRequested) tools.push(commitTool)
+      let commitMessage=''
       const createdThisRun = new Set()
       if (assignedAdmin) tools.push(createCardTool)
       let questions = 0
@@ -1410,6 +1586,7 @@ class Scheduler {
       const linkedDrafts = (assignedAdmin || reviewCards) ? office.tasks.filter(t=>t.adminOrigin?.sourceId===task.id)
         .map(({cardId,title,description,kind,criteria,status,assignedAgentId})=>({cardId,title,description,kind,criteria,status,assignedAgentId})) : []
       const instructions = [
+        gitRepo ? 'Работа ведётся в отдельном Git worktree карточки. Рабочая ветка: '+(branch || 'detached HEAD')+'. Выбор ветки уже выполнен офисом до подготовки файлов. Для проверки используйте office_git. Не меняйте ветку и индекс из оболочки. Если явно запрошен коммит, используйте office_request_commit, перечислите свои изменённые файлы в files. Офис создаст коммит после переноса файлов и запишет его номер в обсуждение.' : '',
         assignedAdmin ? 'Вы назначены Админом. Если поручено создать задачи, вызовите office_create_card для каждой. Передайте исполнителю подготовленный контекст в description, требования в criteria. Используйте executors для назначения. Создавайте только задачи, запрошенные в поручении. Учитывайте уже созданные linkedDrafts при повторном запуске. Подтверждайте создание только по номерам, которые вернул офис.' : '',
         assignedAdmin && !target ? 'Если результатом являются карточки на доске, перечислите их настоящие cardId в createdCardIds. Отдельные файлы в таком случае нужны только по запросу. Для остальных результатов верните пустой массив.' : '',
         reviewCards ? 'Сверьте созданные карточки из linkedDrafts с поручением и критериями. Проверьте полноту описаний и состав задач на доске.' : '',
@@ -1425,7 +1602,7 @@ class Scheduler {
         projectAccess ? 'Без явно заданных путей область задачи — вся привязанная папка проекта. Для изучения используйте office_list_project и office_read_project. Служебные папки Minion hub, его база карточек, учётные данные и память других агентов исключены из задачи.' : '',
         materialRoots.length ? 'В officeContext перечислены общие папки офиса. Перед работой проверьте папку «Инструкции», если она содержит материалы. Референсы и другие файлы открывайте по мере необходимости. Для доступа к этим папкам используйте office_list_project и office_read_project с относительным путём из officeContext. Эти материалы доступны для чтения в рамках карточки.' : '',
         target ? 'Целевая карточка указана явно. Используйте её как источник требований. Подготовьте только дополнительный контекст для её описания. Выполнение самой целевой задачи остаётся за её исполнителем. Сохраняйте действующие требования и опирайтесь на доступные факты.' :
-          codeTask ? (direct ? 'Рабочая папка — выбранный проект офиса.' :
+          codeTask ? (direct ? 'Рабочая папка — каталог проекта, выделенный этой карточке.' :
           'Рабочая папка содержит копию только разрешённых путей. Изменения переносятся обратно только в эти пути. При необходимости других путей запросите уточнение.') :
           'Рабочая папка изолирована. Записывайте все конечные файлы и сопутствующие ресурсы в deliverables/, сохраняя структуру каталогов.',
         imageBase ? (review ?
@@ -1473,6 +1650,12 @@ class Scheduler {
         projectReadRoot: projectToolNames.length ? project : undefined, excludedRoots: protectedRoots,
         onTool: async (name, args = {}) => {
           signal.throwIfAborted()
+          if (gitRepo && !target && name===gitReadTool.name) return ProjectGit.read(project,args.operation,gitPaths,signal)
+          if (commitRequested && name===commitTool.name) {
+            if (!args.message?.trim() || args.message.length>4000) throw new Error('Укажите короткое сообщение коммита.')
+            commitMessage=args.message.trim()
+            return 'Запрос принят. Коммит будет создан после применения изменений этой карточки.'
+          }
           if (assignedAdmin && name === createCardTool.name) {
             if (this.deleting.has(office.id)) throw new Error('В проекте идёт удаление карточек.')
             const draft = this.store.createAssignedDraft(office,task,agent,args)
@@ -1511,7 +1694,7 @@ class Scheduler {
               throw error
             } finally { unityRuns.delete(run) }
           }
-          if (projectToolNames.includes(name)) return readProject(name, args, project, protectedRoots, materialDir, cwd, projectAccess ? undefined : materialRoots)
+          if (projectToolNames.includes(name)) return readProject(name, args, project, protectedRoots, materialDir, cwd, projectAccess ? undefined : materialRoots, sharedMaterials)
           if (name !== 'ask_office_agent' || !peers.length || ++questions > 5 || !args.question?.trim()) return 'Запрос к коллеге недоступен.'
           return this.consult(job, peers.find(p => p.id === args.agent_id), cleanText(args.question.trim(), 800))
         },
@@ -1525,6 +1708,7 @@ class Scheduler {
         }
       })
       signal.throwIfAborted()
+      if (gitRepo && (task.gitBranch || codeTask) && await ProjectGit.current(project,signal)!==branch) throw new Error('Ветка изменилась во время задачи. Проверьте проект перед повторным запуском.')
       const report = parseReport(result.text)
       const cardIds = assignedAdmin ? [...new Set([...createdThisRun,...(report.createdCardIds || [])])] : []
       const deliveredCards = cardIds.map(cardId=>{
@@ -1583,8 +1767,10 @@ class Scheduler {
         task.progress = 'Ожидает проверки дополнения для ' + target.cardId
         return
       }
+      let changedThisRun=[]
       if (baseline && agent.writable) {
         const changed = applyCode(project, cwd, scopes, baseline, materialDir, protectedRoots)
+        changedThisRun=changed
         task.codeFiles = [...new Set([...(task.codeFiles || []), ...changed])]
         if (changed.length) this.log(task, 'Офис', 'Изменены файлы проекта: ' + changed.join(', '))
       }
@@ -1595,6 +1781,22 @@ class Scheduler {
           checkPath(project, source)
           return [path.relative(project, source)]
         })
+      }
+      let gitFiles, gitCommit
+      if (beforeGit) {
+        const afterGit=await ProjectGit.dirtySnapshot(project,gitPaths,signal)
+        gitFiles=ProjectGit.deliveryFiles(beforeGit,afterGit,lastDelivery?.gitFiles)
+        if (codeTask) {
+          const regular=gitFiles.filter(entry=>/^(file|executable):/.test(entry.stamp)).map(entry=>path.normalize(entry.file))
+          task.codeFiles=[...new Set([...(task.codeFiles || []),...regular])]
+        }
+      }
+      if (commitMessage) {
+        const files=gitFiles.map(entry=>entry.file)
+        if (gitFiles.some(entry=>entry.mixed)) throw new Error('В файлах коммита есть правки до запуска карточки. Сверьте их в рабочем дереве.')
+        if (agent.approvalMode==='ask' && !await this.approval(job,'Создать коммит «'+commitMessage+'» в '+branch+'?\n'+files.join('\n'))) throw new Error('Создание коммита отклонено.')
+        gitCommit=await ProjectGit.commit(project,commitMessage,branch,files,signal)
+        this.log(task,'Git','Коммит '+gitCommit+' · '+commitMessage)
       }
       const body = [typeof report.resultText === 'string' ? report.resultText.trim() : '',
         deliveredCards.length ? 'Карточки на доске:\n'+deliveredCards.join('\n') : ''].filter(Boolean).join('\n\n')
@@ -1632,7 +1834,7 @@ class Scheduler {
       }
       if (changedImageReport) comment.outcome = 'complete'
       const summaryOnly = !body && !(task.outputs || []).some(f => f.batchId === task.latestBatch)
-      comment.result = { batchId: task.latestBatch, request: revisionId,
+      comment.result = { batchId: task.latestBatch, request: revisionId, ...(gitFiles && {gitFiles}), ...(gitCommit && {gitCommit}),
         body: body || (summaryOnly ? report.summary : ''), summaryOnly, ...(cardIds.length && { createdCardIds:cardIds }), ...(imageBase && { imageBase }) }
       delete task.revisionRequest
       task.status = REVIEW
