@@ -1624,6 +1624,11 @@ class Scheduler {
         cardId: t.cardId, title: t.title, comments: sharedNotes(office, t)
       })) : []
       const relFile = file => within(cwd, file) ? path.relative(cwd, file) : file
+      const inputImages = files.filter(file => /\.(png|jpe?g|webp|gif)$/i.test(file))
+      const imageMaterials = task.kind === 'image' && !target ? {
+        references: inputImages.filter(file => !within(deliverables, file)).map(relFile),
+        deliverables: inputImages.filter(file => within(deliverables, file)).map(relFile)
+      } : undefined
       const answersById = new Map(task.comments.filter(c => c.questionId).map(c => [c.id, c]))
       const answerDetails = q => {
         const comment = answersById.get(q.answerId)
@@ -1712,8 +1717,8 @@ class Scheduler {
           'Вы исполнитель. Сохраните готовую работу в файлах. Для текстового результата без файла верните полный текст в resultText, иначе оставьте resultText пустым. В summary оставьте короткий итог для обсуждения.',
         !target && !review && !assignedAdmin && extensionSets[task.kind] ? 'Обязателен готовый файл запрошенного типа. Используйте подходящий доступный инструмент. Не выдавайте описание, промпт, ссылку или переименованный текст за готовый файл.' : '',
         !target && !assignedAdmin && !reviewCards && task.kind === 'image' ? (review ?
-          'Откройте итоговые изображения и проверьте их по явным требованиям задания и критериям готовности. Возвращайте changes только за конкретное несоответствие этим требованиям или явно запрошенной правке. Проверку визуальной логики и художественных деталей оставьте пользователю.' :
-          'Если сохранили и проверили готовое изображение, верните complete. При доработке измените изображение или состав комплекта по запросу. Перечисляйте в files только итоговые файлы из deliverables/. Используйте needs_input только когда для продолжения нужен ответ пользователя, и задайте конкретный вопрос.') : '',
+          'Сравните каждый итоговый кадр из imageMaterials.deliverables с приложенными imageMaterials.references и заданием. При серии вариантов оцените рядом, достаточно ли различаются силуэты, конструкция или другие запрошенные признаки, сохраняя общие условия сравнения. Возвращайте changes только за конкретное несоответствие заданию, эталону или видимый дефект, мешающий использовать кадр как референс: нарушенный масштаб, пересечение деталей, опоры без контакта, нелогичные проходы или нечитаемая графика. Назовите файл или вариант и видимую проблему. Выбор художественного направления оставьте пользователю; не требуйте правок из личных предпочтений и не повторяйте уже исправленные замечания.' :
+          'Используйте встроенный генератор изображений, когда он доступен. Перед генерацией изучите приложенные imageMaterials.references и передайте генератору нужные изображения как визуальные референсы. В запросе укажите, какие признаки взять из каждого (масштаб, формы, материалы, детализация). Предыдущие imageMaterials.deliverables используйте как основу только там, где требуется доработка существующего кадра. Если пользователь просит варианты, сделайте всю запрошенную серию для его выбора: заранее определите, чем отличается каждый вариант, а общие условия сравнения сохраняйте. Сравните кадры между собой, проверьте видимые дефекты и исправьте или замените проблемные кадры до сдачи. Перечисляйте в files только итоговые файлы из deliverables/. Используйте needs_input только при блокирующей нехватке данных.') : '',
         'Ответьте JSON по выданной схеме. В summary начните с вывода или нужного от пользователя действия. Пишите простым русским языком, 1–3 короткими предложениями, ориентир — до 350 знаков. Если ревьюер возвращает задачу на доработку, в summary укажите исполнителю, что именно изменить. Подробности, ход работы и источники оставляйте в самом результате. Если в комментарии нужна ссылка, дайте ей короткое понятное имя в Markdown. В files перечислите пути к итоговым файлам.',
         JSON.stringify({ cardId: task.cardId, title: task.title, instructions: task.description, acceptance: TaskRequirements.acceptance(requirements),
           ...(agentInstructions && { agentInstructions }),
@@ -1728,7 +1733,7 @@ class Scheduler {
           refs: task.refs, scopedPaths: scopes.map(s => s.rel), materials: files.map(relFile), comments: previous, officeContext,
           ...(sourceResult && { approvedSource: { cardId: sourceResult.cardId, title: sourceResult.title,
             version: sourceResult.number, body: cleanText(sourceResult.body, 24000) } }),
-          clarificationAnswers, blendAttachments,
+          clarificationAnswers, blendAttachments, imageMaterials,
           previousResultText: lastDelivery?.body || undefined,
           revisionRequest: revision?.text,
           ...(imageBase && { imageBase: { version: imageBase.number, variant: imageBase.variant } }),
@@ -1737,7 +1742,7 @@ class Scheduler {
       let lastProgress = 0
       const result = await this.runModel(job, agent, {
         cwd, prompt: instructions.join('\n\n'), model: agent.model, effort: agent.effort, writable: !target && agent.writable,
-        fullAccess: !target && agent.fullAccess === true, approvalMode: agent.approvalMode, signal, unityProject: job.unityProject, images: files.filter(f => /\.(png|jpe?g|webp|gif)$/i.test(f)),
+        fullAccess: !target && agent.fullAccess === true, approvalMode: agent.approvalMode, signal, unityProject: job.unityProject, images: inputImages,
         outputSchema: review ? reportSchema : target ? contextReportSchema : assignedAdmin ? adminReportSchema : workerReportSchema,
         readMessages: [...previousComments.filter(c=>c.author==='Вы' && !c.discussionPending && c.text!=='Отправлено в To Do.').map(c=>c.id),
           ...answeredQuestions.map(q=>q.answerId), ...(revision?[revision.id]:[])],
@@ -1821,7 +1826,9 @@ class Scheduler {
       }
       if (review) {
         comment.source = 'review'
-        if (report.outcome === 'changes') {
+        const manualDecision = report.outcome === 'changes' && agent.autoRework === false
+        if (manualDecision) comment.manualDecision = true
+        if (report.outcome === 'changes' && !manualDecision) {
           if (task.attempts >= 3) {
             task.status = REVIEW
             task.needsDecision = true

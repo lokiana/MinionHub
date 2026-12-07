@@ -222,7 +222,7 @@ async function refresh() {
     participantsByTask=Map.groupBy(state.participants||[],p=>p.officeId+'\0'+p.taskId);
     applyTheme(state.theme);
     if (!selectedOffice() && !detachedQuickChat) useOffice(state.offices[0]?.id || '');
-    render();
+    render(true);
     if (!previewReady && !detachedQuickChat) {
       previewReady = true;
       window.office.invoke('preview.ready').catch(console.error);
@@ -339,6 +339,7 @@ function saveDialogDrafts() {
   saveCommentDraft();
 }
 function closeDialog() {
+  flushAgentProfile();
   saveDialogDrafts();
   const model=$('[data-model]',dialog);
   if(model) TaskModelViewer.dispose(model);
@@ -362,6 +363,7 @@ function dismissDialog() {
   if(composing) render();
 }
 function showDialog(next) {
+  flushAgentProfile();
   saveDialogDrafts();
   if(next.type==='task-new' && !next.sourceTaskId) {
     const draft=latestTaskDraft(officeId);
@@ -574,13 +576,22 @@ function renderProject(o) {
   if(view==='references') return `${topbar}<div class="project-workspace references-workspace">${renderReferences(o)}</div>`;
   return `${topbar}<div class="project-workspace board-workspace">${renderBoard(o)}</div>`;
 }
-function render() {
+const editableField='textarea, input:not([type]):not([readonly]), input:is([type="text"],[type="search"],[type="email"],[type="number"],[type="url"],[type="password"]):not([readonly]), [contenteditable="true"]';
+let workspaceRefreshPending=false;
+main.addEventListener('focusout',event=>{
+  if(!workspaceRefreshPending || !event.target.matches(editableField)) return;
+  setTimeout(()=>{ if(workspaceRefreshPending) render(true); },150);
+});
+function render(background=false) {
   renderNav();
   const o=selectedOffice();
   selectQuickChatProject(o?.id || '');
   $('.brand-version',sidebar).textContent=state.version||'';
   const content=detachedQuickChat?renderFloatingChat():view==='chat'?renderQuickChat(o):(o?renderProject(o):`<div class="workspace"><div class="welcome"><h1>Проекты</h1><p>Создайте проект, выберите его папку и передайте первую карточку агенту.</p>${button('Создать проект','office-new','plus','primary')}</div></div>`)+renderFloatingChat();
-  if(content !== mainSignature && !dragTask) {
+  const preserveEditor=background && main.dataset.office===officeId &&
+    main.contains(document.activeElement) && document.activeElement.matches(editableField);
+  workspaceRefreshPending=preserveEditor && content!==mainSignature;
+  if(content !== mainSignature && !dragTask && !preserveEditor) {
     saveQuickChatScroll();
     const sameOffice=main.dataset.office===officeId;
     const pos=sameOffice?$('.board-scroll',main)?.scrollLeft || 0:0;
@@ -626,7 +637,7 @@ function render() {
     mainSignature=content;
   }
   if (mode?.officeId !== officeId && mode?.type!=='office-new' && mode?.type!=='account') closeDialog();
-  if(mode && dialog.open) renderDialog(false);
+  if(mode && dialog.open) renderDialog(false,true);
   if(imageViewer.open && (imageViewer.dataset.office!==officeId ||
       (imageViewer.dataset.task && !taskBy(imageViewer.dataset.task)))) imageViewer.close();
   floatChatAboveReferences();
@@ -1003,9 +1014,25 @@ function dateLabel(value) {
 }
 function dialogHeader(title) { return `<header class="dialog-head"><h2 id="dialog-title">${esc(title)}</h2>${iconButton('Закрыть','close','close')}</header>`; }
 function formDialog(title,type,fields,end,closeLabel='Отмена') { return `${dialogHeader(title)}<form data-form="${type}"><div class="dialog-body form-grid">${fields}</div><footer class="dialog-buttons">${button(closeLabel,'close')}${end}</footer></form>`; }
-function renderDialog(force=false) {
+let discussionRefreshPending=false;
+dialog.addEventListener('focusout',event=>{
+  if(!discussionRefreshPending || !event.target.closest(editableField+', .comment-form') ||
+      event.relatedTarget?.closest(editableField+', .comment-form')) return;
+  setTimeout(()=>{
+    if(discussionRefreshPending && dialog.open) renderDialog(false,true);
+  },150);
+});
+function renderDialog(force=false,background=false) {
   if(!mode) return;
   if(!force && !['task','account','participant'].includes(mode.type)) return;
+  // Replacing the card while typing interrupts the editor and active IME input.
+  if(background && dialog.contains(document.activeElement) &&
+      document.activeElement.closest(editableField+', .comment-form') &&
+      (mode.type!=='task' || taskBy(mode.id))) {
+    discussionRefreshPending=true;
+    return;
+  }
+  discussionRefreshPending=false;
   const o=selectedOffice();
   let text='';
   const t=taskBy(mode.id);
@@ -1901,7 +1928,7 @@ function commentBlock(comment,office,task,questions,clarification='',{replyId=co
     ${canCopy||canReply?`<span class="chat-message-actions">${canCopy?iconButton('Скопировать сообщение','chat-copy','copy','icon-btn',{id:replyId}):''}
       ${canReply?iconButton(activeId?'Ответить на вопрос':'Ответить на сообщение','chat-reply','reply','icon-btn',{id:replyId,question:activeId||''}):''}</span>`:''}</header>
     <div class="entry-bubble">
-    ${reviewChanges?`<div class="review-changes-label">${icon('reply')} На доработку</div>`:''}
+    ${reviewChanges?`<div class="review-changes-label">${icon('reply')} ${comment.manualDecision?'Замечания к результату':'На доработку'}</div>`:''}
     ${replyTo?`<blockquote>${renderInline(replyTo.text)}</blockquote>`:''}
     ${quoted?`<blockquote><b>${esc(quoted.author)}</b><br>${esc(replyExcerpt(quoted.text))}</blockquote>`:''}
     ${collapse?`<details class="agent-message"><summary><span class="agent-message-preview">${renderInline(comment.text,{links:false})}</span>
@@ -1957,7 +1984,7 @@ function discussionPreviews(taskId) {
     return `<div class="chat-attachment-draft">${preview}${iconButton('Убрать '+item.name,'remove-chat-file','close','icon-btn',{id})}</div>`;
   });
   const marks=[...(markup||[])].filter(([id])=>!files?.has(id)).map(([id,item])=>`<div class="chat-attachment-draft">
-    <span class="chat-attachment-thumb"><img src="${esc(item.url)}" alt="Изображение с пометками"></span>
+    <button type="button" class="chat-attachment-thumb" ${attrs({action:'chat-draft-image',id})} aria-label="Открыть изображение с пометками"><img src="${esc(item.url)}" alt=""></button>
     ${iconButton('Убрать разметку','remove-chat-markup','close','icon-btn',{id})}</div>`);
   return [...picked,...marks].join('');
 }
@@ -2224,6 +2251,13 @@ function agentForm(o,a) {
     <div class="profile-avatar-picker">${avatarPicker(mode.agentAvatar??a?.avatar,'agent',roleIcons[role])}</div>
     ${textField('name','Имя',a?.name||'',true,'Имя агента')}
     ${selectField('role','Роль',Object.entries(roles),role)}
+    <div id="reviewer-rework" ${role==='reviewer'?'':'hidden'}>
+      <label class="skill-switch reviewer-rework-switch">
+        <input type="checkbox" role="switch" name="autoRework" ${a?.autoRework!==false?'checked':''} aria-describedby="reviewer-rework-help">
+        <span class="skill-switch-track" aria-hidden="true"></span><span>Автодоработки</span>
+      </label>
+      <p class="help" id="reviewer-rework-help">Если выключить, ревьюер оставит замечания, а результат будет ждать вашего решения.</p>
+    </div>
     <section class="agent-instructions">
       ${formatEditor(`<textarea name="instructions" aria-label="Инструкции агента" maxlength="12000"
         placeholder="За что отвечает этот агент и как он должен работать?">${esc(a?.instructions||'')}</textarea>`,{label:'Инструкции агента'})}
@@ -2259,7 +2293,65 @@ function agentForm(o,a) {
     </div>
     ${checkField('enabled','Агент включён',a?.enabled!==false)}
     ${a?`<div>${button('Удалить профиль','agent-remove','','small danger')}</div>`:''}
-    `,submitButton('Сохранить'));
+    `,a?'<output class="subtle" data-agent-save-status aria-live="polite"></output>':submitButton('Создать'),a?'Готово':'Отмена');
+}
+function agentProfileValues(form,session) {
+  const data=new FormData(form);
+  const str=key=>String(data.get(key)??'').trim();
+  const role=str('role');
+  const allowSubagents=data.has('allowSubagents');
+  const subagentModel=form.elements.subagentModel.value;
+  const models=projectAccount(state.offices.find(o=>o.id===session.officeId)).models||[];
+  if(!str('name')) throw new Error('Введите имя агента.');
+  if(allowSubagents && (!subagentModel || (models.length && !models.some(m=>m.id===subagentModel)))) {
+    throw new Error('Выберите доступную модель для субагентов.');
+  }
+  return {
+    ...(session.id && {id:session.id}),
+    ...(session.agentAvatar!==undefined && {avatar:session.agentAvatar}),
+    ...(role==='reviewer' && {autoRework:data.has('autoRework')}),
+    ...(state.computerUseAvailable && {computerUse:data.has('computerUse')}),
+    name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),
+    skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),
+    writable:['yes','full'].includes(str('writable')),fullAccess:str('writable')==='full',
+    approvalMode:str('approvalMode'),shared:data.has('shared'),
+    enabled:data.has('enabled'),allowSubagents,subagentModel
+  };
+}
+const agentProfileSaves=new Map();
+function scheduleAgentProfile(form,delay=0) {
+  if(mode?.type!=='agent' || !mode.id || !form) return;
+  clearTimeout(mode.agentSaveTimer);
+  mode.agentSaveTimer=setTimeout(flushAgentProfile,delay);
+}
+function flushAgentProfile() {
+  const session=mode;
+  if(!session?.agentSaveTimer) return;
+  clearTimeout(session.agentSaveTimer);
+  delete session.agentSaveTimer;
+  const form=$('[data-form="agent"]',dialog);
+  const status=$('[data-agent-save-status]',form);
+  let agent;
+  try { agent=agentProfileValues(form,session); }
+  catch(error) { status.textContent=error.message; return; }
+  const key=session.officeId+'/'+session.id;
+  status.textContent='Сохраняется…';
+  const previous=agentProfileSaves.get(key) || Promise.resolve();
+  const save=previous.then(async()=>{
+    const saved=await invoke('agent.save',{officeId:session.officeId,agent});
+    if(agent.skillIds.some(id=>!saved.skillIds.includes(id))) throw new Error('Не все выбранные навыки сохранились.');
+    const current=state.offices.find(office=>office.id===session.officeId)?.agents.find(item=>item.id===agent.id);
+    if(current) Object.assign(current,agent,{skillIds:saved.skillIds});
+    if(agentProfileSaves.get(key)===save && status.isConnected) status.textContent='Сохранено';
+  }).catch(error=>{
+    if(agentProfileSaves.get(key)!==save) return;
+    const label='Не удалось сохранить профиль: '+shortError(error);
+    if(status.isConnected) status.textContent=label;
+    else message(label,true);
+  }).finally(()=>{
+    if(agentProfileSaves.get(key)===save) agentProfileSaves.delete(key);
+  });
+  agentProfileSaves.set(key,save);
 }
 async function updateDesktopPermissions(request=false) {
   const panel=$('[data-computer-permissions]',dialog);
@@ -2315,7 +2407,7 @@ function showImages(name,panels,taskId='',{sourceKind='output',draft,...navigati
       const key=discussionKey(taskId);
       for(const {sourceId,blob,notes,marks} of images) {
         if(drafts.has(sourceId)) URL.revokeObjectURL(drafts.get(sourceId).url);
-        drafts.set(sourceId,{blob,notes,kind:sourceKind,url:URL.createObjectURL(blob),...(draft && {marks})});
+        drafts.set(sourceId,{blob,notes,kind:sourceKind,url:URL.createObjectURL(blob),marks});
       }
       markupDrafts.set(key,drafts);
       for(const id of cleared) removeDiscussionDraft(markupDrafts,key,id);
@@ -2508,8 +2600,16 @@ async function doAction(node) {
   }
   if(action==='chat-draft-image' && mode?.type==='task' && !inFlight) {
     const draft=taskFiles(mode.id)?.get(id);
-    const marks=taskMarkup(mode.id)?.get(id)?.marks;
+    const markup=taskMarkup(mode.id)?.get(id);
+    const marks=markup?.marks;
     if(draft?.url) showImages(draft.name,[{url:draft.url,sourceId:id,marks}],mode.id,{sourceKind:'input',draft});
+    else if(markup) {
+      const sourceKind=markup.kind;
+      const task=taskBy(mode.id);
+      const source=(sourceKind==='output'?task?.outputs:task?.attachments)?.find(file=>file.id===id);
+      if(source) showImages(fileName(source),[{url:imageUrl(task.id,sourceKind,id),sourceId:id,marks}],
+        task.id,{sourceKind});
+    }
     return;
   }
   if((action==='remove-chat-markup' || action==='remove-chat-file') && mode?.type==='task' && !inFlight) {
@@ -2825,6 +2925,7 @@ async function doAction(node) {
       const combined=[input.value.trimEnd(),file.text].filter(Boolean).join('\n\n');
       if(combined.length>input.maxLength) throw new Error('Вместе с файлом инструкция превышает 12 000 символов.');
       input.value=combined;
+      scheduleAgentProfile(input.form);
       $('[data-agent-import]',dialog).textContent='Добавлен текст из «'+file.name+'».';
       RichText.visible(input).focus();
       RichText.end(input);
@@ -2944,6 +3045,7 @@ async function doAction(node) {
         const picker=node.closest('.profile-avatar-picker');
         session.agentAvatar=avatar;
         picker.innerHTML=avatarPicker(avatar,'agent',roleIcons[node.form.elements.role.value]);
+        scheduleAgentProfile(picker.closest('form'));
         $('button',picker).focus({preventScroll:true});
       }
     }
@@ -2983,6 +3085,10 @@ async function submitForm(form) {
     return;
   }
   if(form.dataset.form==='quick-chat') return sendQuickChat(form);
+  if(form.dataset.form==='agent' && mode?.type==='agent' && mode.id) {
+    scheduleAgentProfile(form);
+    return;
+  }
   if(form.dataset.form==='profile-name' && mode?.type==='account') {
     const field=form.elements.name;
     const name=field.value.trim();
@@ -3031,17 +3137,7 @@ async function submitForm(form) {
       await invoke('office.tagColor',{...common,tag:mode.id,color});
       closeDialog();
     } else if(type==='agent') {
-      const role=str('role');
-      const allowSubagents=data.has('allowSubagents');
-      const subagentModel=$('[name="subagentModel"]',form).value;
-      const models=projectAccount().models||[];
-      if(allowSubagents && (!subagentModel || (models.length && !models.some(m=>m.id===subagentModel)))) {
-        throw new Error('Выберите доступную модель для субагентов.');
-      }
-      const agent={name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),writable:['yes','full'].includes(str('writable')),fullAccess:str('writable')==='full',approvalMode:str('approvalMode'),
-        ...(state.computerUseAvailable && {computerUse:data.has('computerUse')}),shared:data.has('shared'),enabled:data.has('enabled'),allowSubagents,subagentModel};
-      if(mode.id) agent.id=mode.id;
-      if(mode.agentAvatar!==undefined) agent.avatar=mode.agentAvatar;
+      const agent=agentProfileValues(form,mode);
       const saved=await invoke('agent.save',{...common,agent});
       if(agent.skillIds.some(id=>!saved.skillIds.includes(id))) {
         throw new Error('Не все выбранные навыки сохранились. Проверьте, включены ли они в настройках проекта.');
@@ -3166,9 +3262,14 @@ async function submitForm(form) {
           if(revision) delete mode.reviseDiscussion;
           if(replyToId) selectDiscussionReply('');
         }
-        const chat=$('.chat-log',dialog);
-        if(chat) chat.scrollTop=chat.scrollHeight;
       }
+      await refresh();
+      if(mode?.type==='task' && mode.id===task.id && officeId===common.officeId) {
+        renderDialog();
+        const chat=$('.chat-log',dialog);
+        if(chat) scrollDiscussion(chat);
+      }
+      return;
     } else if(type==='tag') { await invoke('tag.add',{...common,name:str('name')}); form.reset(); }
     await refresh();
   } finally { enabledBefore.forEach(b=>{b.disabled=false;}); inFlight=false; }
@@ -3261,6 +3362,9 @@ dialog.addEventListener('click',event=>{
   if(event.clientX<bounds.left || event.clientX>bounds.right || event.clientY<bounds.top || event.clientY>bounds.bottom) dismissDialog();
 });
 dialog.addEventListener('input',event=>{
+  if(['name','instructions'].includes(event.target.name) && event.target.form?.dataset.form==='agent') {
+    scheduleAgentProfile(event.target.form,350);
+  }
   if(event.target.name==='comment') {
     if(event.target.value.trim()) $('.comment-input-error',event.target.form).hidden=true;
     updateAnswerOptions(event.target);
@@ -3402,6 +3506,7 @@ dialog.addEventListener('change',event=>{
   } else if(['role','tags'].includes(event.target.name) && $('[data-form="agent"]',dialog)) {
     const agent=selectedOffice()?.agents.find(a=>a.id===mode.id);
     const role=$('[name="role"]',dialog).value;
+    $('#reviewer-rework',dialog).hidden=role!=='reviewer';
     const desktop=$('[data-computer-section]',dialog);
     if(desktop) desktop.hidden=role==='admin';
     const tags=$$('[name="tags"]:checked',dialog).map(box=>box.value);
@@ -3418,6 +3523,7 @@ dialog.addEventListener('change',event=>{
     }
     $('#ctx-help',dialog).textContent=contextHint(isolated);
   }
+  if(event.target.form?.dataset.form==='agent') scheduleAgentProfile(event.target.form);
 });
 function droppedImages(transfer) {
   return ImageDrop.files(transfer,url=>invoke('image.downloadDrop',{url}));
@@ -3478,6 +3584,7 @@ async function receiveDialogImages(zone,loadImages) {
     session.agentAvatar=avatar;
     const picker=$('.profile-avatar-picker',dialog);
     picker.innerHTML=avatarPicker(avatar,'agent',roleIcons[$('[name="role"]',dialog).value]);
+    scheduleAgentProfile(picker.closest('form'));
     return;
   }
   const category=zone.querySelector('[data-action="office-upload"]')?.dataset.id;

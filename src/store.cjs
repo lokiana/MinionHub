@@ -1229,6 +1229,7 @@ class Store {
       fullAccess: input.writable === true && (input.fullAccess ?? existing?.fullAccess) === true,
       computerUse: input.role !== 'admin' && (input.computerUse ?? existing?.computerUse) === true,
       approvalMode: input.approvalMode === 'ask' ? 'ask' : 'auto',
+      autoRework: (input.autoRework ?? existing?.autoRework) !== false,
       ...(existing?.forceFreshContext && { forceFreshContext }),
       ...(Object.hasOwn(input, 'avatar') && { avatar: avatarValue(input.avatar) }),
       shared: !forceFreshContext && input.shared === true, enabled: input.enabled !== false };
