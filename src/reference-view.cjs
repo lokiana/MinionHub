@@ -1,4 +1,4 @@
-const { WebContentsView, ipcMain, dialog, nativeImage, clipboard } = require('electron')
+const { WebContentsView, dialog, nativeImage, clipboard } = require('electron')
 const fsp = require('node:fs/promises')
 const path = require('node:path')
 const os = require('node:os')
@@ -53,7 +53,7 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
 
   const run = (record, source) => record.view.webContents.executeJavaScript(source)
 
-  ipcMain.on('references:bootstrap', event => {
+  function bootstrap(event) {
     try {
       const { office } = recordFor(event)
       const { data, generation } = library.open(office)
@@ -61,7 +61,7 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
     } catch (error) {
       event.returnValue = { enabled: true, error: error.message }
     }
-  })
+  }
 
   const actions = {
     pickScreenColor: (_office, _args, sender) => require('./screen-color.cjs').pickScreenColor(window, sender),
@@ -144,11 +144,11 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
       return image.isEmpty() ? { text: clipboard.readText() } : { image: { name: 'Из буфера обмена', data: image.toDataURL() } }
     }
   }
-  ipcMain.handle('references:action', (event, action, args) => {
+  function handleAction(event, action, args) {
     const { office } = recordFor(event)
     if (!Object.hasOwn(actions, action)) throw new Error('Неизвестное действие редактора.')
     return actions[action](office, args, event.sender)
-  })
+  }
 
   function remove(record) {
     records.delete(record.view.webContents.id)
@@ -181,6 +181,8 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
     const contents = view.webContents
     const record = { view, office, temporary }
     records.set(contents.id, record)
+    contents.ipc.on('references:bootstrap', bootstrap)
+    contents.ipc.handle('references:action', handleAction)
     contents.setWindowOpenHandler(() => ({ action: 'deny' }))
     contents.on('will-navigate', event => event.preventDefault())
     contents.on('will-attach-webview', event => event.preventDefault())
@@ -356,13 +358,7 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
   function close() {
     if (closePromise) return closePromise
     closing = true
-    closePromise = enqueue(async () => {
-      try { await retire(current) }
-      finally {
-        ipcMain.removeAllListeners('references:bootstrap')
-        ipcMain.removeHandler('references:action')
-      }
-    })
+    closePromise = enqueue(() => retire(current))
     return closePromise
   }
 

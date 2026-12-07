@@ -139,10 +139,11 @@ let materialCategory = 'references';
 let state = {offices:[], skills:[], accounts:[], approvals:[], participants:[]};
 let participantsByTask=new Map();
 let officeId = '';
+const windowProject = new URLSearchParams(location.search).get('project');
 let theme='dark';
 let sidebarCollapsed=true;
 try {
-  officeId = localStorage.getItem('agent-office.active') || '';
+  officeId = sessionStorage.getItem('agent-office.active') || windowProject || localStorage.getItem('agent-office.active') || '';
   if(localStorage.getItem('minion-hub.theme')==='light') theme='light';
   sidebarCollapsed=localStorage.getItem('minion-hub.sidebar')!=='expanded';
 } catch {}
@@ -192,7 +193,10 @@ function taskBy(id) { return selectedOffice()?.tasks.find(t => t.id === id); }
 function taskApprovals(task) { return (state.approvals || []).filter(a => a.officeId === officeId && a.taskId === task.id); }
 function useOffice(id) {
   officeId = id;
-  try { localStorage.setItem('agent-office.active',id); } catch {}
+  try {
+    sessionStorage.setItem('agent-office.active',id);
+    if (!windowProject && !detachedQuickChat) localStorage.setItem('agent-office.active',id);
+  } catch {}
 }
 function message(text, error=false) {
   if (dialog.open && error) {
@@ -220,7 +224,12 @@ async function refresh() {
     state = next;
     participantsByTask=Map.groupBy(state.participants||[],p=>p.officeId+'\0'+p.taskId);
     applyTheme(state.theme);
-    if (!selectedOffice() && !detachedQuickChat) useOffice(state.offices[0]?.id || '');
+    if (!selectedOffice() && !detachedQuickChat) {
+      if(mode) closeDialog();
+      view='board';
+      useOffice(state.offices[0]?.id || '');
+    }
+    if(!detachedQuickChat) document.title=selectedOffice()?.name ? selectedOffice().name+' · MinionHub' : 'MinionHub';
     render(true);
     if (!previewReady && !detachedQuickChat) {
       previewReady = true;
@@ -234,8 +243,14 @@ let taskDrafts=new Map();
 try { taskDrafts=new Map(JSON.parse(localStorage.getItem(taskDraftStorage)||'[]')); } catch {}
 const taskDraftKey=(office,source='')=>JSON.stringify([office,source]);
 const latestTaskDraft=office=>[...taskDrafts.values()].findLast(draft=>draft?.officeId===office);
-function writeTaskDrafts() {
-  try { localStorage.setItem(taskDraftStorage,JSON.stringify([...taskDrafts])); } catch {}
+function writeTaskDrafts(key) {
+  try {
+    const merged=new Map(JSON.parse(localStorage.getItem(taskDraftStorage)||'[]'));
+    merged.delete(key);
+    if(taskDrafts.has(key)) merged.set(key,taskDrafts.get(key));
+    localStorage.setItem(taskDraftStorage,JSON.stringify([...merged]));
+    taskDrafts=merged;
+  } catch {}
 }
 function taskDraftFields(form) {
   return [...form.elements].filter(field=>field.name && field.matches('input,textarea,select')).map(field=>{
@@ -268,7 +283,7 @@ function saveTaskDraft() {
     taskDrafts.delete(key);
     taskDrafts.set(key,draft);
   }
-  writeTaskDrafts();
+  writeTaskDrafts(key);
 }
 function restoreTaskDraft(form) {
   mode.initialDraft=JSON.stringify(snapshotTaskDraft(form,mode));
@@ -464,6 +479,21 @@ function bindSidebarResize() {
     setSidebarCollapsed(event.key==='ArrowLeft'||event.key==='Home');
   });
 }
+sidebar.addEventListener('contextmenu',async event=>{
+  const row=event.target.closest('.project-row');
+  if(!row) return;
+  event.preventDefault();
+  const id=row.querySelector('[data-action="office"]').dataset.id;
+  try {
+    const choice=await invoke('office.contextMenu',{officeId:id});
+    if(choice==='open') await invoke('office.openWindow',{officeId:id});
+    if(choice==='edit') {
+      settingsSection='profile';
+      await doAction({dataset:{action:'office-settings',id}});
+    }
+    if(choice==='delete') await doAction({dataset:{action:'office-delete',id}});
+  } catch(error) { message(shortError(error),true); }
+});
 function renderProjects() {
   const list=$('#project-list',sidebar);
   const query=sidebarCollapsed?'':$('#project-search',sidebar).value.trim().toLocaleLowerCase('ru');
@@ -677,6 +707,10 @@ const readDiscussionStorage='minion-hub.read-discussions';
 const unreadCountFormat=new Intl.PluralRules('ru');
 let readDiscussions=new Map();
 try { readDiscussions=new Map(JSON.parse(localStorage.getItem(readDiscussionStorage)||'[]')); } catch {}
+window.addEventListener('storage',event=>{
+  if(event.key===taskDraftStorage) taskDrafts=new Map(JSON.parse(event.newValue||'[]'));
+  if(event.key===readDiscussionStorage) readDiscussions=new Map(JSON.parse(event.newValue||'[]'));
+});
 function unreadDiscussion(task,comments) {
   const incoming=comments.filter(comment=>comment.author!=='Вы');
   const lastRead=readDiscussions.get(discussionKey(task.id));
@@ -690,6 +724,7 @@ function markDiscussionSeen() {
   const last=unreadDiscussion(task,taskCommentGroups(selectedOffice(),task).discussion).at(-1);
   if(!last) return;
   const key=discussionKey(task.id);
+  try { readDiscussions=new Map(JSON.parse(localStorage.getItem(readDiscussionStorage)||'[]')); } catch {}
   readDiscussions.delete(key);
   readDiscussions.set(key,last.id);
   try { localStorage.setItem(readDiscussionStorage,JSON.stringify([...readDiscussions].slice(-1000))); } catch {}
@@ -2852,9 +2887,11 @@ async function doAction(node) {
   }
   if(action==='task-edit') { showDialog({type:action,id:id||mode?.id}); return; }
   if(action==='office-delete') {
-    showDialog({type:'confirm',title:'Удалить проект «'+o.name+'»?',
+    const project=id?state.offices.find(item=>item.id===id):o;
+    if(!project) return;
+    showDialog({type:'confirm',title:'Удалить проект «'+project.name+'»?',
       body:'Удаление остановит работу агентов и удалит доску, профили агентов, вложения и результаты проекта из MinionHub. Папка проекта и её файлы сохранятся на диске.',
-      caption:'Удалить проект',operation:'delete-office',id:o.id});
+      caption:'Удалить проект',operation:'delete-office',id:project.id});
     return;
   }
   if(action==='task-delete') {
@@ -2895,7 +2932,7 @@ async function doAction(node) {
         const removeOffice=active.operation==='delete-office';
         const result=removeOffice ? await invoke('office.delete',{officeId:active.id}) : await invoke('task.delete',{...common,taskId:active.id});
         closeDialog();
-        if(removeOffice) view='board';
+        if(removeOffice && active.id===officeId) view='board';
         message((removeOffice?'Проект удалён.':'Карточка удалена.')+(result?.cleanupPending?' Очистка файлов продолжится при следующем запуске.':''));
       }
       else if(active.operation==='return') { await invoke('task.move',{...common,taskId:active.id,status:'Created'}); await refresh(); showDialog({type:'task',id:active.id}); }
@@ -3098,8 +3135,9 @@ async function submitForm(form) {
       const id=task?.id||result?.id;
       if(editSession.type==='task-new' && id) {
         editSession.submitted=true;
-        taskDrafts.delete(taskDraftKey(editSession.officeId,editSession.sourceTaskId));
-        writeTaskDrafts();
+        const key=taskDraftKey(editSession.officeId,editSession.sourceTaskId);
+        taskDrafts.delete(key);
+        writeTaskDrafts(key);
       }
       await refresh();
       if(id) showDialog({type:'task',id});

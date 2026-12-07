@@ -1323,11 +1323,14 @@ class Scheduler {
       const requirements = imageBase ? { ...task, parameters: { ...task.parameters, count: 1 } } : task
       const files = prepareMaterials(this.store, office, { ...task, refs: refsWithPaths(task, scopes) },
         materialDir, project, !codeTask ? deliverables : null, protectedRoots, previousResults)
-      if (review && imageBase) {
+      let sourceVariant
+      if (imageBase) {
         const base = task.outputs.find(file => file.id === imageBase.fileId)
         if (!base) throw new Error('Исходное изображение выбранного варианта недоступно.')
-        files.push(...prepareMaterials(this.store, office, { ...task, attachments: [] },
-          path.join(materialDir, 'source-variant'), project, null, protectedRoots, [base]))
+        const [source] = prepareMaterials(this.store, office, { ...task, attachments: [] },
+          path.join(materialDir, 'source-variant'), project, null, protectedRoots, [base])
+        sourceVariant = source
+        files.unshift(source)
       }
       if (target) {
         files.push(...prepareMaterials(this.store, office, { ...target, refs: refsWithPaths(target, targetScopes), outputs: [] }, path.join(materialDir, 'target'), project, deliverables, protectedRoots))
@@ -1349,7 +1352,10 @@ class Scheduler {
       const createdThisRun = new Set()
       if (assignedAdmin) tools.push(createCardTool)
       let questions = 0
-      const previousComments = taskNoteComments(task)
+      const editRequest = imageBase && task.comments.slice(0, task.comments.indexOf(revision) + 1)
+        .findLast(c => c.imageBase?.fileId === imageBase.fileId)
+      const discussion = editRequest ? task.comments.slice(task.comments.indexOf(editRequest)) : task.comments
+      const previousComments = taskNoteComments({ ...task, comments: discussion })
       const previous = taskNotes(previousComments)
       const sourceResult = task.followUpBatchId && office.followUpBatches?.find(batch => batch.id === task.followUpBatchId)?.source
       const relatedContext = canShare ? office.tasks.filter(t => (task.relatedIds || []).includes(t.id)).map(t => ({
@@ -1358,7 +1364,8 @@ class Scheduler {
       const relFile = file => within(cwd, file) ? path.relative(cwd, file) : file
       const inputImages = files.filter(file => /\.(png|jpe?g|webp|gif)$/i.test(file))
       const imageMaterials = task.kind === 'image' && !target ? {
-        references: inputImages.filter(file => !within(deliverables, file)).map(relFile),
+        ...(sourceVariant && { editSource: relFile(sourceVariant) }),
+        references: inputImages.filter(file => file !== sourceVariant && !within(deliverables, file)).map(relFile),
         deliverables: inputImages.filter(file => within(deliverables, file)).map(relFile)
       } : undefined
       const answersById = new Map(task.comments.filter(c => c.questionId).map(c => [c.id, c]))
@@ -1369,7 +1376,7 @@ class Scheduler {
         return { question:q.text, answer:comment.text, ...(attachments.length && {attachments}) }
       }
       const answered = comment => (comment.questions || []).filter(q => answersById.has(q.answerId))
-      const answeredQuestions = task.comments.flatMap(answered)
+      const answeredQuestions = discussion.flatMap(answered)
       const clarificationAnswers = answeredQuestions.map(answerDetails)
       const blendAttachments = !review && ['image','3d'].includes(task.kind) ?
         await inspectAttachedBlends(this.store,office,task,signal) : []
@@ -1434,8 +1441,8 @@ class Scheduler {
           'Рабочая папка содержит копию только разрешённых путей. Изменения переносятся обратно только в эти пути. При необходимости других путей запросите уточнение.') :
           'Рабочая папка изолирована. Записывайте все конечные файлы и сопутствующие ресурсы в deliverables/, сохраняя структуру каталогов.',
         imageBase ? (review ?
-          'Проверьте одно изображение в deliverables/. Исходный вариант приложен отдельно в source-variant для сверки.' :
-          'Доработайте только одно изображение из deliverables/ по запросу текущей доработки. Оно является основой. Сохраните ровно одно итоговое изображение.') :
+          'Сопоставьте результат с imageMaterials.editSource и запросом selectedEditRequest. Если переместились или изменились детали за пределами правки, укажите конкретное расхождение с выбранным исходником.' :
+          'Передайте файл imageMaterials.editSource генератору как исходное изображение для редактирования. Измените только то, что указано в selectedEditRequest и последующих уточнениях пользователя. Сохраните композицию, камеру, геометрию, расположение и вид остальных деталей. Дополнительные материалы используйте только в пределах запрошенной правки. Перед сдачей визуально сравните результат с исходником, исправьте посторонние изменения и сохраните один итог в deliverables/.') :
         !target && !codeTask && previousResults.length ? (review ?
           'В deliverables/ восстановлена точная копия результатов исполнителя с оригинальными путями. Проверяйте эти файлы по путям из карточки.' :
           'В deliverables/ лежит рабочая копия последней версии. Исправьте её по замечаниям проверки, сохраните сопутствующие файлы и удалите заменённые. Совпадающая с предыдущей версия повторно не публикуется.') : '',
@@ -1445,7 +1452,7 @@ class Scheduler {
           review ? 'Вы независимый проверяющий. Сверьте фактический результат с критериями, проверьте файлы, при возможности запустите проверки. complete означает принято, changes — нужна доработка. Не исправляйте результат за исполнителя.' :
           'Вы исполнитель. Сохраните готовую работу в файлах. Для текстового результата без файла верните полный текст в resultText, иначе оставьте resultText пустым. В summary оставьте короткий итог для обсуждения.',
         !target && !review && !assignedAdmin && extensionSets[task.kind] ? 'Обязателен готовый файл запрошенного типа. Используйте подходящий доступный инструмент. Не выдавайте описание, промпт, ссылку или переименованный текст за готовый файл.' : '',
-        !target && !assignedAdmin && !reviewCards && task.kind === 'image' ? (review ?
+        !target && !assignedAdmin && !reviewCards && !imageBase && task.kind === 'image' ? (review ?
           'Сравните каждый итоговый кадр из imageMaterials.deliverables с приложенными imageMaterials.references и заданием. При серии вариантов оцените рядом, достаточно ли различаются силуэты, конструкция или другие запрошенные признаки, сохраняя общие условия сравнения. Возвращайте changes только за конкретное несоответствие заданию, эталону или видимый дефект, мешающий использовать кадр как референс: нарушенный масштаб, пересечение деталей, опоры без контакта, нелогичные проходы или нечитаемая графика. Назовите файл или вариант и видимую проблему. Выбор художественного направления оставьте пользователю; не требуйте правок из личных предпочтений и не повторяйте уже исправленные замечания.' :
           'Используйте встроенный генератор изображений, когда он доступен. Перед генерацией изучите приложенные imageMaterials.references и передайте генератору нужные изображения как визуальные референсы. В запросе укажите, какие признаки взять из каждого (масштаб, формы, материалы, детализация). Предыдущие imageMaterials.deliverables используйте как основу только там, где требуется доработка существующего кадра. Если пользователь просит варианты, сделайте всю запрошенную серию для его выбора: заранее определите, чем отличается каждый вариант, а общие условия сравнения сохраняйте. Сравните кадры между собой, проверьте видимые дефекты и исправьте или замените проблемные кадры до сдачи. Перечисляйте в files только итоговые файлы из deliverables/. Используйте needs_input только при блокирующей нехватке данных.') : '',
         'Ответьте JSON по выданной схеме. В summary начните с вывода или нужного от пользователя действия. Пишите простым русским языком, 1–3 короткими предложениями, ориентир — до 350 знаков. Если ревьюер возвращает задачу на доработку, в summary укажите исполнителю, что именно изменить. Подробности, ход работы и источники оставляйте в самом результате. Если в комментарии нужна ссылка, дайте ей короткое понятное имя в Markdown. В files перечислите пути к итоговым файлам.',
@@ -1462,8 +1469,9 @@ class Scheduler {
           ...(sourceResult && { approvedSource: { cardId: sourceResult.cardId, title: sourceResult.title,
             version: sourceResult.number, body: cleanText(sourceResult.body, 24000) } }),
           clarificationAnswers, blendAttachments, imageMaterials,
-          previousResultText: lastDelivery?.body || undefined,
+          previousResultText: selectedBase ? undefined : lastDelivery?.body || undefined,
           revisionRequest: revision?.text,
+          ...(imageBase && { selectedEditRequest: editRequest?.text || revision?.text }),
           ...(imageBase && { imageBase: { version: imageBase.number, variant: imageBase.variant } }),
           relatedTasks: relatedContext, colleagues: names })
       ].filter(Boolean)

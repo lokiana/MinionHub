@@ -804,6 +804,11 @@ test('continuing an older image edits only the selected variant and appends a ve
     assert.equal(brief.requirements['Количество'], 1)
     assert.deepEqual(brief.imageBase, { version: 1, variant: 2 })
     assert.equal(brief.revisionRequest, 'Измени освещение')
+    assert.equal(brief.selectedEditRequest, 'Измени освещение')
+    assert.equal(opts.images[0], path.resolve(opts.cwd, brief.imageMaterials.editSource))
+    assert.deepEqual(fs.readFileSync(opts.images[0]), original)
+    assert.ok(!brief.imageMaterials.references.includes(brief.imageMaterials.editSource))
+    assert.ok(!JSON.stringify(brief.comments).includes('Обнови всю серию'))
     assert.deepEqual(fs.readdirSync(dir), ['chosen.png'])
     const output = path.join(dir, 'chosen.png')
     if (call === 5) {
