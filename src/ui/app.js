@@ -136,7 +136,7 @@ const officeDrafts = new Map();
 const settingsSections = [['profile','Профиль'],['agents','Агенты и теги'],['files','Файлы'],['skills','Навыки']];
 let settingsSection = 'profile';
 let materialCategory = 'references';
-let state = {offices:[], skills:[], account:{}, models:[], approvals:[], participants:[]};
+let state = {offices:[], skills:[], accounts:[], approvals:[], participants:[]};
 let participantsByTask=new Map();
 let officeId = '';
 let theme='dark';
@@ -164,6 +164,28 @@ let dragTask = '';
 let mainSignature = '';
 let dialogSignature = '';
 function selectedOffice() { return state.offices.find(o => o.id === officeId); }
+function projectAccount(o = selectedOffice()) {
+  const account = state.accounts.find(a => a.id === (o?.chatAccount?.id || 'default'));
+  if (!o || o.accountReady) return account || {};
+  return { id:o.chatAccount?.id || 'default', email:o.chatAccount?.email || account?.email, signedIn:false, models:[] };
+}
+function profileAccount() {
+  const id = mode?.accountId || projectAccount().id;
+  return state.accounts.find(a => a.id === id) || state.accounts[0] || {};
+}
+function accountLabel(a) {
+  return a.email || (a.id === 'default' ? 'Основной аккаунт' : 'Аккаунт ' + (state.accounts.indexOf(a) + 1));
+}
+function projectAccountSelect(o) {
+  const id = o?.chatAccount?.id || 'default';
+  const options = state.accounts.filter(a => a.signedIn && a.email);
+  const selected = options.find(a => a.id === id && (!o?.chatAccount || o.accountReady));
+  const placeholder = o?.chatAccount ? o.chatAccount.email + ' · требуется вход' : 'Выбрать позже';
+  return `<label class="field">Аккаунт ChatGPT<select name="accountId">
+    ${!selected ? `<option value="" selected>${esc(placeholder)}</option>` : ''}
+    ${options.map(a => `<option value="${esc(a.id)}" data-email="${esc(a.email)}" ${selected?.id===a.id?'selected':''}>${esc(accountLabel(a))}</option>`).join('')}
+  </select></label>`;
+}
 function cardLabel(t) { return t.cardId ? t.cardId+' · '+t.title : t.title; }
 function cardCode(t) { return t.cardId?`<span class="card-id">${esc(t.cardId)}</span>`:''; }
 function taskBy(id) { return selectedOffice()?.tasks.find(t => t.id === id); }
@@ -308,6 +330,7 @@ function showDialog(next) {
   dialogSignature='';
   renderDialog(true);
   if(!dialog.open) dialog.showModal();
+  if(['agent','agent-new'].includes(next.type)) void updateDesktopPermissions();
   const focusTarget = $(next.type==='task-new' && next.sourceTaskId?'[name="description"]':'input:not([type="checkbox"]),textarea,select',dialog);
   if(next.type!=='task' && focusTarget) RichText.visible(focusTarget).focus();
   if(next.type==='task') $('.task-header-actions [data-action="close"]',dialog)?.focus({preventScroll:true});
@@ -463,9 +486,9 @@ function renderProjects() {
 }
 function renderNav() {
   renderProjects();
-  const a=state.account||{};
+  const a=projectAccount();
   const account=$('.account',sidebar);
-  const html=`<span class="account-identity">${messageAvatar(state.userAvatar,'user','account-avatar')}<span>ChatGPT<small>${esc(a.signedIn ? a.plan || 'Подключён' : 'Вход в аккаунт')}</small></span></span>${weeklyAllowance(a,true)}`;
+  const html=`<span class="account-identity">${messageAvatar(state.userAvatar,'user','account-avatar')}<span>ChatGPT<small>${esc(a.signedIn ? a.email || a.plan || 'Подключён' : 'Вход в аккаунт')}</small></span></span>${weeklyAllowance(a,true)}`;
   if(account.dataset.signature!==html) {
     account.innerHTML=html;
     account.dataset.signature=html;
@@ -474,7 +497,7 @@ function renderNav() {
 function queueLabel(o) {
   if (o.paused) return 'Очередь на паузе';
   if (!o.projectPath) return 'Не выбрана папка';
-  if (!state.account?.signedIn) return 'Требуется вход';
+  if (!o.accountReady) return 'Требуется вход';
   return 'Очередь работает';
 }
 function projectTabs() {
@@ -486,7 +509,7 @@ function projectTabs() {
 function projectToolbar(o) {
   const settingsOpen=view==='settings';
   const toolbarView=settingsOpen?settingsReturnView:view;
-  const queueWaiting=o.paused||!o.projectPath||!state.account?.signedIn;
+  const queueWaiting=o.paused||!o.projectPath||!o.accountReady;
   const queue=`<div class="queue-control"${o.pauseReason?` title="${esc(o.pauseReason)}"`:''}>
     <span class="queue-state${queueWaiting?' queue-waiting':''}"><span class="dot" aria-hidden="true"></span>${queueLabel(o)}</span>
     ${iconButton(o.paused?'Возобновить очередь':'Приостановить очередь','pause',o.paused?'play':'pause')}</div>`;
@@ -596,7 +619,7 @@ function taskExecutorName(task) {
   if(!task.assignedAgentId) return '';
   const executor=selectedOffice()?.agents.find(agent=>agent.id===task.assignedAgentId);
   if(!executor) return 'Исполнитель недоступен';
-  return executor.enabled===false || executor.role!=='worker' ? executor.name+' · недоступен' : executor.name;
+  return !TaskRequirements.canAssign(executor) ? executor.name+' · недоступен' : executor.name;
 }
 function taskCommentGroups(office,task) {
   const reviewers=new Set(office.agents.filter(agent=>agent.role==='reviewer').map(agent=>agent.id));
@@ -771,6 +794,7 @@ function renderAgents(o) {
     <span class="spread">${a.avatar?messageAvatar(a.avatar,roleIcons[a.role],'agent-card-avatar'):`<span class="role-icon">${icon(roleIcons[a.role])}</span>`}${pill(a.enabled===false?'Выключен':'Включён',a.enabled===false)}</span>
     <span class="subtle">${esc(roles[a.role]||a.role)}</span><h3>${esc(a.name)}</h3>
     <span class="subtle">${esc(a.model||'Модель по умолчанию')} · ${esc(a.effort||'Авто')}</span>
+    ${a.computerUse && state.computerUseAvailable?'<span class="subtle">Управление компьютером</span>':''}
     ${a.allowSubagents?`<span class="subtle">Субагенты · ${esc(a.subagentModel||'Модель не выбрана')}</span>`:''}
     ${tagsView(a.tags)}${skillNames.length?`<span class="agent-skills">${icon('book')}${esc(skillNames.join(' · '))}</span>`:''}</button>`;
   }).join('')}</div></section>`;
@@ -821,6 +845,11 @@ function renderAccountDetails(acct) {
   const nameKey=profileNameKey(acct);
   const name=localStorage.getItem(nameKey)||acct.email?.split('@')[0]||'Мой профиль';
   return `<section class="account-panel account-details">
+    <div class="account-list">
+      <h3>Аккаунты ChatGPT</h3>
+      <div class="actions">${state.accounts.map(a=>`<button type="button" class="btn small" ${attrs({action:'account-view',id:a.id})} aria-pressed="${acct.id===a.id}">${esc(accountLabel(a))}${a.pendingLogin?' · ожидает входа':!a.signedIn?' · требуется вход':''}</button>`).join('')}</div>
+      ${button('Добавить аккаунт','account-add','plus','small')}
+    </div>
     <div class="profile-account-card profile-identity">
       <div class="profile-avatar-control">
         <details class="profile-account-menu">
@@ -851,7 +880,9 @@ function renderAccountDetails(acct) {
         ${button('Управлять лимитами','open-external','','',{value:'https://chatgpt.com/codex/settings/usage'})}
       </div>
     </div>`:`<div class="actions">
-      ${button('Войти через ChatGPT','login','login','primary')}
+      ${acct.pendingLogin ? button('Отменить вход','account-logout') : button('Войти через ChatGPT','login','login','primary')}
+      ${button('Скопировать ссылку для входа','account-copy-login','link','small')}
+      <p class="help">Для входа под другим пользователем откройте ссылку в его профиле браузера или в приватном окне.</p>
       ${button('Обновить статус','account-refresh','reload')}
     </div>`}
     ${acct.error?`<p class="alert-text" role="status">${esc(acct.error)}</p>`:''}
@@ -863,7 +894,7 @@ function profileNameKey(account) {
 function renderProfile() {
   const section=mode.section||'account';
   const panels={
-    account:()=>renderAccountDetails(state.account||{}),
+    account:()=>renderAccountDetails(profileAccount()),
     appearance:renderProfileAppearance,
     skills:renderSkillLibrary,
     integrations:()=>''
@@ -886,6 +917,12 @@ function renderOfficeProfile(o) {
       ${textField('name','Название проекта',draft.name,true)}
       ${areaField('description','Задачи и цели проекта',draft.description||'','Что нужно знать агентам об этом проекте?')}
       <button type="submit" class="btn primary" ${officeProfileChanged(o,draft.name,draft.description)?'':'disabled'}>Сохранить изменения</button>
+    </form>
+    <form class="office-profile-form project-account-form" data-form="project-account">
+      ${projectAccountSelect(o)}
+      <p class="help">Этот аккаунт используют чат и агенты проекта.</p>
+      <div class="actions"><button type="submit" class="btn small" ${state.accounts.some(a=>a.signedIn && a.email)?'':'disabled'}>Назначить аккаунт</button>
+        ${button('Управление аккаунтами','account','user','small')}</div>
     </form>
     ${archived.length?`<section class="office-management-row"><h2>Убранные группы задач</h2><ul class="follow-up-links">${archived.map(batch=>`<li><span>${esc(batch.source.title)} · ${batch.archived}</span>${button('Восстановить черновики','follow-up-restore','reload','small',{id:batch.id})}</li>`).join('')}</ul></section>`:''}
     <div class="office-management-row">${button('Удалить проект','office-delete','trash','small danger')}</div>
@@ -969,7 +1006,7 @@ function renderDialog(force=false,background=false) {
     const pathField=`<div class="field"><label for="new-project-path">Локальная папка проекта</label><div class="folder-picker"><input id="new-project-path" name="projectPath" readonly placeholder="Папка не выбрана">${button('Обзор…','pick-folder','folder')}</div>
     <p class="help">В ней появятся папки «Инструкции», «Референсы» и «Материалы».</p></div>`;
     const description=areaField('description','Задачи и цели проекта','','Что должен знать каждый агент этого офиса');
-    text=formDialog('Создать офис',mode.type,name+pathField+description,'<button type="submit" class="btn primary" disabled>Создать офис</button>');
+    text=formDialog('Создать офис',mode.type,name+pathField+description+projectAccountSelect(),'<button type="submit" class="btn primary" disabled>Создать офис</button>');
   } else if(mode.type==='account') {
     text=renderProfile();
   } else if(mode.type==='confirm') {
@@ -1127,7 +1164,7 @@ function taskForm(o,t) {
   mode.previousKind??=t?.contextOriginalKind||initialKind;
   const types=['image','3d','code','text','fx'].map(kind=>[kind,taskRoutingTag(kind)]);
   types.push(['context','Дополнить карточку']);
-  const executors=[['','Подобрать автоматически'],...o.agents.filter(agent=>agent.role==='worker' && agent.enabled!==false)
+  const executors=[['','Подобрать автоматически'],...o.agents.filter(TaskRequirements.canAssign)
     .map(agent=>[agent.id,agent.name])];
   if(mode.originalExecutorId && !executors.some(([id])=>id===mode.originalExecutorId)) {
     const saved=o.agents.find(agent=>agent.id===mode.originalExecutorId);
@@ -1170,8 +1207,8 @@ function taskForm(o,t) {
 }
 function updateTaskForm(form) {
   const executorId=form.elements.executorId.value;
-  const executor=selectedOffice()?.agents.find(agent=>agent.id===executorId && agent.role==='worker' && agent.enabled!==false);
-  const supported=executor?TaskRequirements.executorKinds(executor.tags||[]):[];
+  const executor=selectedOffice()?.agents.find(agent=>agent.id===executorId && TaskRequirements.canAssign(agent));
+  const supported=executor?TaskRequirements.assignedKinds(executor):[];
   const canUseContext=Boolean(mode.contextTarget||mode.taskChoices.some(card=>card.cardId));
   const allowed=supported.length?supported:[...Object.keys(kinds),...(canUseContext?['context']:[])];
   if(executorId && executorId===mode.originalExecutorId && !allowed.includes(mode.originalKind)) allowed.push(mode.originalKind);
@@ -1180,6 +1217,7 @@ function updateTaskForm(form) {
   if(!allowed.includes(form.elements.kind.value)) form.elements.kind.value=allowed[0];
   const hint=$('[data-executor-hint]',form);
   hint.textContent=executorId && !executor?'Исполнитель недоступен. Можно выбрать другого или вернуть автоматическое назначение.':
+    executor?.role==='admin'?'Админ может создавать связанные карточки по этому поручению.':
     executor && !supported.length?'У агента нет тега с типом работы. Выберите тип для этой карточки.':'';
   hint.hidden=!hint.textContent;
   const kind=form.elements.kind.value;
@@ -2062,7 +2100,10 @@ function taskDialog(o,t) {
     ${activityEntries.length?`<div class="task-activity-list">${activityEntries.map(entry=>activityEntry(entry)).join('')}</div>`:''}
     ${!team && !t.progress && !activityEntries.length?'<p class="subtle">Здесь появятся события по карточке.</p>':''}
   </section>`;
-  const controls=['Created',clarificationStage].includes(t.status)?button('Приложить файл','attach','clip','small'):
+  const adminActions=t.status===clarificationStage && !t.activeAgentId ? o.agents
+    .filter(a=>a.role==='admin' && a.enabled!==false && a.id!==t.assignedAgentId)
+    .map(a=>button(a.name==='Админ'?'Передать Админу':'Передать агенту «'+a.name+'»','assign-admin','user','small',{id:a.id})).join(''):'';
+  const controls=['Created',clarificationStage].includes(t.status)?button('Приложить файл','attach','clip','small')+adminActions:
     [approvalStage,'Done'].includes(t.status)?'':`${t.status===internalReviewStage && !t.activeAgentId && t.needsDecision?button('Продолжить работу','to-do','play','small primary'):''}${button('Вернуть в черновики','return','reload','small')}`;
   const latestVersion=versions.at(-1);
   const canRevise=canReviseResult(t) && !viewingOlderResult(t);
@@ -2091,12 +2132,12 @@ function taskDialog(o,t) {
     </div></div>${taskDiscussion(o,t,discussion,activityEntries)}</div>`;
 }
 function modelEntries(current) {
-  const entries=(state.models||[]).map(m=>[m.id,m.name||m.id]);
+  const entries=(projectAccount().models||[]).map(m=>[m.id,m.name||m.id]);
   if(current && !entries.some(([id])=>id===current)) entries.push([current,current]);
   return [['','По умолчанию в Codex'],...entries];
 }
 function effortEntries(model,current) {
-  const found=state.models?.find(x=>model ? x.id===model : x.isDefault);
+  const found=projectAccount().models?.find(x=>model ? x.id===model : x.isDefault);
   const values=[...(found?.efforts||[])];
   if(current && !values.includes(current)) values.push(current);
   return [['','По умолчанию в Codex'],...values.map(s=>[s,s])];
@@ -2123,7 +2164,7 @@ function agentForm(o,a) {
   const shared=a?.shared??false;
   const isolated=requiresFreshContext(role,a?.tags,a?.forceFreshContext);
   const savedSubagentModel=a?.subagentModel||'';
-  const submodels=(state.models||[]).map(m=>[m.id,m.name||m.id]);
+  const submodels=(projectAccount().models||[]).map(m=>[m.id,m.name||m.id]);
   if(savedSubagentModel && !submodels.some(([value])=>value===savedSubagentModel)) submodels.push([savedSubagentModel,savedSubagentModel+' · сохранённая модель']);
   const skills=state.skills.filter(s=>o.enabledSkillIds.includes(s.id)||a?.skillIds?.includes(s.id)).map(s=>{
     const disabled=!o.enabledSkillIds.includes(s.id);
@@ -2147,12 +2188,22 @@ function agentForm(o,a) {
     </section>
     ${multiField('skillIds','Навыки, доступные агенту',skills,a?.skillIds,'Включите нужные навыки во вкладке «Навыки» настроек проекта.')}
     <div class="form-row">${selectField('model','Модель',modelEntries(id),id)}${selectField('effort','Уровень размышления',effortEntries(id,a?.effort),a?.effort||'')}</div>
-    ${!state.models?.length?'<p class="help">После входа через ChatGPT здесь появятся доступные модели и их уровни размышления.</p>':''}
+    ${!projectAccount().models?.length?'<p class="help">После входа через ChatGPT здесь появятся доступные модели и их уровни размышления.</p>':''}
     ${multiField('tags','Теги агента',o.tags.map(t=>[t,t]),a?.tags,'Создайте теги в настройках офиса.')}
     <p class="help">При автоматическом назначении исполнитель берёт карточки с точно таким же набором тегов. Ревьюеру достаточно иметь все теги проверяемой карточки.</p>
     ${selectField('writable','Доступ к файлам проекта',[['no','Только чтение'],['yes','Чтение и запись']],(a?.writable??true)?'yes':'no')}
     ${selectField('approvalMode','Выполнение команд',[['ask','Запрашивать разрешение'],['auto','Автоматически в разрешённой среде']],a?.approvalMode||'ask','approval-mode-help')}
     <p class="help" id="approval-mode-help">В автоматическом режиме агент запускает разрешённые команды и доступные тесты привязанного проекта Unity без подтверждения. Unity Editor выполняет тесты с правами текущего пользователя Windows.</p>
+    ${state.computerUseAvailable ? `<section data-computer-section ${role==='admin'?'hidden':''}>
+      ${checkField('computerUse','Разрешить управление компьютером (Computer Use)',a?.computerUse===true)}
+      <div data-computer-permissions ${a?.computerUse?'':'hidden'}>
+        <p class="help">Агент сможет видеть основной экран Mac и управлять мышью и клавиатурой при работе по карточке. В режиме «Запрашивать разрешение» первый вызов требует подтверждения в карточке.</p>
+        <p class="help" data-computer-status aria-live="polite"></p>
+        <div class="actions">
+          ${button('Запись экрана','computer-settings','','small',{kind:'screen'})}
+          ${button('Универсальный доступ','computer-settings','','small',{kind:'accessibility'})}
+        </div>
+      </div></section>` : ''}
     ${checkField('shared','Общий контекст — читать итоги и задавать вопросы коллегам',isolated?false:shared,isolated)}
     <p class="help" id="ctx-help">${contextHint(isolated)}</p>
     <div class="context-option">
@@ -2171,7 +2222,7 @@ function agentProfileValues(form,session) {
   const role=str('role');
   const allowSubagents=data.has('allowSubagents');
   const subagentModel=form.elements.subagentModel.value;
-  const models=state.models||[];
+  const models=projectAccount(state.offices.find(o=>o.id===session.officeId)).models||[];
   if(!str('name')) throw new Error('Введите имя агента.');
   if(allowSubagents && (!subagentModel || (models.length && !models.some(m=>m.id===subagentModel)))) {
     throw new Error('Выберите доступную модель для субагентов.');
@@ -2180,6 +2231,7 @@ function agentProfileValues(form,session) {
     ...(session.id && {id:session.id}),
     ...(session.agentAvatar!==undefined && {avatar:session.agentAvatar}),
     ...(role==='reviewer' && {autoRework:data.has('autoRework')}),
+    ...(state.computerUseAvailable && {computerUse:data.has('computerUse')}),
     name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),
     skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),
     writable:str('writable')==='yes',approvalMode:str('approvalMode'),shared:data.has('shared'),
@@ -2220,6 +2272,19 @@ function flushAgentProfile() {
     if(agentProfileSaves.get(key)===save) agentProfileSaves.delete(key);
   });
   agentProfileSaves.set(key,save);
+}
+async function updateDesktopPermissions(request=false) {
+  const panel=$('[data-computer-permissions]',dialog);
+  const toggle=$('[name="computerUse"]',dialog);
+  if(!panel || !toggle) return;
+  panel.hidden=!toggle.checked;
+  if(panel.hidden) return;
+  const output=$('[data-computer-status]',panel);
+  try {
+    const status=await invoke(request?'computer.request':'computer.status');
+    output.textContent='Запись экрана — '+(status.screen?'разрешена':'требуется доступ')+' · Универсальный доступ — '+(status.accessibility?'разрешён':'требуется доступ');
+    for(const button of $$('[data-action="computer-settings"]',panel)) button.hidden=status[button.dataset.kind];
+  } catch(error) { output.textContent=shortError(error); }
 }
 async function invoke(action,payload={}) {
   return window.office.invoke(action,payload);
@@ -2734,6 +2799,16 @@ async function doAction(node) {
     RichText.visible($('[name="description"]',dialog)).focus();
     return;
   }
+  if(action==='computer-settings') {
+    await invoke('computer.settings',{kind:node.dataset.kind});
+    return;
+  }
+  if(action==='account-view' && mode?.type==='account') {
+    mode.accountId=id;
+    mode.editProfileName=false;
+    renderDialog(true);
+    return;
+  }
   if(action==='account') { showDialog(node.dataset.section==='skills'?profileSkills:{type:'account'}); return; }
   if(['office-new','agent-new','task-new','skill-new'].includes(action)) { showDialog({type:action}); return; }
   if(action==='tag-color' && o?.tags.includes(id)) { showDialog({type:action,id}); return; }
@@ -2824,6 +2899,9 @@ async function doAction(node) {
         message((removeOffice?'Проект удалён.':'Карточка удалена.')+(result?.cleanupPending?' Очистка файлов продолжится при следующем запуске.':''));
       }
       else if(active.operation==='return') { await invoke('task.move',{...common,taskId:active.id,status:'Created'}); await refresh(); showDialog({type:'task',id:active.id}); }
+    } else if(action==='assign-admin') {
+      await invoke('task.assignAdmin',{...common,taskId:mode.id,agentId:id});
+      message('Карточка передана Админу и поставлена в очередь.');
     } else if(action==='to-do') {
       const session=mode;
       await invoke('task.move',{...common,taskId:session.id,status:'To Do'});
@@ -2874,9 +2952,17 @@ async function doAction(node) {
     else if(action==='file') { await invoke('task.open',{...common,taskId:node.dataset.task,id,kind:node.dataset.kid}); }
     else if(action==='download-result') { await invoke('task.saveResultFile',{...common,taskId:node.dataset.task,id,kind:node.dataset.kid}); }
     else if(action==='export') { await invoke('task.export',{...common,taskId:node.dataset.task,id}); }
-    else if(action==='login') { await invoke('account.login'); message('Завершите вход в открывшемся браузере.'); }
-    else if(action==='account-logout') { await invoke('account.logout'); }
-    else if(action==='account-refresh') { await invoke('account.refresh'); }
+    else if(action==='account-add') {
+      const accountId=await invoke('account.add');
+      if(mode?.type==='account') { mode.accountId=accountId; mode.editProfileName=false; }
+    }
+    else if(action==='login' || action==='account-copy-login') {
+      const copy=action==='account-copy-login';
+      await invoke(copy?'account.copyLogin':'account.login',{accountId:profileAccount().id});
+      message(copy?'Ссылка скопирована. Откройте её в нужном профиле браузера.':'Завершите вход в браузере под нужным аккаунтом ChatGPT.');
+    }
+    else if(action==='account-logout') { await invoke('account.logout',{accountId:profileAccount().id}); }
+    else if(action==='account-refresh') { await invoke('account.refresh',{accountId:profileAccount().id}); }
     await refresh();
   } finally { inFlight=false; node.disabled=false; }
 }
@@ -2900,7 +2986,7 @@ async function submitForm(form) {
     const field=form.elements.name;
     const name=field.value.trim();
     if(!name) { field.value=''; field.reportValidity(); return; }
-    localStorage.setItem(profileNameKey(state.account),name);
+    localStorage.setItem(profileNameKey(profileAccount()),name);
     mode.editProfileName=false;
     renderDialog();
     $('[data-action="profile-name-edit"]',dialog)?.focus();
@@ -2919,10 +3005,16 @@ async function submitForm(form) {
     let result;
     if(type==='office-new') {
       if(!str('projectPath')) throw new Error('Выберите локальную папку проекта.');
-      result=await invoke('office.create',{name:str('name'),projectPath:str('projectPath'),description:str('description')});
+      result=await invoke('office.create',{name:str('name'),projectPath:str('projectPath'),description:str('description'),
+        accountId:str('accountId'),email:form.elements.accountId.selectedOptions[0]?.dataset.email});
       if(result?.id) useOffice(result.id);
       view='board';
       closeDialog();
+    } else if(type==='project-account') {
+      const accountId=str('accountId');
+      if(!accountId) throw new Error('Выберите авторизованный аккаунт.');
+      await invoke('office.account',{...common,accountId,email:form.elements.accountId.selectedOptions[0]?.dataset.email});
+      message('Аккаунт назначен проекту.');
     } else if(type==='office-profile') {
       const draft=officeDrafts.get(common.officeId);
       await invoke('office.profile',{...common,name:str('name'),description:str('description')});
@@ -3240,6 +3332,7 @@ dialog.addEventListener('scroll',event=>{
   if(event.target.matches?.('.chat-log') && document.hasFocus()) markDiscussionSeen();
 },true);
 window.addEventListener('focus',markDiscussionSeen);
+window.addEventListener('focus',()=>{ if(dialog.open) void updateDesktopPermissions(); });
 dialog.addEventListener('click',event=>{
   openFocusedTaskPicker(event);
   const form=$('[data-form="task"]',dialog);
@@ -3271,7 +3364,9 @@ dialog.addEventListener('change',event=>{
     $('[data-action="history-compare-confirm"]',dialog).disabled=selected.size!==2;
     return;
   }
-  if(event.target.name==='allowSubagents') {
+  if(event.target.name==='computerUse') {
+    void updateDesktopPermissions(event.target.checked);
+  } else if(event.target.name==='allowSubagents') {
     const enabled=event.target.checked;
     $('#subagent-settings',dialog).hidden=!enabled;
     const select=$('[name="subagentModel"]',dialog);
@@ -3279,6 +3374,10 @@ dialog.addEventListener('change',event=>{
     select.required=enabled;
     if(enabled) select.focus();
   } else if(event.target.form?.dataset.form==='task' && ['executorId','kind','param-format','param-background'].includes(event.target.name)) {
+    if(event.target.name==='executorId' && mode?.type==='task-new' && selectedOffice()?.agents.find(a=>a.id===event.target.value)?.role==='admin' && !mode.kindChosen) {
+      event.target.form.elements.kind.value='text';
+    }
+    if(event.target.name==='kind') mode.kindChosen=true;
     updateTaskForm(event.target.form);
   } else if(event.target.name==='model') {
     const sel=$('select[name="effort"]',dialog);
@@ -3287,6 +3386,8 @@ dialog.addEventListener('change',event=>{
     const agent=selectedOffice()?.agents.find(a=>a.id===mode.id);
     const role=$('[name="role"]',dialog).value;
     $('#reviewer-rework',dialog).hidden=role!=='reviewer';
+    const desktop=$('[data-computer-section]',dialog);
+    if(desktop) desktop.hidden=role==='admin';
     const tags=$$('[name="tags"]:checked',dialog).map(box=>box.value);
     const isolated=requiresFreshContext(role,tags,agent?.forceFreshContext);
     const toggle=$('[name="shared"]',dialog);

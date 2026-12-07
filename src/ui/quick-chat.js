@@ -122,7 +122,7 @@ function renderChatQuote(quote) {
 }
 
 function renderQuickChatConversation(chat, side=false, floating=false) {
-  const availableModels=state.models||[];
+  const availableModels=projectAccount().models||[];
   const projectAgents=selectedOffice()?.agents||[];
   const selectedModel=availableModels.find(model=>model.id===chat.model);
   const effectiveModel=selectedModel||availableModels.find(model=>model.isDefault);

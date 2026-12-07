@@ -40,6 +40,8 @@ const TaskRequirements = (() => {
     if (selected.has('контекст')) allowed.push('context');
     return allowed;
   }
+  const canAssign = agent => agent?.enabled!==false && ['worker','admin'].includes(agent?.role);
+  const assignedKinds = agent => agent.role==='admin' ? ['text','code','image','3d','fx','context'] : executorKinds(agent.tags);
   const criterionLines = text => (typeof text === 'string' ? text : '').split(/\r?\n/)
     .map(line=>line.replace(/^[ \t]*(?:[-+*•]|\d+[.)])(?:[ \t]+|$)/, '').trim()).filter(Boolean);
   const criterionKey = text => text.normalize('NFKC').toLowerCase().replace(/\s+/g,' ').trim();
@@ -91,7 +93,7 @@ const TaskRequirements = (() => {
     const generated=generatedCriteria(task);
     return generated.length?[...generated,task.criteria].filter(Boolean).join('\n'):task.criteria;
   }
-  return {definition,executorKinds,normalize,entries,criteria,acceptance,criterionLines,criterionKey,templates,editorCriteria};
+  return {definition,executorKinds,canAssign,assignedKinds,normalize,entries,criteria,acceptance,criterionLines,criterionKey,templates,editorCriteria};
 })();
 
 if (typeof module !== 'undefined') module.exports = TaskRequirements;

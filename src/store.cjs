@@ -42,7 +42,7 @@ function fileRecord(source, name) {
 }
 function agent(title, role, selected, writable) {
   return { id: newId(), name: title, role, tags: selected, model: '', effort: '',
-    writable, approvalMode: 'auto', shared: false, enabled: true, skillIds: [], allowSubagents: false, subagentModel: '' };
+    writable, computerUse: false, approvalMode: 'auto', shared: false, enabled: true, skillIds: [], allowSubagents: false, subagentModel: '' };
 }
 function defaults(name) {
   return { id: newId(), name, nextTaskNumber: 1, cardIdPrefixes: [], tags: [...tags], tagColors: {}, enabledSkillIds: [], agents: [
@@ -419,9 +419,10 @@ class Store {
   setUserAvatar(avatar) {
     this.saveFields(this.state, { userAvatar: avatarValue(avatar) });
   }
-  createOffice(name, projectPath, description = '') {
+  createOffice(name, projectPath, description = '', chatAccount) {
     const office = defaults(this.uniqueOfficeName(name));
     office.description = clean(description);
+    if (chatAccount) office.chatAccount = chatAccount;
     const previousMap = this.map;
     let created = [];
     if (projectPath !== undefined) {
@@ -697,8 +698,8 @@ class Store {
     return selected ? [selected] : [];
   }
   discussionExecutors(office) {
-    return office.agents.filter(agent=>agent.role==='worker' && agent.enabled!==false).map(agent=>({
-      id:agent.id, name:agent.name, kinds:TaskRequirements.executorKinds(agent.tags).filter(kind=>kinds.includes(kind)),
+    return office.agents.filter(TaskRequirements.canAssign).map(agent=>({
+      id:agent.id, name:agent.name, role:agent.role, kinds:TaskRequirements.assignedKinds(agent).filter(kind=>kinds.includes(kind)),
       tags:agent.tags, instructions:clean(agent.instructions).slice(0,500)
     })).filter(agent=>agent.kinds.length);
   }
@@ -722,6 +723,58 @@ class Store {
     }
     return materials;
   }
+  adminDraftInput(task, item, executors) {
+    if (!kinds.includes(item?.kind)) throw new Error('Неизвестный тип черновика.');
+    const compatible = executors.filter(executor=>executor.kinds.includes(item.kind));
+    const workers = compatible.filter(executor=>executor.role==='worker');
+    const selected = compatible.find(executor=>executor.id===item.assignedAgentId) || (workers.length===1 ? workers[0] : null);
+    const criteria = Array.isArray(item.criteria) ? [...new Set(item.criteria.flatMap(TaskRequirements.criterionLines))].slice(0,5) : [];
+    if (!criteria.length) throw new Error('Укажите критерии приёмки для каждого черновика.');
+    return { title: required(item.title, 'Название задачи').slice(0,180),
+      description: required(item.description, 'Задание').slice(0,5000), kind: item.kind,
+      assignedAgentId: selected?.id || '', criteria:criteria.join('\n'),
+      refs:(Array.isArray(item.referenceUrls)?item.referenceUrls:[]).filter(value=>{
+        const url=typeof value==='string' && URL.parse(value);
+        return url && ['https:','http:'].includes(url.protocol) && !url.username && !url.password;
+      }).slice(0,12),
+      ...(item.kind==='text' && { parameters:{ audience:item.audience, format:item.textFormat } }),
+      tags: [followUpTags[item.kind]], relatedIds: [task.id], contextDisabled: true };
+  }
+  createAssignedDraft(office, source, agent, item) {
+    if (!office.tasks.includes(source) || source.status!=='In Progress' || source.activeAgentId!==agent.id ||
+        source.assignedAgentId!==agent.id || !office.agents.some(a=>a.id===agent.id && a.role==='admin' && a.enabled!==false)) {
+      throw new Error('Создание карточек доступно назначенному Админу во время выполнения поручения.');
+    }
+    const executors = this.discussionExecutors(office);
+    if (item?.assignedAgentId && !executors.some(a=>a.id===item.assignedAgentId && a.kinds.includes(item.kind))) {
+      throw new Error('Выберите доступного исполнителя для этого типа карточки.');
+    }
+    const input = this.adminDraftInput(source,item,executors);
+    const key = normalized(input.title);
+    const previous = office.tasks.find(t=>t.adminOrigin?.sourceId===source.id && t.adminOrigin.key===key);
+    if (previous) return { id:previous.id, cardId:previous.cardId, title:previous.title };
+    const materials = this.discussionDraftMaterials(office,source);
+    input.refs = [...new Set([...(source.refs || []), ...input.refs])];
+    const number = office.nextTaskNumber;
+    const prefixes = office.cardIdPrefixes.slice();
+    const draft = this.saveTask(office.id,input,false);
+    try {
+      this.task(office.id,draft.id).adminOrigin = {sourceId:source.id, key};
+      for (const material of materials) this.addFile(office.id,draft.id,material.source,material.file.name,false,false);
+      this.updateTaskMessages(source, () => {
+        source.relatedIds = [...(source.relatedIds || []),draft.id];
+        const comment = this.addComment(source,agent.name,'Создан черновик «'+draft.cardId+' · '+input.title+'».');
+        comment.agentId = agent.id;
+      });
+      return {...draft,title:input.title};
+    } catch (error) {
+      office.tasks.pop();
+      office.nextTaskNumber = number;
+      office.cardIdPrefixes = prefixes;
+      removeOwnedDirectory(this.dataRoot,'files',office.id,draft.id);
+      throw error;
+    }
+  }
   finishDiscussion(office, task, message, agent, response, drafts = [], failed = false, {attachment,requestId}={}) {
     const index = task.comments.findIndex(comment=>comment.id===message.id);
     message = task.comments[index];
@@ -730,23 +783,7 @@ class Store {
     if (drafts.length > 25) throw new Error('Можно создать до 25 черновиков за сообщение.');
     const executors = drafts.length ? this.discussionExecutors(office) : [];
     const materials = drafts.length ? this.discussionDraftMaterials(office,task) : [];
-    const inputs = drafts.map(item => {
-      if (!kinds.includes(item?.kind)) throw new Error('Неизвестный тип черновика.');
-      const compatible = executors.filter(executor=>executor.kinds.includes(item.kind));
-      const selected = compatible.find(executor=>executor.id===item.assignedAgentId) || (compatible.length===1 ? compatible[0] : null);
-      const criteria = Array.isArray(item.criteria) ? [...new Set(item.criteria.flatMap(TaskRequirements.criterionLines))].slice(0,5) : [];
-      if (!criteria.length) throw new Error('Укажите критерии приёмки для каждого черновика.');
-      return { title: required(item.title, 'Название задачи').slice(0,180),
-        description: required(item.description, 'Задание').slice(0,5000), kind: item.kind,
-        assignedAgentId: selected?.id || '', criteria:criteria.join('\n'),
-        refs:(Array.isArray(item.referenceUrls)?item.referenceUrls:[]).filter(value=>{
-          const url=typeof value==='string' && URL.parse(value);
-          return url && ['https:','http:'].includes(url.protocol) && !url.username && !url.password;
-        }).slice(0,12),
-        referenceFiles:item.referenceFiles || [],
-        ...(item.kind==='text' && { parameters:{ audience:item.audience, format:item.textFormat } }),
-        tags: [followUpTags[item.kind]], relatedIds: [task.id], contextDisabled: true };
-    });
+    const inputs = drafts.map(item => ({...this.adminDraftInput(task,item,executors), referenceFiles:item.referenceFiles || []}));
     const length = office.tasks.length;
     const number = office.nextTaskNumber;
     const prefixes = office.cardIdPrefixes.slice();
@@ -1159,6 +1196,7 @@ class Store {
     const agent = { id: existing?.id || newId(), name: required(input.name, 'Имя агента'), instructions,
       role: input.role, tags: selection(input.tags, office.tags), skillIds, model: clean(input.model),
       effort: clean(input.effort), writable: input.writable === true, allowSubagents, subagentModel,
+      computerUse: input.role !== 'admin' && (input.computerUse ?? existing?.computerUse) === true,
       approvalMode: input.approvalMode === 'ask' ? 'ask' : 'auto',
       autoRework: (input.autoRework ?? existing?.autoRework) !== false,
       ...(existing?.forceFreshContext && { forceFreshContext }),
@@ -1199,6 +1237,18 @@ class Store {
     }
     this.saveFields(task, changes);
   }
+  assignAdmin(office, task, agentId) {
+    const admin = office.agents.find(a=>a.id===agentId && a.role==='admin' && a.enabled!==false);
+    if (!admin) throw new Error('Выберите включённого Админа этого проекта.');
+    if (task.status!==CLARIFICATION || task.activeAgentId) throw new Error('Карточка больше не ожидает уточнения.');
+    this.updateTaskMessages(task, () => {
+      task.assignedAgentId = admin.id;
+      delete task.clarification;
+      delete task.clarificationCheck;
+      this.addComment(task,'Вы','Передаю карточку агенту «'+admin.name+'». Используй подготовленный контекст и обсуждение.');
+      this.queueTask(task,'Вы');
+    });
+  }
   queueTask(task, author) {
     Object.assign(task, { status: 'To Do', queuedAt: stamp(), blocked: '', attempts: 0 });
     delete task.humanDecision;
@@ -1217,10 +1267,10 @@ class Store {
     if (input.kind && !kinds.includes(input.kind)) throw new Error('Неизвестный тип работы.');
     const assignedAgentId = clean(input.assignedAgentId ?? existing?.assignedAgentId);
     const executor = assignedAgentId && office.agents.find(agent =>
-      agent.id === assignedAgentId && agent.role === 'worker' && agent.enabled !== false);
+      agent.id === assignedAgentId && TaskRequirements.canAssign(agent));
     const sameExecutor = assignedAgentId && assignedAgentId === existing?.assignedAgentId;
     if (assignedAgentId && !executor && !sameExecutor) throw new Error('Выберите доступного исполнителя проекта.');
-    const availableKinds = executor ? TaskRequirements.executorKinds(executor.tags) : [];
+    const availableKinds = executor ? TaskRequirements.assignedKinds(executor) : [];
     const title = required(input.title, 'Название задачи');
     const description = clean(input.description);
     const explicit = clean(input.contextTarget);
@@ -1474,4 +1524,4 @@ class Store {
     }
   }
 }
-module.exports = { Store, required, isUnder, normalizeRef, CLARIFICATION, AWAITING_APPROVAL, materialCategories, isProtectedTag, agentInstructionLimit };
+module.exports = { Store, readJSON, saveJSON, required, isUnder, normalizeRef, CLARIFICATION, AWAITING_APPROVAL, materialCategories, isProtectedTag, agentInstructionLimit };

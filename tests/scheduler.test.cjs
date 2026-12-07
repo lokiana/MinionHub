@@ -1392,3 +1392,94 @@ test('workers and reviewers receive their own profile instructions and selected 
   await scheduler.tick()
   assert.equal(task.status,'Awaiting Approval')
 })
+
+test('desktop control is exposed only for an opted-in card participant and follows the saved profile', async t => {
+  const calls = [];
+  const computerUse = {session:() => ({call:async args => {calls.push(args.action); return 'captured'},close:()=>calls.push('closed')})}
+  const f = fixture(t, async opts => {
+    const tool = opts.dynamicTools.find(t=>t.name==='office_computer')
+    if(tool) assert.equal(await opts.onTool(tool.name,{action:'screenshot'}),'captured')
+    calls.push(tool ? 'enabled' : 'disabled')
+    return accepted()
+  }, {computerUse})
+  const worker=f.office.agents.find(a=>a.role==='worker' && a.tags.length===1 && a.tags[0]==='Текст')
+  f.store.saveAgent(f.office.id,{...worker,computerUse:true})
+  const reopened=new Store(f.store.dataRoot,f.store.localRoot)
+  assert.equal(reopened.office(f.office.id).agents.find(a=>a.id===worker.id).computerUse,true)
+  f.card()
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.deepEqual(calls,['screenshot','enabled','closed','disabled'])
+})
+
+test('assigned Admin creates linked board cards with source materials and real IDs for independent review', async t => {
+  const draft = {title:'Подготовить иллюстрацию',description:'Собрать иллюстрацию по приложенному брифу.',kind:'image',criteria:['Фон прозрачный.']}
+  let child
+  const f = fixture(t, async opts => {
+    const tool=opts.dynamicTools.find(spec=>spec.name==='office_create_card')
+    const context=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    if (tool) {
+      assert.equal(opts.outputSchema.properties.createdCardIds.type,'array')
+      const input={...draft,assignedAgentId:context.executors.find(a=>a.role==='worker' && a.kinds.includes('image')).id}
+      child=JSON.parse(await opts.onTool(tool.name,input))
+      assert.deepEqual(JSON.parse(await opts.onTool(tool.name,input)),child)
+      return {text:JSON.stringify({outcome:'complete',summary:'Карточка создана.',files:[],resultText:'',createdCardIds:[child.cardId]})}
+    }
+    assert.equal(context.linkedDrafts[0].cardId,child.cardId)
+    assert.equal(context.linkedDrafts[0].criteria,draft.criteria[0])
+    return accepted()
+  })
+  const admin=f.office.agents.find(a=>a.role==='admin')
+  const parent=f.card({title:'Создай карточку для иллюстрации',assignedAgentId:admin.id,kind:'image'})
+  const file=path.join(f.project,'brief.md')
+  fs.writeFileSync(file,'Задача художника')
+  parent.status='Created'
+  f.store.addFile(f.office.id,parent.id,file,'Бриф.md',false)
+  f.store.queueTask(parent,'Вы')
+  await f.scheduler.tick()
+  assert.equal(parent.workerId,admin.id)
+  assert.equal(parent.status,'Review / Testing')
+  const stored=new Store(f.store.dataRoot,f.store.localRoot)
+  const saved=stored.task(f.office.id,child.id)
+  assert.deepEqual(saved.relatedIds,[parent.id])
+  assert.equal(saved.status,'Created')
+  assert.equal(saved.attachments[0].name,'Бриф.md')
+  assert.equal(saved.assignedAgentId,f.office.agents.find(a=>a.name==='Генератор изображений').id)
+  assert.ok(parent.relatedIds.includes(saved.id))
+  assert.equal(f.office.tasks.length,2)
+  assert.match(parent.comments.find(c=>c.result).result.body,new RegExp(child.cardId))
+  await f.scheduler.tick()
+  assert.equal(parent.status,'Awaiting Approval')
+  assert.notEqual(parent.reviewerId,admin.id)
+})
+
+test('handoff from clarification preserves context and a failed draft write can be retried', async t => {
+  const f=fixture(t)
+  const source=f.card({title:'Создай задачи по брифу'})
+  const admin=f.office.agents.find(a=>a.role==='admin')
+  const worker=f.office.agents.find(a=>a.role==='worker')
+  const context=f.store.addComment(source,worker.name,'Контекст из предыдущего запуска')
+  source.status='Clarification'
+  source.clarification={commentId:context.id,resume:'To Do'}
+  assert.throws(()=>f.store.assignAdmin(f.office,source,worker.id),/Админа/)
+  f.store.assignAdmin(f.office,source,admin.id)
+  assert.equal(source.status,'To Do')
+  assert.equal(source.assignedAgentId,admin.id)
+  assert.ok(source.comments.includes(context))
+  assert.equal(source.clarification,undefined)
+  const input={title:'Проверить требования',description:'Сверить бриф.',kind:'text',criteria:['Требования сверены.']}
+  assert.throws(()=>f.store.createAssignedDraft(f.office,source,admin,input),/назначенному/)
+  source.status='In Progress'
+  source.activeAgentId=admin.id
+  const save=f.store.save.bind(f.store)
+  f.store.save=()=>{throw new Error('test disk full')}
+  assert.throws(()=>f.store.createAssignedDraft(f.office,source,admin,input),/disk full/)
+  assert.equal(f.office.tasks.length,1)
+  assert.deepEqual(source.relatedIds,[])
+  f.store.save=save
+  const created=f.store.createAssignedDraft(f.office,source,admin,input)
+  const restarted=new Store(f.store.dataRoot,f.store.localRoot)
+  const persisted=restarted.office(f.office.id)
+  assert.equal(restarted.createAssignedDraft(persisted,restarted.task(persisted.id,source.id),admin,input).id,created.id)
+  assert.equal(persisted.tasks.length,2)
+})
