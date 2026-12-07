@@ -40,9 +40,10 @@ function createComputerUse(host) {
   const events = new EventEmitter();
   events.setMaxListeners(0);
   let owner;
-  function checkPermissions() {
+  function checkPermissions(action) {
     const status = host.status();
-    if (!status.screen || !status.accessibility) throw new Error('Откройте профиль агента и разрешите MinionHub запись экрана и универсальный доступ в macOS.');
+    if (!status.screen) throw new Error('В настройках macOS разрешите запись экрана для запущенного MinionHub.');
+    if (action !== 'screenshot' && !status.accessibility) throw new Error('В настройках macOS разрешите универсальный доступ для управления мышью и клавиатурой.');
   }
   return {
     session(signal, approve) {
@@ -62,12 +63,12 @@ function createComputerUse(host) {
           if (pending) throw new Error('Дождитесь результата предыдущего действия с компьютером.');
           pending = true;
           try {
-            checkPermissions();
+            checkPermissions(args.action);
             if (approve && !(await (approval ??= approve()))) throw new Error('Пользователь отклонил управление компьютером для этой карточки.');
             active.throwIfAborted();
             while (owner && owner !== lifetime) await once(events,'available',{signal:active});
             active.throwIfAborted();
-            checkPermissions();
+            checkPermissions(args.action);
             owner = lifetime;
             if (args.action === 'screenshot') {
               const capture = await host.capture();

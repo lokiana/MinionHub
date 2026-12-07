@@ -30,6 +30,9 @@ test('screen, input and shortcuts follow the card approval and screenshot coordi
   await assert.rejects(session.call({action:'type',text:'x'}),/снимок/);
   assert.deepEqual(events,[['click',46,14,0,0],['drag',0,0,64,90],[1,(1<<20)|(1<<17)],'Привет','Finder']);
   assert.equal(approvals,1);
+  host.status=()=>({screen:true,accessibility:false});
+  assert.match((await session.call({action:'screenshot'})).image,/^data:image/);
+  await assert.rejects(session.call({action:'click',x:1,y:1}),/универсальный доступ/);
   host.status=()=>({screen:false,accessibility:true});
   await assert.rejects(session.call({action:'screenshot'}),/разрешите/);
   session.close();

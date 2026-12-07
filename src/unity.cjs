@@ -217,4 +217,4 @@ async function waitForSignal(work, signal, canLeave = () => true) {
   finally { listener[Symbol.dispose](); }
 }
 
-module.exports = { isUnityProject, unityTestTool, runUnityTests };
+module.exports = { editorVersion, isUnityProject, unityTestTool, runUnityTests };

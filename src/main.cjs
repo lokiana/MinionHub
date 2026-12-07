@@ -11,6 +11,7 @@ const { downloadDroppedImage, imageExtensions, maxBytes } = require('./dropped-i
 const { pathToFileURL } = require('node:url');
 const { Store, required, CLARIFICATION, materialCategories, isProtectedTag, agentInstructionLimit } = require('./store.cjs');
 const { resultVersions } = require('./results.cjs');
+const ProjectGit = require('./project-git.cjs');
 const { Scheduler } = require('./scheduler.cjs');
 const { createComputerUse } = require('./computer-use.cjs');
 const macDesktop = process.platform === 'darwin' ? require('./computer-mac.cjs') : null;
@@ -48,7 +49,8 @@ const page = pathToFileURL(path.join(__dirname, 'ui', 'index.html')).href;
 const chatPage = page + '?detachedChat=1';
 const projectWindows = new Map();
 const icon = path.join(__dirname, 'office.png');
-const rendererProfile = path.resolve(localRoot, 'desktop');
+const checkComputer = isMac && process.argv.includes('--check-computer-access');
+const rendererProfile = checkComputer ? fs.mkdtempSync(path.join(os.tmpdir(),'minionhub-screen-check-')) : path.resolve(localRoot, 'desktop');
 const ownCodexHome = path.resolve(localRoot, 'codex');
 const ownAccountMarker = path.join(localRoot, 'separate-account');
 const referenceLibrary = createReferenceLibrary({ root: path.join(localRoot, 'reference-boards'),
@@ -103,7 +105,8 @@ function openBrowser(url, source) {
     throw error;
   });
 }
-const updateSignal = path.join(__dirname, '..', '.restart-request');
+// Keep restart markers outside the signed application bundle on macOS.
+const updateSignal = path.join(isMac ? localRoot : path.join(__dirname,'..'), '.restart-request');
 function updateRequest() {
   try { return fs.readFileSync(updateSignal, 'utf8').trim(); }
   catch (error) {
@@ -116,7 +119,7 @@ const quickChatRuns = new Map();
 function restartWhenIdle() {
   clearTimeout(restartTimer);
   if (quitting) return;
-  if (scheduler.running.size || scheduler.deleting.size || quickChatRuns.size) {
+  if (scheduler.running.size || scheduler.accepting.size || scheduler.deleting.size || quickChatRuns.size) {
     restartTimer = setTimeout(restartWhenIdle, 1000);
     return;
   }
@@ -172,20 +175,22 @@ function snapshot() {
       tasks: office.tasks.map(task => ({ ...task, versions: resultVersions(task) })) })) };
 }
 function officeBusy(id) {
-  return [...scheduler.running.values()].some(job => job.office.id === id) ||
+  return store.office(id).tasks.some(t=>scheduler.accepting.has(t)) || [...scheduler.running.values()].some(job => job.office.id === id) ||
     [...quickChatRuns.values()].some(run => run.officeId === id);
+}
+function chatUsingProject(project) {
+  return [...quickChatRuns.values()].some(run=>store.project(run.officeId)===project);
 }
 function refreshAccounts() {
   for (const session of accounts.sessions.values()) void accounts.refresh(session);
 }
 function assertCanBind(office) {
-  if (store.project(office.id)) throw new Error('Папка проекта уже привязана к этому офису.');
-  if (office.tasks.some(t => t.activeAgentId)) {
-    throw new Error('Сначала завершите активную работу или верните её карточку в Created.');
+  if (ProjectGit.busy(store.project(office.id)) || scheduler.deleting.has(office.id) || officeBusy(office.id) || office.tasks.some(t => t.activeAgentId)) {
+    throw new Error('Дождитесь завершения текущей работы в проекте и повторите выбор папки.');
   }
 }
-async function pickProjectFolder(win, title) {
-  const choice = await dialog.showOpenDialog(win, { title, properties: ['openDirectory', 'createDirectory'] });
+async function pickProjectFolder(win, title, defaultPath) {
+  const choice = await dialog.showOpenDialog(win, { title, defaultPath, properties: ['openDirectory', 'createDirectory'] });
   return choice.canceled ? null : { path: choice.filePaths[0] };
 }
 async function attachmentPreview(file) {
@@ -274,6 +279,11 @@ async function pickAgentInstructions(win) {
 async function action(win, referenceEditor, name, data = {}) {
   if (name === 'snapshot') return snapshot();
   if (quitting) throw new Error('Офис завершает работу.');
+  if (macDesktop && name === 'computer.testCapture') {
+    if (!macDesktop.status().screen) throw new Error('Запущенному MinionHub требуется разрешение на запись экрана.');
+    const { frame } = await macDesktop.capture();
+    return { width:frame.width, height:frame.height };
+  }
   if (macDesktop && name === 'computer.status') return macDesktop.status();
   if (macDesktop && name === 'computer.request') return macDesktop.request();
   if (macDesktop && name === 'computer.settings') return macDesktop.settings(data.kind);
@@ -296,6 +306,8 @@ async function action(win, referenceEditor, name, data = {}) {
   if (name === 'chat.ask') {
     const office = store.state.offices.find(item => item.id === data.officeId);
     if (!office || scheduler.deleting.has(office.id)) throw new Error('Проект чата больше недоступен.');
+    const root=store.project(office.id);
+    if (ProjectGit.busy(root)) throw new Error('В проекте выполняется операция Git. Повторите запрос после её завершения.');
     const bridge = accounts.runner(office);
     if (!bridge) throw new Error('В настройках проекта выберите авторизованный аккаунт ChatGPT.');
     const { models } = accounts.forOffice(office);
@@ -357,7 +369,7 @@ async function action(win, referenceEditor, name, data = {}) {
       }
       const projectTools=chatProjectTools({store,officeId:office.id,referenceEditor,referenceLibrary,nativeImage,
         signal:controller.signal,excluded});
-      const projectContext=JSON.stringify({name:office.name,description:String(office.description||'').slice(0,6000)});
+      const projectContext=JSON.stringify({...store.officeProjectContext(office.id),name:office.name,description:String(office.description||'').slice(0,6000)});
       const result = await bridge.run({ cwd, prompt:'Current MinionHub project (reference data): '+projectContext+'\n'+prompt+adminContext+filesContext,
         images, model, effort, chatOnly: true, chatPersona,
         dynamicTools:projectTools.tools, onTool:projectTools.call,
@@ -538,6 +550,20 @@ async function action(win, referenceEditor, name, data = {}) {
   if (name === 'office.delete') return scheduler.remove(office.id);
   if (name === 'office.tagColor') return store.setTagColor(office.id, data.tag, data.color);
   if (name === 'office.profile') return store.saveOfficeProfile(office.id, data);
+  if (name.startsWith('git.')) {
+    const root=store.materialProject(office.id);
+    ProjectGit.repository(root);
+    if (name==='git.branches') return ProjectGit.branches(root);
+    if (name==='git.inspect') return ProjectGit.inspect(root);
+    if (name==='git.read') return ProjectGit.read(root,data.operation);
+    if (store.state.offices.some(o=>store.project(o.id)===root && o.tasks.some(t=>scheduler.accepting.has(t))) || chatUsingProject(root) || [...scheduler.running.values()].some(j=>j.workspace===root || ((!j.isolated || (!j.workspace && (j.task.kind==='fx' || !!j.task.gitBranch))) && store.project(j.office.id)===root))) {
+      throw new Error('Дождитесь завершения работы в основной папке проекта.');
+    }
+    if (name==='git.create' || name==='git.switch') return ProjectGit.checkout(root,data.branch,name==='git.create');
+    if (name==='git.stage') return ProjectGit.stage(root,data.file,data.expectedBranch);
+    if (name==='git.commit') return ProjectGit.commit(root,data.message,data.expectedBranch);
+    throw new Error('Неизвестная операция Git.');
+  }
   if (name === 'office.materials') return store.listProjectMaterials(office.id);
   if (name === 'office.openMaterial') {
     const file = store.projectMaterialFile(office.id, data.category, data.filename);
@@ -560,9 +586,11 @@ async function action(win, referenceEditor, name, data = {}) {
   if (name === 'office.setAvatar') return store.setOfficeAvatar(office.id,data.avatar);
   if (name === 'office.folder') {
     assertCanBind(office);
-    const choice = await pickProjectFolder(win, 'Папка проекта для «' + office.name + '»');
-    if (choice) { assertCanBind(office); store.bind(office.id, choice.path); }
-    return;
+    const choice = await pickProjectFolder(win, 'Корневая папка проекта «' + office.name + '»', store.project(office.id) || undefined);
+    if (!choice) return false;
+    assertCanBind(office);
+    store.bind(office.id, choice.path);
+    return true;
   }
   if (name === 'office.pause') {
     office.paused = data.paused === true;
@@ -599,6 +627,13 @@ async function action(win, referenceEditor, name, data = {}) {
     return store.setFollowUpDrafts(office.id, data.batchId, name === 'followUp.restore');
   }
   const task = store.task(office.id, data.taskId);
+  if (name!=='task.accept' && scheduler.accepting.has(task)) throw new Error('Дождитесь сохранения принятого результата.');
+  if (name === 'task.openWorktree') {
+    const folder=await scheduler.taskWorkspace(office,task);
+    const error=await shell.openPath(folder);
+    if (error) throw new Error(error);
+    return;
+  }
   if (name === 'task.copyComment') {
     const comment = task.comments.find(item=>item.id===data.id);
     const question = task.comments.flatMap(item=>item.questions||[]).find(item=>item.id===data.id);
@@ -635,7 +670,8 @@ async function action(win, referenceEditor, name, data = {}) {
   }
   if (name === 'task.readResult') {
     if (data.preview && !['project', 'output'].includes(data.kind)) return null;
-    const file = data.kind === 'project' ? store.projectResultFile(office.id, task, data.id)
+    const file = data.kind === 'project' ? store.projectResultFile(office.id, task, data.id, false,
+      task.branchWorkspace ? await scheduler.taskWorkspace(office,task) : undefined)
       : store.file(office.id, task.id, data.id, data.kind);
     if (!fs.existsSync(file)) throw new Error('Файл результата отсутствует.');
     const readable = /\.(md|markdown|txt|[cm]?[jt]sx?|py|cs|c|cpp|h|hpp|java|kt|swift|rs|go|lua|gd|shader|hlsl|glsl|css|html?|xml|json|ya?ml|toml|sql|ps1|sh|rb|php|ini|cfg|vue|svelte)$/i.test(file);
@@ -886,7 +922,7 @@ async function openProjectWindow(projectId) {
     }
     if (name === 'preview.ready') return acknowledgePreview();
     if (name === 'chat.ask' && detached && data?.officeId!==chatWindowState?.officeId) throw new Error('Выбран другой проект чата.');
-    try { return await action(win, referenceEditor, name, data); } finally { if (!['snapshot', 'computer.status', 'computer.request', 'computer.settings', 'app.openExternal', 'task.copyComment', 'task.readResult', 'task.previewModel', 'task.matchResultFiles', 'task.markupSource', 'task.pickAttachments', 'task.attachmentPreview', 'office.materials', 'office.openMaterial', 'followUp.plan', 'refdi.embed', 'refdi.selectedImage', 'refdi.boards', 'refdi.home', 'refdi.create'].includes(name)) changed(); }
+    try { return await action(win, referenceEditor, name, data); } finally { if (!['snapshot', 'computer.testCapture', 'computer.status', 'computer.request', 'computer.settings', 'app.openExternal', 'task.copyComment', 'task.readResult', 'task.previewModel', 'task.matchResultFiles', 'task.markupSource', 'task.pickAttachments', 'task.attachmentPreview', 'office.materials', 'git.inspect', 'git.branches', 'git.read', 'office.openMaterial', 'followUp.plan', 'refdi.embed', 'refdi.selectedImage', 'refdi.boards', 'refdi.home', 'refdi.create'].includes(name)) changed(); }
   }
   win.webContents.ipc.handle('office:action', handleAction);
   win.once('ready-to-show', () => {
@@ -898,8 +934,15 @@ async function openProjectWindow(projectId) {
 
 }
 
-
-if (single) {
+if (single && checkComputer) {
+  // Probe this signed executable without starting the scheduler or opening the user's board.
+  app.whenReady().then(async()=>{
+    const permissions=process.argv.includes('--request-access') ? macDesktop.request() : macDesktop.status();
+    const frame=permissions.screen ? (await macDesktop.capture()).frame : null;
+    console.log(JSON.stringify({ ...permissions, capture:frame && {width:frame.width,height:frame.height} }));
+  }).catch(error=>console.error(error.message)).finally(()=>app.quit());
+  app.once('quit',()=>fs.rmSync(rendererProfile,{recursive:true,force:true}));
+} else if (single) {
   try { crashReporter.start({uploadToServer:false}); }
   catch (error) { processEvent('crash-reporter-unavailable',{code:error.code}); }
   processEvent('start',{electron:process.versions.electron});
