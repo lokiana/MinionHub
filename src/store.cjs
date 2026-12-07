@@ -3,6 +3,7 @@ const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { resultVersions, followUpItems } = require('./results.cjs');
 const ProjectGit = require('./project-git.cjs');
+const { projectContext } = require('./project-context.cjs');
 const TaskRequirements = require('./ui/task-requirements.js');
 const { readDefinition, copyTree, writeDefinition } = require('./skills.cjs');
 
@@ -43,7 +44,7 @@ function fileRecord(source, name) {
 }
 function agent(title, role, selected, writable) {
   return { id: newId(), name: title, role, tags: selected, model: '', effort: '',
-    writable, computerUse: false, approvalMode: 'auto', shared: false, enabled: true, skillIds: [], allowSubagents: false, subagentModel: '' };
+    writable, fullAccess: false, computerUse: false, approvalMode: 'auto', shared: false, enabled: true, skillIds: [], allowSubagents: false, subagentModel: '' };
 }
 function defaults(name) {
   return { id: newId(), name, nextTaskNumber: 1, cardIdPrefixes: [], tags: [...tags], tagColors: {}, enabledSkillIds: [], agents: [
@@ -295,6 +296,10 @@ class Store {
     if (![1, 2].includes(this.state.version) || !Array.isArray(this.state.offices)) throw new Error('Неизвестный формат базы офиса.');
     const legacy = this.state.version === 1;
     if (legacy) migrateOffices(this.state);
+    for (const office of this.state.offices) for (const task of office.tasks) {
+      if (task.fxBranchWorkspace) task.branchWorkspace ??= task.fxBranchWorkspace;
+      delete task.fxBranchWorkspace;
+    }
     let convertedImageProfiles = false;
     for (const office of this.state.offices) for (const agent of office.agents) {
       if (agent.role === 'image') {
@@ -425,22 +430,22 @@ class Store {
     office.description = clean(description);
     if (chatAccount) office.chatAccount = chatAccount;
     const previousMap = this.map;
-    let created = [];
+    let undoPreparation;
     if (projectPath !== undefined) {
       const project = this.projectDirectory(projectPath);
-      created = this.prepareProjectMaterials(project);
+      undoPreparation = this.prepareOfficeFolder(project);
       const mapped = { ...previousMap, [office.id]: project };
       // Commit the local binding first. The portable board becomes visible only
       // after both writes succeed. An interruption here leaves no partial office.
       try { saveJSON(this.mapFile, mapped); }
-      catch (error) { this.removeEmptyFolders(created); throw error; }
+      catch (error) { undoPreparation(); throw error; }
       this.map = mapped;
     }
     this.state.offices.push(office);
     try { this.save(); }
     catch (error) {
       this.state.offices.pop();
-      this.removeEmptyFolders(created);
+      undoPreparation?.();
       if (this.map !== previousMap) {
         this.map = previousMap;
         saveJSON(this.mapFile, previousMap);
@@ -522,10 +527,10 @@ class Store {
   bind(officeId, root) {
     this.office(officeId);
     const project = this.projectDirectory(root);
-    const created = this.prepareProjectMaterials(project);
+    const undoPreparation = this.prepareOfficeFolder(project);
     const mapped = { ...this.map, [officeId]: project };
     try { saveJSON(this.mapFile, mapped); }
-    catch (error) { this.removeEmptyFolders(created); throw error; }
+    catch (error) { undoPreparation(); throw error; }
     this.map = mapped;
   }
   projectMaterialPath(project, category) {
@@ -538,6 +543,28 @@ class Store {
       throw new Error('Папка материалов пересекается со служебными данными Minion hub.');
     }
     return { folder, exists: Boolean(stat) };
+  }
+  describeProject(project, saveGuide=false, extraExcluded=[]) {
+    const excluded = new Set([this.dataRoot,this.localRoot,process.resourcesPath,...extraExcluded,...Object.values(this.map)]
+      .filter(root=>root && path.relative(project,root)));
+    return projectContext(project,excluded,materialCategories.map(category=>category.name),saveGuide);
+  }
+  officeProjectContext(officeId, extraExcluded=[]) {
+    const project=this.materialProject(officeId);
+    if (!project) return {};
+    return this.describeProject(project,false,extraExcluded).context;
+  }
+  prepareOfficeFolder(project) {
+    const folders=this.prepareProjectMaterials(project);
+    let guide;
+    try { guide=this.describeProject(project,true).created; }
+    catch (error) { this.removeEmptyFolders(folders); throw error; }
+    return ()=>{
+      if (guide && fs.lstatSync(guide.file,{throwIfNoEntry:false})?.isFile() &&
+          !path.relative(guide.file,fs.realpathSync.native(guide.file)) &&
+          fs.readFileSync(guide.file,'utf8')===guide.text) fs.unlinkSync(guide.file);
+      this.removeEmptyFolders(folders);
+    };
   }
   prepareProjectMaterials(project) {
     const created = [];
@@ -997,14 +1024,14 @@ class Store {
       throw error;
     }
   }
-  projectResultFile(officeId, task, relative, skipMissing = false) {
+  projectResultFile(officeId, task, relative, skipMissing = false, checkout) {
     if (!task.codeFiles?.includes(relative) || path.isAbsolute(relative) ||
         relative.split(/[\\/]/).some(part => !part || part === '..' || part === '.' || part.includes(':') || part.toLowerCase() === '.git')) {
       throw new Error('Файл не указан в результатах этой карточки.');
     }
     const binding = this.materialProject(officeId);
     if (!binding) throw new Error('Привяжите папку проекта.');
-    const root = task.worktreeBranch ? ProjectGit.cardDirectory(binding,this.localRoot,officeId,task.id,task.worktreeBranch) : binding;
+    const root = checkout || (task.worktreeBranch ? ProjectGit.cardDirectory(binding,this.localRoot,officeId,task.id,task.worktreeBranch) : binding);
     const base = fs.realpathSync.native(root);
     if (path.relative(root,base)) throw new Error('Рабочая папка карточки изменилась.');
     const file = path.resolve(base, relative);
@@ -1199,6 +1226,7 @@ class Store {
     const agent = { id: existing?.id || newId(), name: required(input.name, 'Имя агента'), instructions,
       role: input.role, tags: selection(input.tags, office.tags), skillIds, model: clean(input.model),
       effort: clean(input.effort), writable: input.writable === true, allowSubagents, subagentModel,
+      fullAccess: input.writable === true && (input.fullAccess ?? existing?.fullAccess) === true,
       computerUse: input.role !== 'admin' && (input.computerUse ?? existing?.computerUse) === true,
       approvalMode: input.approvalMode === 'ask' ? 'ask' : 'auto',
       ...(existing?.forceFreshContext && { forceFreshContext }),
@@ -1311,6 +1339,8 @@ class Store {
       refs: [...new Set((input.refs || []).filter(clean).map(ref => normalizeRef(ref, this.project(officeId))))],
       relatedIds: selection(input.relatedIds, office.tasks.filter(t => t !== existing).map(t => t.id)) };
     if (existing?.gitBase && gitBranch!==existing.gitBranch) values.gitBase='';
+    if (existing?.worktreeBranch && (gitBranch!==existing.gitBranch || values.gitCreate)) values.worktreeBranch='';
+    if (existing?.branchWorkspace && (gitBranch!==existing.gitBranch || values.gitCreate)) values.branchWorkspace='';
     const task = existing || { id: newId(), status: 'Created', createdAt: stamp(),
       attempts: 0, attachments: [], outputs: [], comments: [] };
     if (context.contextTarget) {

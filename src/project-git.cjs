@@ -100,7 +100,19 @@ async function checkTree(root,folder,branch,trees,signal) {
   }
   return folder;
 }
-async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,existing,signal}) {
+async function branchFolder(root,branch,signal,trees) {
+  checkName(branch);
+  const registered=(trees || await registeredTrees(root,signal)).find(tree=>tree.branch===branch);
+  if (!registered) throw new Error('Ветка '+branch+' больше не открыта в рабочей папке.');
+  const folder=fs.realpathSync.native(registered.folder);
+  const common=async dir=>fs.realpathSync.native((await git(dir,['rev-parse','--path-format=absolute','--git-common-dir'],signal)).trim());
+  if (path.relative(folder,(await git(folder,['rev-parse','--show-toplevel'],signal)).trim()) ||
+      path.relative(await common(root),await common(folder)) || await current(folder,signal)!==branch) {
+    throw new Error('Рабочая папка выбранной ветки изменилась.');
+  }
+  return folder;
+}
+async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,existing,useBranch=!!name && !existing,signal}) {
   repository(root);
   const automatic='task/'+taskId;
   checkName(name || automatic);
@@ -109,7 +121,7 @@ async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,exi
   // Only worktree registration is serialized. Agents run concurrently once Git has reserved their branches.
   const provision=async()=>{
     signal?.throwIfAborted();
-    let branch=name || automatic;
+    const branch=name || automatic;
     const directory=b=>cardDirectory(root,localRoot,officeId,taskId,b);
     const parent=path.dirname(directory(branch));
     const relative=path.relative(root,parent);
@@ -119,16 +131,12 @@ async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,exi
     fs.mkdirSync(parent,{recursive:true});
     if (path.relative(parent,fs.realpathSync.native(parent))) throw new Error('Недопустимая папка рабочих деревьев.');
     const trees=await registeredTrees(root,signal);
-    const owned=b=>trees.some(t=>!path.relative(directory(b),t.folder)) || fs.existsSync(directory(b));
-    let start=base?'refs/heads/'+base:'HEAD';
-    let newBranch=create || !name;
-    if (!existing && !newBranch && !owned(branch) && trees.some(t=>t.branch===branch)) {
-      // The main checkout and other cards retain their branch and index.
-      base=branch;
-      start='refs/heads/'+branch;
-      branch=automatic===base?'task/'+taskId+'-work':automatic;
-      newBranch=true;
+    if (useBranch && !create && (existing || trees.some(t=>t.branch===branch))) {
+      return {folder:await branchFolder(root,branch,signal,trees),branch};
     }
+    const owned=b=>trees.some(t=>!path.relative(directory(b),t.folder)) || fs.existsSync(directory(b));
+    const start=base?'refs/heads/'+base:'HEAD';
+    const newBranch=create || !name;
     const folder=directory(branch);
     if (!existing && !owned(branch)) {
       if (!newBranch && !(await branches(root,signal)).includes(branch)) throw new Error('Локальная ветка не найдена: '+branch);
@@ -250,4 +258,4 @@ async function read(root,op,paths=[],signal) {
   if (op==='diff' || op==='staged') return (await git(root,['diff','--no-ext-diff','--no-textconv',...(op==='staged'?['--cached']:[]),'--',...paths],signal)).slice(0,32000);
   throw new Error('Неизвестная операция Git.');
 }
-module.exports={workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
+module.exports={branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};

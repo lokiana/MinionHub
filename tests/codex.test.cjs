@@ -126,6 +126,29 @@ test('exact argv waits for one-time user approval before command/exec', async t 
   await run;
 });
 
+test('full access uses the host profile for native and approved commands', async t => {
+  for (const approvalMode of ['ask', 'auto']) {
+    const mock = harness();
+    t.after(() => mock.bridge.shutdown());
+    let approvals = 0;
+    const started = once(mock.events, 'turn/start');
+    const run = mock.bridge.run({ ...input, fullAccess: true, unityProject: true, approvalMode,
+      onApproval: () => { approvals++; return true; } });
+    const [{ threadId }] = await started;
+    const start = mock.calls.find(c => c.method === 'thread/start').params;
+    assert.equal(start.permissions, ':danger-full-access');
+    assert.equal(start.config.features.shell_tool, approvalMode === 'auto');
+    if (approvalMode === 'ask') {
+      mock.send({ id: 45, method: 'item/tool/call', params: { threadId, tool: 'office_command', arguments: { command: ['Unity.exe', '-version'] } } });
+      assert.equal((await mock.reply(45)).result.success, true);
+      assert.equal(approvals, 1);
+      assert.equal(mock.calls.find(c => c.method === 'command/exec').params.permissionProfile, start.permissions);
+    }
+    finish(mock, threadId, []);
+    await run;
+  }
+});
+
 const packagedCodex = process.env.MINION_HUB_TEST_CODEX ||
   path.join(__dirname, '../dist/MinionHub-win-x64/resources/codex/bin/codex.exe');
 

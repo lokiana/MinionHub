@@ -234,7 +234,8 @@ const taskDraftStorage='minion-hub.task-drafts';
 let taskDrafts=new Map();
 try { taskDrafts=new Map(JSON.parse(localStorage.getItem(taskDraftStorage)||'[]')); } catch {}
 const taskDraftKey=(office,source='')=>JSON.stringify([office,source]);
-const latestTaskDraft=office=>[...taskDrafts.values()].findLast(draft=>draft?.officeId===office);
+const formDraftKey=session=>session.type==='task-edit' ? JSON.stringify([session.officeId,'edit',session.id]) : taskDraftKey(session.officeId,session.sourceTaskId);
+const latestTaskDraft=office=>[...taskDrafts.values()].findLast(draft=>draft?.officeId===office && !draft.editTaskId);
 function writeTaskDrafts() {
   try { localStorage.setItem(taskDraftStorage,JSON.stringify([...taskDrafts])); } catch {}
 }
@@ -256,25 +257,32 @@ function snapshotTaskDraft(form,session) {
   };
 }
 function saveTaskDraft() {
-  if(mode?.type!=='task-new' || mode.submitted || !mode.initialDraft) return;
+  if(!['task-new','task-edit'].includes(mode?.type) || mode.submitted || !mode.initialDraft) return;
   const form=$('[data-form="task"]',dialog);
   if(!form) return;
-  const draft=snapshotTaskDraft(form,mode);
-  const key=taskDraftKey(draft.officeId,draft.sourceTaskId);
-  const value=JSON.stringify(draft);
-  const existing=taskDrafts.get(key);
-  if((value===mode.initialDraft && !existing) || value===JSON.stringify(existing)) return;
-  if(value===mode.initialDraft) taskDrafts.delete(key);
-  else {
-    taskDrafts.delete(key);
-    taskDrafts.set(key,draft);
-  }
+  const snapshot=snapshotTaskDraft(form,mode);
+  const key=formDraftKey(mode);
+  let draft;
+  if(mode.type==='task-edit') {
+    // Restore only the user's edits over the latest saved card.
+    const fields=Object.fromEntries(Object.entries(snapshot.fields).filter(([k,v])=>v!==mode.initialDraft.fields[k]));
+    const changes=Object.fromEntries(Object.entries(snapshot).filter(([k,v])=>k!=='fields' && JSON.stringify(v)!==JSON.stringify(mode.initialDraft[k])));
+    if(Object.keys(fields).length || Object.keys(changes).length) {
+      draft={officeId:mode.officeId,editTaskId:mode.id,...changes,fields};
+      if(form.elements.description.value!==mode.initialDraft.fields[JSON.stringify(['','description',''])]) draft.originalDescription=mode.originalDescription;
+    }
+  } else if(JSON.stringify(snapshot)!==JSON.stringify(mode.initialDraft)) draft=snapshot;
+  if(JSON.stringify(draft)===JSON.stringify(taskDrafts.get(key))) return;
+  taskDrafts.delete(key);
+  if(draft) taskDrafts.set(key,draft);
   writeTaskDrafts();
 }
 function restoreTaskDraft(form) {
-  mode.initialDraft=JSON.stringify(snapshotTaskDraft(form,mode));
-  const draft=taskDrafts.get(taskDraftKey(mode.officeId,mode.sourceTaskId));
-  if(!draft) return;
+  mode.initialDraft=snapshotTaskDraft(form,mode);
+  const saved=taskDrafts.get(formDraftKey(mode));
+  if(!saved) return;
+  const draft={...mode.initialDraft,...saved};
+  if(saved.originalDescription!==undefined) mode.originalDescription=saved.originalDescription;
   for(const [key,field,choice] of taskDraftFields(form)) {
     if(!Object.hasOwn(draft.fields,key)) continue;
     if(choice) field.checked=draft.fields[key];
@@ -296,8 +304,42 @@ function restoreTaskDraft(form) {
   if(!form.elements.kind.value) form.elements.kind.value=mode.originalKind;
   mode.pickedFiles=draft.pickedFiles.map(file=>({...file}));
 }
-function closeDialog() {
+function commentStorageKey(office,task) {
+  return 'minion-hub.comment-draft.'+JSON.stringify([office,task]);
+}
+function readCommentDrafts(key) {
+  try { return JSON.parse(localStorage.getItem(key)) || {texts:{}}; } catch { return {texts:{}}; }
+}
+function writeCommentDrafts(key,drafts) {
+  try {
+    if(Object.keys(drafts.texts).length) localStorage.setItem(key,JSON.stringify(drafts));
+    else localStorage.removeItem(key);
+  } catch {}
+}
+function commentContext(form) {
+  const {reply,question,revision,revisionVersion}=form.dataset;
+  if(reply) return 'reply/'+reply;
+  if(question) return 'question/'+question;
+  if(revision) return 'revision/'+revisionVersion;
+  return 'message';
+}
+function saveCommentDraft() {
+  const input=$('[name="comment"]',dialog);
+  if(mode?.type!=='task' || !input) return;
+  const key=commentStorageKey(mode.officeId,mode.id), drafts=readCommentDrafts(key);
+  const context=commentContext(input.form);
+  if(input.value) drafts.texts[context]=input.value;
+  else delete drafts.texts[context];
+  drafts.active=input.value ? context : 'message';
+  drafts.revisionSource=input.form.dataset.revisionSource || '';
+  writeCommentDrafts(key,drafts);
+}
+function saveDialogDrafts() {
   saveTaskDraft();
+  saveCommentDraft();
+}
+function closeDialog() {
+  saveDialogDrafts();
   const model=$('[data-model]',dialog);
   if(model) TaskModelViewer.dispose(model);
   if(modelViewer.open) modelViewer.close();
@@ -313,19 +355,30 @@ function dismissDialog() {
   if((['confirm','image-revision'].includes(mode?.type) && mode.back) || (linkedDraft && mode.back && taskBy(mode.back.id))) {
     showDialog(mode.back);
   } else if(mode?.type==='participant' && mode.fromTask && taskBy(mode.taskId)) {
-    showDialog({type:'task',id:mode.taskId,commentDraft:mode.commentDraft});
+    showDialog({type:'task',id:mode.taskId});
   } else if(['skill-edit','skill-new'].includes(mode?.type)) {
     showDialog(profileSkills);
   } else closeDialog();
   if(composing) render();
 }
 function showDialog(next) {
-  saveTaskDraft();
+  saveDialogDrafts();
   if(next.type==='task-new' && !next.sourceTaskId) {
     const draft=latestTaskDraft(officeId);
     if(draft?.sourceTaskId) next={...next,sourceTaskId:draft.sourceTaskId};
   }
   mode = {...next,officeId};
+  if(mode.type==='task') {
+    const drafts=readCommentDrafts(commentStorageKey(officeId,mode.id));
+    const task=taskBy(mode.id);
+    const active=drafts.active||'';
+    const reply=active.startsWith('reply/') && active.slice(6);
+    if(reply && task && discussionReplyTarget(task,reply)) mode.replyToId=reply;
+    if(task && active==='revision/'+task.versions.at(-1)?.id && canReviseResult(task)) {
+      mode.reviseDiscussion=true;
+      mode.reviseSourceId=drafts.revisionSource;
+    }
+  }
   dialogSignature='';
   renderDialog(true);
   if(!dialog.open) dialog.showModal();
@@ -340,11 +393,6 @@ function showDialog(next) {
   if(next.type!=='task' && focusTarget) RichText.visible(focusTarget).focus();
   if(next.type==='task') $('.task-header-actions [data-action="close"]',dialog)?.focus({preventScroll:true});
   if(next.type==='participant') $('.dialog-head button',dialog)?.focus({preventScroll:true});
-  if(next.type==='task' && next.commentDraft) {
-    const input=$('[name="comment"]',dialog);
-    input.value=next.commentDraft;
-    updateAnswerOptions(input);
-  }
   const chat=$('.chat-log',dialog);
   if(chat) { scrollDiscussion(chat); markDiscussionSeen(); }
 }
@@ -358,18 +406,10 @@ function scrollDiscussion(chat) {
 function selectDiscussionReply(id) {
   const input=$('[name="comment"]',dialog);
   if(!input || !mode || (mode.replyToId||'')===id) return input;
-  const drafts=mode.discussionDrafts??=new Map();
-  const draftKey=form=>form.dataset.reply||form.dataset.question||'';
-  drafts.set(draftKey(input.form),input.value);
   if(id) delete mode.reviseDiscussion;
   mode.replyToId=id;
   renderDialog();
-  const next=$('[name="comment"]',dialog);
-  if(next) {
-    next.value=drafts.get(draftKey(next.form))||'';
-    updateAnswerOptions(next);
-  }
-  return next;
+  return $('[name="comment"]',dialog);
 }
 function weeklyAllowance(account, compact) {
   if(!account.signedIn) return '';
@@ -1021,7 +1061,7 @@ function renderDialog(force=false) {
   const oldComment=$('[name="comment"]',dialog);
   const oldQuestion=oldComment?.form.dataset.question;
   const focusedButton=!force && dialog.contains(document.activeElement) && document.activeElement.closest('[data-action]');
-  const commentValue=oldComment?.value;
+  if(!force && oldComment) saveCommentDraft();
   const focused=oldComment && RichText.visible(oldComment)===document.activeElement;
   const selection=focused?RichText.selection(oldComment):null;
   const oldChat=$('.chat-log',dialog);
@@ -1051,7 +1091,7 @@ function renderDialog(force=false) {
   if(activeSearch) $$( '[data-filter-list]',dialog).find(input=>input.dataset.filterList===activeSearch)?.focus({preventScroll:true});
   if(['task-new','task-edit'].includes(mode.type)) {
     const form=$('[data-form="task"]',dialog);
-    if(mode.type==='task-new') restoreTaskDraft(form);
+    restoreTaskDraft(form);
     updateTaskForm(form);
     setTaskCardPicker(form,'target',false);
     setTaskCardPicker(form,'related',false);
@@ -1066,14 +1106,14 @@ function renderDialog(force=false) {
       el.dataset.question===focusedButton.dataset.question && el.dataset.value===focusedButton.dataset.value);
     active?.focus({preventScroll:true});
   }
-  if(!force && oldComment) {
-    const current=$('[name="comment"]',dialog);
-    if(current && current.form.dataset.question===oldComment.form.dataset.question) {
-      current.value=commentValue;
-      updateAnswerOptions(current);
-      if(focused && !current.disabled) { RichText.visible(current).focus({preventScroll:true}); RichText.restoreSelection(current,selection); }
-    } else if(current && focused && !current.disabled) {
+  const current=$('[name="comment"]',dialog);
+  if(current && mode.type==='task') {
+    const context=commentContext(current.form);
+    current.value=readCommentDrafts(commentStorageKey(mode.officeId,mode.id)).texts[context]||'';
+    updateAnswerOptions(current);
+    if(!force && focused && !current.disabled) {
       RichText.visible(current).focus({preventScroll:true});
+      if(oldComment && context===commentContext(oldComment.form)) RichText.restoreSelection(current,selection);
     }
   }
   const chat=$('.chat-log',dialog);
@@ -1194,6 +1234,7 @@ function taskForm(o,t) {
     <div data-task-git ${selected==='context'?'hidden':''}>
       <label class="field">Ветка Git<input name="gitBranch" list="task-git-branches" value="${esc(t?.gitBranch||'')}" placeholder="Автоматическая ветка карточки" autocomplete="off"></label>
       <datalist id="task-git-branches"></datalist>
+      <p class="help" data-fx-branch-hint ${selected==='fx'?'':'hidden'}>Если указать ветку, FX-агент будет редактировать файлы прямо в её рабочей папке. Ему будут видны и незакоммиченные изменения.</p>
       <label><input type="checkbox" name="gitCreate" ${t?.gitCreate?'checked':''}> Создать новую ветку</label>
     </div>
     ${areaField('description','Описание',t?.description||'','Что должен сделать агент?')}
@@ -1210,7 +1251,7 @@ function taskForm(o,t) {
           aria-label="Добавить файлы" title="Выбрать файлы или перетащить их сюда">${icon('clip')}<span>Добавить</span></button></li>
       </ul>
       ${areaField('refs','Ссылки и пути проекта',refText,'По одному адресу или пути на строку',{listMode:'literal'})}
-    </fieldset>`,submitButton(t?'Сохранить':'Создать карточку'),t?'Отмена':'Свернуть');
+    </fieldset>`,submitButton(t?'Сохранить':'Создать карточку'),'Свернуть');
 }
 function updateTaskForm(form) {
   const executorId=form.elements.executorId.value;
@@ -1240,6 +1281,7 @@ function updateTaskForm(form) {
   const target=$('#task-context-target',form);
   target.hidden=!context;
   $('[data-task-git]',form).hidden=context;
+  $('[data-fx-branch-hint]',form).hidden=kind!=='fx';
   const related=$('.task-related',form);
   if(related) related.hidden=context;
   if(previous!==kind) {
@@ -1947,7 +1989,7 @@ function taskDiscussion(office,task,comments,activity) {
     <div class="chat-log" role="log" tabindex="0" aria-label="Сообщения">
       ${comments.length||activity.length?discussionMessages(comments,office,task,current,activity):typing?'':'<p class="chat-empty subtle">Здесь будут сообщения по карточке.</p>'}${typing}
     </div>
-    <form class="comment-form" id="task-comment-form" data-form="comment" ${attrs({question:questionId,reply:reply?replyToId:'',revision:revising?'yes':'','revision-source':revisionSource?.id})}>
+    <form class="comment-form" id="task-comment-form" data-form="comment" ${attrs({question:questionId,reply:reply?replyToId:'',revision:revising?'yes':'','revision-version':revising?task.versions.at(-1)?.id:'','revision-source':revisionSource?.id})}>
       ${revisionSource?`<div class="chat-reply-preview"><div><b>Правки из обсуждения</b><p>${esc(replyExcerpt(revisionSource.text))}</p></div>
         ${iconButton('Написать новые правки','chat-revise-clear-source','close')}</div>`:''}
       ${reply?`<div class="chat-reply-preview" id="chat-reply-preview"><div><b>${esc(reply.author)}</b><p>${esc(replyExcerpt(reply.text))}</p></div>
@@ -2123,11 +2165,11 @@ function taskDialog(o,t) {
     <div class="task-card-identity"><span class="task-kind-icon" data-kind="${esc(t.kind)}">${icon(kindIcons[t.kind]||'file')}</span>
       <div><h2 id="dialog-title">${esc(t.title)}</h2>
       <div class="task-header-meta">${cardCode(t)}<span class="subtle">${esc(kinds[t.kind]||t.kind)}</span>${approved && t.humanDecision.gitCommit?`<span class="subtle">Коммит <code>${esc(t.humanDecision.gitCommit.slice(0,12))}</code></span>`:''}${t.gitBranch?`<span class="subtle">Git · ${esc(t.gitBranch)}</span>`:''}
-        ${executor?`<span class="task-executor">${icon('user')}${esc(executor)}</span>`:''}${pill(status,[clarificationStage,approvalStage].includes(t.status))}${t.worktreeBranch && t.worktreeBranch===t.gitBranch?button('Открыть worktree','task-worktree','folder','small',{id:t.id}):''}</div></div>
+        ${executor?`<span class="task-executor">${icon('user')}${esc(executor)}</span>`:''}${pill(status,[clarificationStage,approvalStage].includes(t.status))}${(t.worktreeBranch || t.branchWorkspace) && (t.worktreeBranch || t.branchWorkspace)===t.gitBranch?button('Открыть папку ветки','task-worktree','folder','small',{id:t.id}):''}</div></div>
     </div><div class="task-header-actions">
       ${t.status==='Created'?`<button type="button" class="btn small primary task-draft-queue" data-action="to-do" data-close-on-queue="yes" title="Поставить в очередь" aria-label="Поставить в очередь">${icon('send')}<span>Поставить в очередь</span></button>`:''}
       ${canRevise?`<button type="button" class="btn small chat-revise" data-action="chat-revise" aria-pressed="${Boolean(mode.reviseDiscussion && !mode.replyToId)}" title="На доработку" aria-label="На доработку">${icon('reply')}<span>На доработку</span></button>`:''}
-      ${canAccept?`<button type="button" class="btn small primary task-result-accept" data-action="result-accept" data-version="${esc(latestVersion.id)}" title="${t.kind==='code' && t.gitBranch?'Принять результат и сохранить изменения карточки коммитом':'Принять текущий результат'}" aria-label="Принять результат">${icon('check')}<span>Принять результат</span></button>`:''}
+      ${canAccept?`<button type="button" class="btn small primary task-result-accept" data-action="result-accept" data-version="${esc(latestVersion.id)}" title="${(t.kind==='code' || t.branchWorkspace) && t.gitBranch?'Принять результат и сохранить изменения карточки коммитом':'Принять текущий результат'}" aria-label="Принять результат">${icon('check')}<span>Принять результат</span></button>`:''}
       <button type="button" class="btn task-create-related" data-action="task-new-related" title="Создать связанную задачу на основе этой карточки" aria-label="Создать связанную задачу на основе этой карточки">${icon('clip')}<span>Создать задачу</span></button>
       ${t.status==='Created'?iconButton('Изменить карточку','task-edit','edit'):''}
       ${iconButton('Удалить карточку','task-delete','trash')}${iconButton('Закрыть','close','close')}
@@ -2192,7 +2234,8 @@ function agentForm(o,a) {
     ${!projectAccount().models?.length?'<p class="help">После входа через ChatGPT здесь появятся доступные модели и их уровни размышления.</p>':''}
     ${multiField('tags','Теги агента',o.tags.map(t=>[t,t]),a?.tags,'Создайте теги в настройках офиса.')}
     <p class="help">При автоматическом назначении исполнитель берёт карточки с точно таким же набором тегов. Ревьюеру достаточно иметь все теги проверяемой карточки.</p>
-    ${selectField('writable','Доступ к файлам проекта',[['no','Только чтение'],['yes','Чтение и запись']],(a?.writable??true)?'yes':'no')}
+    ${selectField('writable','Доступ агента',[['no','Только чтение'],['yes','Чтение и запись в проекте'],['full','Полный доступ к компьютеру']],a?.writable && a.fullAccess?'full':(a?.writable??true)?'yes':'no')}
+    <p class="help">При полном доступе команды могут работать с файлами за пределами проекта, сетью, локальными сервисами и подключёнными устройствами с правами текущего пользователя.</p>
     ${selectField('approvalMode','Выполнение команд',[['ask','Запрашивать разрешение'],['auto','Автоматически в разрешённой среде']],a?.approvalMode||'ask','approval-mode-help')}
     <p class="help" id="approval-mode-help">В автоматическом режиме агент запускает разрешённые команды и доступные тесты привязанного проекта Unity без подтверждения. Unity Editor выполняет тесты с правами текущего пользователя Windows.</p>
     ${state.computerUseAvailable ? `<section data-computer-section ${role==='admin'?'hidden':''}>
@@ -2201,6 +2244,7 @@ function agentForm(o,a) {
         <p class="help">Агент сможет видеть основной экран Mac и управлять мышью и клавиатурой при работе по карточке. В режиме «Запрашивать разрешение» первый вызов требует подтверждения в карточке.</p>
         <p class="help" data-computer-status aria-live="polite"></p>
         <div class="actions">
+          ${button('Проверить снимок','computer-test-capture','','small')}
           ${button('Запись экрана','computer-settings','','small',{kind:'screen'})}
           ${button('Универсальный доступ','computer-settings','','small',{kind:'accessibility'})}
         </div>
@@ -2429,7 +2473,7 @@ async function doAction(node) {
     const variant=(task.versions[number-1]?.files.filter(isImageFile).findIndex(file=>file.id===id)??-1)+1;
     if(!variant) return;
     showDialog({type:'image-revision',id:task.id,versionId:node.dataset.version,fileId:id,imageBase:{number,variant},
-      back:{...mode,commentDraft:$('[name="comment"]',dialog)?.value}});
+      back:{...mode}});
     return;
   }
   if(mode?.type==='task' && mode.taskTab==='versions' && !mode.versionId && action?.startsWith('history-compare-')) {
@@ -2632,7 +2676,7 @@ async function doAction(node) {
     const task=taskBy(mode.id);
     if(!task) return;
     showDialog({type:'task-new',sourceTaskId:task.id,
-      back:{...mode,commentDraft:$('[name="comment"]',dialog)?.value}});
+      back:{...mode}});
     return;
   }
   if(action==='follow-up-archive' || action==='follow-up-restore') {
@@ -2741,6 +2785,15 @@ async function doAction(node) {
     RichText.visible($('[name="description"]',dialog)).focus();
     return;
   }
+  if(action==='computer-test-capture') {
+    const output=$('[data-computer-status]',dialog);
+    await updateDesktopPermissions();
+    try {
+      const frame=await invoke('computer.testCapture');
+      output.textContent+=' · Получен снимок '+frame.width+' × '+frame.height;
+    } catch(error) { output.textContent+=' · '+shortError(error); }
+    return;
+  }
   if(action==='computer-settings') {
     await invoke('computer.settings',{kind:node.dataset.kind});
     return;
@@ -2782,13 +2835,11 @@ async function doAction(node) {
     const taskId=node.dataset.task;
     const p=participantsFor(taskId).find(item=>item.id===id);
     if(!p) { message('Запуск уже завершил передачу активности.'); return; }
-    const draft=mode?.type==='task'?$('[name="comment"]',dialog)?.value:mode?.commentDraft;
-    showDialog({type:'participant',id,taskId,lastRecord:p,commentDraft:draft,fromTask:mode?.type==='task'||Boolean(mode?.fromTask)});
+    showDialog({type:'participant',id,taskId,lastRecord:p,fromTask:mode?.type==='task'||Boolean(mode?.fromTask)});
     return;
   }
   if(['task','agent','skill-edit'].includes(action)) {
-    const commentDraft=action==='task' && mode?.type==='participant' && mode.taskId===id ? mode.commentDraft:'';
-    showDialog({type:action,id,commentDraft});
+    showDialog({type:action,id});
     return;
   }
   if(action==='task-edit') { showDialog({type:action,id:id||mode?.id}); return; }
@@ -2804,7 +2855,7 @@ async function doAction(node) {
     showDialog({type:'confirm',title:'Удалить карточку?',
       body:'Карточка «'+cardLabel(task)+'», её комментарии, вложения и результаты будут удалены. Текущая работа агентов по карточке остановится. Файлы проекта сохранятся.',
       caption:'Удалить карточку',operation:'delete-task',id:task.id,back:mode?.type==='task'?
-        {type:'task',id:task.id,commentDraft:$('[name="comment"]',dialog)?.value}:null});
+        {type:'task',id:task.id}:null});
     return;
   }
   if(action==='return') {
@@ -2987,7 +3038,7 @@ async function submitForm(form) {
       if(allowSubagents && (!subagentModel || (models.length && !models.some(m=>m.id===subagentModel)))) {
         throw new Error('Выберите доступную модель для субагентов.');
       }
-      const agent={name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),writable:str('writable')==='yes',approvalMode:str('approvalMode'),
+      const agent={name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),writable:['yes','full'].includes(str('writable')),fullAccess:str('writable')==='full',approvalMode:str('approvalMode'),
         ...(state.computerUseAvailable && {computerUse:data.has('computerUse')}),shared:data.has('shared'),enabled:data.has('enabled'),allowSubagents,subagentModel};
       if(mode.id) agent.id=mode.id;
       if(mode.agentAvatar!==undefined) agent.avatar=mode.agentAvatar;
@@ -3061,9 +3112,9 @@ async function submitForm(form) {
         throw error;
       }
       const id=task?.id||result?.id;
-      if(editSession.type==='task-new' && id) {
+      if(id) {
         editSession.submitted=true;
-        taskDrafts.delete(taskDraftKey(editSession.officeId,editSession.sourceTaskId));
+        taskDrafts.delete(formDraftKey(editSession));
         writeTaskDrafts();
       }
       await refresh();
@@ -3075,6 +3126,9 @@ async function submitForm(form) {
       await refresh();
       if(mode===request) showDialog({...request.back,taskTab:'result'});
     } else if(type==='comment') {
+      saveCommentDraft();
+      const storageKey=commentStorageKey(common.officeId,task.id), context=commentContext(form);
+      const submittedText=form.elements.comment.value;
       const sentText=str('comment'), questionId=form.dataset.question;
       const revision=form.dataset.revision==='yes';
       const replyToId=revision?'':form.dataset.reply;
@@ -3098,12 +3152,18 @@ async function submitForm(form) {
         const action=questionId || revision?'task.sendMessage':'task.comment';
         await invoke(action,{...common,taskId:task.id,text:sentText,questionId,replyToId});
       }
-      if(mode?.type==='task' && mode.id===task.id) {
-        if(revision) delete mode.reviseDiscussion;
+      const drafts=readCommentDrafts(storageKey);
+      if(drafts.texts[context]===submittedText) {
+        delete drafts.texts[context];
+        if(drafts.active===context) drafts.active='message';
+        writeCommentDrafts(storageKey,drafts);
+      }
+      if(mode?.type==='task' && mode.officeId===common.officeId && mode.id===task.id) {
         const input=$('[name="comment"]',dialog);
-        if(input && input.form.dataset.question===questionId && input.form.dataset.reply===form.dataset.reply && input.value.trim()===sentText) {
+        if(input && commentContext(input.form)===context && input.value===submittedText) {
           input.value='';
           updateAnswerOptions(input);
+          if(revision) delete mode.reviseDiscussion;
           if(replyToId) selectDiscussionReply('');
         }
         const chat=$('.chat-log',dialog);
@@ -3126,7 +3186,7 @@ document.addEventListener('click',event=>{
     doAction(node).catch(err=>message(shortError(err),true));
     return;
   }
-  doAction(node).then(saveTaskDraft).catch(err=>message(shortError(err),true));
+  doAction(node).then(saveDialogDrafts).catch(err=>message(shortError(err),true));
 });
 document.addEventListener('mousedown',event=>{
   if(event.target.closest('[data-format]:not(:disabled), [data-action="chat-mention"], [data-action="chat-mention-agent"]')) event.preventDefault();
@@ -3468,9 +3528,9 @@ dialog.addEventListener('dragover',event=>{
   event.dataTransfer.dropEffect='copy';
   zone.classList.add('dragover');
 });
-dialog.addEventListener('input',saveTaskDraft);
+dialog.addEventListener('input',saveDialogDrafts);
 dialog.addEventListener('change',saveTaskDraft);
-window.addEventListener('pagehide',saveTaskDraft);
+window.addEventListener('pagehide',saveDialogDrafts);
 dialog.addEventListener('dragleave',event=>{
   const zone=event.target.closest('.task-materials');
   if(zone && !zone.contains(event.relatedTarget)) zone.classList.remove('dragover');

@@ -25,6 +25,18 @@ test('subagents default off for legacy agents and require an explicit model to e
   assert.equal(store.project(office.id), fs.realpathSync.native(root));
 });
 
+test('host access is opt-in, persists across restart and clears when switching to read-only', t => {
+  const { store, office } = setup(t);
+  const agent = office.agents[0];
+  const saved = () => new Store(store.dataRoot, store.localRoot).office(office.id).agents[0];
+  store.saveAgent(office.id, { ...agent, writable: true });
+  assert.equal(saved().fullAccess, false);
+  store.saveAgent(office.id, { ...agent, writable: true, fullAccess: true });
+  assert.equal(saved().fullAccess, true);
+  store.saveAgent(office.id, { ...agent, writable: false });
+  assert.equal(saved().fullAccess, false);
+});
+
 function setup(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentoffice-store-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -587,4 +599,45 @@ test('a stale editor cannot erase a context addition saved after opening', t => 
   store.save();
   assert.throws(() => store.saveTask(office.id, { id, title: 'Экран', expectedDescription, description: 'Мои правки' }), /изменилось/);
   assert.match(new Store(store.dataRoot, store.localRoot).task(office.id, id).description, /проверить навигацию/);
+});
+
+test('office guide uses project Markdown and Unity markers, survives edits, and follows a new binding', t=>{
+  const {root,store}=setup(t);
+  const project=fs.mkdirSync(path.join(root,'game'),{recursive:true});
+  for (const dir of ['Assets','Packages','ProjectSettings','docs/design','node_modules/example']) fs.mkdirSync(path.join(project,dir),{recursive:true});
+  fs.writeFileSync(path.join(project,'.git'),'gitdir: ../main/.git/worktrees/game\n');
+  fs.writeFileSync(path.join(project,'ProjectSettings/ProjectVersion.txt'),'m_EditorVersion: 6000.0.60f1\n');
+  fs.writeFileSync(path.join(project,'Packages/manifest.json'),'{}');
+  fs.writeFileSync(path.join(project,'README.md'),'# Наш проект\n\nМатчи запускаются из Lobby.');
+  fs.writeFileSync(path.join(project,'docs/design/Overview.md'),'Подготовка игровой сцены');
+  fs.writeFileSync(path.join(project,'node_modules/example/README.md'),'dependency docs');
+  const {id}=store.createOffice('Игра',project);
+  const guide=path.join(project,'PROJECT_CONTEXT.md');
+  assert.match(fs.readFileSync(guide,'utf8'),/Unity.*\n.*6000\.0\.60f1/);
+  const first=store.officeProjectContext(id);
+  assert.match(first.overview.text,/Git-репозиторий/);
+  assert.match(first.overview.text,/Assets\//);
+  assert.match(first.overview.text,/Packages\/manifest.json/);
+  assert.deepEqual(first.documents.map(d=>d.path),['README.md','docs/design/Overview.md']);
+  assert.match(first.documents[0].text,/Lobby/);
+  fs.writeFileSync(guide,'Ручное описание офиса');
+  fs.writeFileSync(path.join(project,'README.md'),'Обновлённая документация');
+  store.bind(id,project);
+  assert.equal(store.officeProjectContext(id).overview.text,'Ручное описание офиса');
+  assert.equal(store.officeProjectContext(id).documents[0].text,'Обновлённая документация');
+  const other=fs.mkdirSync(path.join(root,'engine'),{recursive:true});
+  fs.writeFileSync(path.join(other,'Cargo.toml'),'[package]');
+  store.bind(id,other);
+  assert.match(store.officeProjectContext(id).overview.text,/Rust/);
+  assert.deepEqual(store.officeProjectContext(id).documents,[]);
+});
+
+test('empty projects are left without a guide and failed office creation rolls the guide back', t=>{
+  const {root,project,store}=setup(t);
+  assert.ok(!fs.existsSync(path.join(project,'PROJECT_CONTEXT.md')));
+  const other=fs.mkdirSync(path.join(root,'existing'),{recursive:true});
+  fs.writeFileSync(path.join(other,'AGENTS.md'),'Existing instructions');
+  store.save=()=>{throw Error('board unavailable')};
+  assert.throws(()=>store.createOffice('Ошибка',other),/board unavailable/);
+  assert.deepEqual(fs.readdirSync(other),['AGENTS.md']);
 });

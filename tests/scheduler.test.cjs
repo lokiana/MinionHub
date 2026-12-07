@@ -104,6 +104,40 @@ test('discussion mentions route replies and only a direct Admin request creates 
   assert.equal(f.office.tasks.length,2)
 })
 
+test('a full-access discussion commits in the card checkout and honors the profile command mode', async t => {
+  const {execFileSync}=require('node:child_process')
+  const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8'}).trim()
+  const f=fixture(t,opts=>{
+    assert.equal(opts.cwd,checkout)
+    assert.equal(opts.writable,true)
+    assert.equal(opts.fullAccess,true)
+    assert.equal(opts.approvalMode,'ask')
+    assert.equal(opts.model,'worker-model')
+    assert.equal(git(opts.cwd,'branch','--show-current'),task.gitBranch)
+    git(opts.cwd,'-c','user.name=Test','-c','user.email=test@example.com','commit','-qm','Card update','--','feature.txt')
+    return {text:JSON.stringify({reply:git(opts.cwd,'rev-parse','HEAD'),drafts:[]})}
+  })
+  git(f.project,'init','-q','-b','main')
+  fs.writeFileSync(path.join(f.project,'feature.txt'),'base')
+  git(f.project,'add','feature.txt')
+  git(f.project,'-c','user.name=Test','-c','user.email=test@example.com','commit','-qm','base')
+  const base=git(f.project,'rev-parse','HEAD')
+  const task=f.card({kind:'code'})
+  task.status='Awaiting Approval'
+  task.gitBranch=task.worktreeBranch='feature'
+  const {folder:checkout}=await require('../src/project-git.cjs').cardWorktree({root:f.project,localRoot:f.store.localRoot,
+    officeId:f.office.id,taskId:task.id,name:'feature',create:true})
+  fs.writeFileSync(path.join(checkout,'feature.txt'),'updated')
+  const agent=f.office.agents.find(a=>a.name==='Разработчик')
+  Object.assign(agent,{writable:true,fullAccess:true,approvalMode:'ask',model:'worker-model'})
+  f.store.sendComment(task,{text:'@Разработчик сделай коммит',discuss:true})
+  await f.scheduler.tick()
+  assert.equal(git(f.project,'rev-parse','HEAD'),base)
+  assert.notEqual(git(checkout,'rev-parse','HEAD'),base)
+  assert.equal(task.comments.at(-1).text,git(checkout,'rev-parse','HEAD'))
+  assert.equal(task.status,'Awaiting Approval')
+})
+
 test('Admin adds references to the existing card and executes a confirmed bulk draft request once', async t => {
   const url='https://example.com/catalog/trees'
   const f=fixture(t,opts=>{
@@ -327,6 +361,8 @@ test('only To Do is claimed, all tags must match, project binding is required', 
 test('workers and reviewers of a scoped card see shared office instructions and goals', async t => {
   const f = fixture(t, async opts => {
     assert.match(opts.prompt, /Сделать офисный прототип/)
+    const {officeContext}=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.ok(officeContext.documents.some(d=>d.path==='Инструкции/brief.md' && d.text==='Общий формат проекта'))
     assert.match(opts.prompt, /"path":"Инструкции","hasMaterials":true/)
     assert.ok(opts.dynamicTools.some(tool => tool.name === 'office_read_project'))
     const result = JSON.parse(await opts.onTool('office_read_project', { path: 'Инструкции/brief.md' }))
@@ -1544,6 +1580,9 @@ test('parallel Git cards keep independent worktrees, index and dirty results acr
     assert.notEqual(opts.cwd,f.project)
     assert.equal(fs.readFileSync(path.join(opts.cwd,'shared'),'utf8'),'committed')
     assert.match(await opts.onTool('office_read_project',{path:'@office/Инструкции/brief.txt'}),/shared brief/)
+    const context=JSON.parse(opts.prompt.split('\n\n').at(-1)).officeContext
+    assert.ok(context.documents.some(d=>d.path==='README.md' && d.text==='Local office documentation'))
+    assert.match(await opts.onTool('office_read_project',{path:'@office/README.md'}),/Local office documentation/)
     fs.writeFileSync(path.join(opts.cwd,'shared'),cardId)
     return accepted('Готово',['shared'])
   })
@@ -1557,7 +1596,8 @@ test('parallel Git cards keep independent worktrees, index and dirty results acr
   git(f.project,'add','shared')
   fs.writeFileSync(path.join(f.project,'shared'),'dirty in primary')
   fs.writeFileSync(path.join(f.project,'Инструкции','brief.txt'),'shared brief')
-  const cards=[f.card({kind:'code',tags:['Код']}),f.card({kind:'code',tags:['Код'],gitBranch:'main'})]
+  fs.writeFileSync(path.join(f.project,'README.md'),'Local office documentation')
+  const cards=[f.card({kind:'code',tags:['Код']}),f.card({kind:'code',tags:['Код']})]
   await f.scheduler.tick()
   assert.deepEqual(cards.map(c=>c.status),['Review / Testing','Review / Testing'],cards.map(c=>c.blocked).join('; '))
   assert.equal(new Set(started.values()).size,2)
@@ -1578,6 +1618,27 @@ test('parallel Git cards keep independent worktrees, index and dirty results acr
   for (const card of cards) assert.equal(store.task(f.office.id,card.id).status,'Awaiting Approval')
 })
 
+test('a legacy code revision reuses the named checkout including local edits through review',async t=>{
+  const {execFileSync}=require('node:child_process')
+  const f=fixture(t,opts=>{
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
+    assert.equal(fs.readFileSync(path.join(opts.cwd,'local.cs'),'utf8'),'in progress')
+    return accepted('Готово',['local.cs'])
+  })
+  const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  git('init','-qb','feature/bombs')
+  git('-c','user.name=Test','-c','user.email=test@example.com','commit','--allow-empty','-qm','Initial')
+  fs.writeFileSync(path.join(f.project,'local.cs'),'in progress')
+  const card=f.card({kind:'code',tags:['Код'],gitBranch:'feature/bombs'})
+  card.codeFiles=['local.cs']
+  card.revisionRequest=f.store.addComment(card,'Вы','Проверь систему').id
+  await f.scheduler.tick(); await f.scheduler.tick()
+  assert.equal(card.status,'Awaiting Approval',card.blocked)
+  assert.equal(await f.scheduler.taskWorkspace(f.office,card),fs.realpathSync.native(f.project))
+  assert.equal(card.gitBranch,'feature/bombs')
+  assert.equal(git('branch','--format=%(refname:short)'),'feature/bombs')
+})
+
 test('existing branches get checked out in their card worktree and missing checkouts are reported on resume',async t=>{
   const Git=require('../src/project-git.cjs')
   const {execFileSync}=require('node:child_process')
@@ -1593,8 +1654,8 @@ test('existing branches get checked out in their card worktree and missing check
   const tree=await Git.cardWorktree(args)
   const fork=await Git.cardWorktree({...args,taskId:'two'})
   assert.equal(tree.branch,'existing')
-  assert.equal(fork.base,'existing')
-  assert.equal(fork.branch,'task/two')
+  assert.equal(fork.folder,tree.folder)
+  assert.equal(fork.branch,'existing')
   assert.equal(git('branch','--show-current'),'main')
   git('worktree','remove',tree.folder)
   await assert.rejects(Git.cardWorktree({...args,existing:true}),/перемещено/)
@@ -1652,4 +1713,139 @@ test('accept commits reviewed edits, additions and deletions only; retries recov
   assert.equal(git(folder,'diff','--cached','--name-only'),'unrelated')
   assert.equal(git(folder,'diff','--name-only','HEAD~','HEAD'),'edit\nnew file\nobsolete')
   assert.equal(git(f.project,'rev-parse','HEAD'),base)
+})
+
+test('named FX cards edit the checked-out branch, share it sequentially, and accept their own files', async t=>{
+  const {execFileSync}=require('node:child_process')
+  const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  let writers=0
+  const f=fixture(t,async opts=>{
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
+    assert.equal(fs.readFileSync(path.join(opts.cwd,'local-source'),'utf8'),'in progress')
+    const {cardId}=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    const file=cardId+'.frag'
+    if (opts.outputSchema.required.includes('resultText')) {
+      assert.equal(++writers,1)
+      await new Promise(resolve=>setTimeout(resolve,30))
+      fs.writeFileSync(path.join(opts.cwd,file),'void main() {}')
+      fs.writeFileSync(path.join(opts.cwd,'unrelated'),'editor change')
+      writers--
+    } else assert.ok(fs.existsSync(path.join(opts.cwd,file)))
+    return accepted('Готово',[file])
+  })
+  git('init','-q','-b','fx-target')
+  git('config','core.quotepath','false')
+  git('config','user.name','Test')
+  git('config','user.email','test@example.invalid')
+  git('commit','--allow-empty','-qm','Initial')
+  fs.writeFileSync(path.join(f.project,'local-source'),'in progress')
+  const artist=f.office.agents.find(a=>a.role==='worker' && a.tags.includes('FX'))
+  const second=f.store.saveAgent(f.office.id,{...artist,id:undefined,name:'FX 2'})
+  const cards=[artist,second].map(a=>f.card({kind:'fx',assignedAgentId:a.id,tags:['FX'],gitBranch:'fx-target',description:'Сверь reference.png и сохрани эффект.'}))
+  await f.scheduler.tick()
+  for (const card of cards) {
+    assert.equal(card.status,'Review / Testing',card.blocked)
+    assert.equal(card.gitBranch,'fx-target')
+    assert.equal(card.worktreeBranch,undefined)
+    assert.equal(card.outputs.at(-1).relativePath,card.cardId+'.frag')
+    assert.deepEqual(card.comments.findLast(c=>c.result).result.gitFiles.map(entry=>entry.file),[card.cardId+'.frag'])
+  }
+  assert.equal(git('branch','--list'),'* fx-target')
+  const store=new Store(f.store.dataRoot,f.store.localRoot)
+  const scheduler=new Scheduler({store,bridge:{run:async opts=>{
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
+    return accepted('Проверено')
+  }}})
+  t.after(()=>scheduler.stop())
+  for (const original of cards) {
+    await scheduler.tick()
+    const card=store.task(f.office.id,original.id)
+    assert.equal(card.status,'Awaiting Approval',card.blocked)
+    await scheduler.acceptResult(store.office(f.office.id),card,card.comments.findLast(c=>c.result).id)
+    assert.equal(git('diff-tree','--no-commit-id','--name-only','-r','HEAD'),card.cardId+'.frag')
+  }
+  assert.equal(git('status','--porcelain'),'?? local-source\n?? unrelated')
+})
+
+test('FX acceptance includes generated files on a clean branch and only the delivered files on a dirty branch', async t=>{
+  for (const startsClean of [true,false]) {
+    const {execFileSync}=require('node:child_process')
+    const f=fixture(t,opts=>{
+      if (opts.outputSchema.required.includes('resultText')) {
+        fs.writeFileSync(path.join(opts.cwd,'effect.shader'),'reviewed')
+        fs.writeFileSync(path.join(opts.cwd,'effect.shader.meta'),'generated')
+      }
+      return accepted('Готово',['effect.shader'])
+    })
+    const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+    git('init','-q','-b','fx')
+    git('config','user.name','Test')
+    git('config','user.email','test@example.invalid')
+    fs.writeFileSync(path.join(f.project,'effect.shader'),'base')
+    git('add','effect.shader')
+    git('commit','-qm','Initial')
+    if (!startsClean) {
+      fs.writeFileSync(path.join(f.project,'effect.shader'),'earlier work')
+      fs.writeFileSync(path.join(f.project,'other.txt'),'separate')
+      git('add','other.txt')
+    }
+    const card=f.card({kind:'fx',tags:['FX'],gitBranch:'fx'})
+    await f.scheduler.tick(); await f.scheduler.tick()
+    assert.equal(card.status,'Awaiting Approval',card.blocked)
+    const version=card.comments.findLast(c=>c.result)
+    const expected=startsClean?['effect.shader','effect.shader.meta']:['effect.shader']
+    assert.deepEqual(version.result.gitFiles.map(e=>e.file).sort(),expected)
+    assert.equal(!!version.result.gitFiles.find(e=>e.file==='effect.shader').mixed,!startsClean)
+    await f.scheduler.acceptResult(f.office,card,version.id)
+    assert.equal(card.status,'Done')
+    assert.deepEqual(git('diff-tree','--no-commit-id','--name-only','-r','HEAD').split('\n'),expected)
+    assert.equal(git('show','HEAD:effect.shader'),'reviewed')
+    assert.equal(git('diff','--cached','--name-only'),startsClean?'':'other.txt')
+  }
+})
+
+test('FX branch selection uses an existing linked checkout and reports a closed branch on resume',async t=>{
+  const Git=require('../src/project-git.cjs')
+  const {execFileSync}=require('node:child_process')
+  const f=fixture(t)
+  const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  git('init','-q','-b','main')
+  git('config','user.name','Test')
+  git('config','user.email','test@example.invalid')
+  git('commit','--allow-empty','-qm','Initial')
+  const linked=path.join(path.dirname(f.project),'artist')
+  git('worktree','add','-qb','feature/particles',linked)
+  const args={root:f.project,localRoot:f.store.localRoot,officeId:f.office.id,taskId:'artist',name:'feature/particles',useBranch:true}
+  assert.equal((await Git.cardWorktree(args)).folder,fs.realpathSync.native(linked))
+  assert.equal(git('branch','--show-current'),'main')
+  git('worktree','remove',linked)
+  await assert.rejects(Git.cardWorktree({...args,existing:true}),/больше не открыта/)
+  const fresh=await Git.cardWorktree(args)
+  assert.equal(await Git.current(fresh.folder),'feature/particles')
+  assert.equal(git('branch','--list','task/*'),'')
+})
+
+test('slash-separated gameplay terms and an issue URL leave the code card in its full branch checkout', async t=>{
+  const {execFileSync}=require('node:child_process')
+  const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  const f=fixture(t,async opts=>{
+    assert.equal(execFileSync('git',['branch','--show-current'],{cwd:opts.cwd,encoding:'utf8'}).trim(),'CK-1756-HydroBlast')
+    assert.deepEqual(JSON.parse(opts.prompt.split('\n\n').at(-1)).scopedPaths,[])
+    assert.equal(fs.readFileSync(path.join(opts.cwd,'Assets','Abilities.cs'),'utf8'),'// abilities')
+    return accepted()
+  })
+  git('init','-q','-b','main')
+  git('config','user.name','Test')
+  git('config','user.email','test@example.invalid')
+  fs.mkdirSync(path.join(f.project,'Assets'))
+  fs.writeFileSync(path.join(f.project,'Assets','Abilities.cs'),'// abilities')
+  git('add','Assets')
+  git('commit','-qm','Initial')
+  const card=f.card({kind:'code',tags:['Код'],gitBranch:'CK-1756-HydroBlast',gitCreate:true,
+    description:String.raw`Стек распадается на отдельные чашки\\тарелки. Игроки/ингредиенты/контейнеры отталкиваются.`,
+    refs:['https://example.org/browse/CK-1756']})
+  await f.scheduler.tick()
+  assert.equal(card.status,'Review / Testing',card.blocked)
+  await f.scheduler.tick()
+  assert.equal(card.status,'Awaiting Approval',card.blocked)
 })

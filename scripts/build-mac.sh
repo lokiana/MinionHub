@@ -10,7 +10,13 @@ case "$(uname -sm)" in
 esac
 electron=$(node -p "require('./package.json').devDependencies.electron")
 codex=0.172.0
-stage=$(mktemp -d)
+identity=${MINIONHUB_SIGN_IDENTITY:-$(git config --local --get minionhub.signingIdentity || true)}
+if [[ -z "$identity" ]]; then
+  echo 'Choose a signing identity from security find-identity -v -p codesigning and set git config --local minionhub.signingIdentity <SHA-1>. For a one-off ad hoc build set MINIONHUB_SIGN_IDENTITY=-.' >&2
+  exit 1
+fi
+mkdir -p "$root/dist"
+stage=$(mktemp -d "$root/dist/.build-mac.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/app" "$stage/codex"
 cp -R src package.json "$stage/app/"
@@ -32,10 +38,28 @@ npx --yes --package=@electron/packager@20.3.1 electron-packager "$stage/app" Min
   --platform=darwin --arch="$arch" --electron-version="$electron" \
   --app-bundle-id=local.minionhub.desktop --icon="$stage/office.icns" \
   --extra-resource="$stage/codex" --no-prune --no-asar \
-  --out="$root/dist" --overwrite "$@"
+  --out="$stage/out" "$@"
 
 name="MinionHub-darwin-$arch"
-app="$root/dist/$name/MinionHub.app"
-codesign --force --deep --sign - "$app"
+release="$stage/out/$name"
+app="$release/MinionHub.app"
+codesign --force --deep --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
-echo "$app"
+
+# Publish only the verified build, keeping the installed path stable even during replacement.
+python3 - "$release" "$root/dist/$name" <<'PYINSTALL'
+import ctypes
+import os
+import sys
+
+source, target = sys.argv[1:]
+if os.path.exists(target):
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename_swap = 2  # RENAME_SWAP on macOS
+    if libc.renamex_np(os.fsencode(source), os.fsencode(target), rename_swap):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+else:
+    os.rename(source, target)
+PYINSTALL
+echo "$root/dist/$name/MinionHub.app"
