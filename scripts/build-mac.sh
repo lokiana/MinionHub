@@ -14,6 +14,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/app" "$stage/codex"
 cp -R src package.json "$stage/app/"
+node scripts/build-computer-mac.cjs "$stage/app/src/computer-mac.node"
 sips -s format icns src/office.png --out "$stage/office.icns" >/dev/null
 
 archive=$(npm pack --silent --prefer-offline --pack-destination "$stage" "@openai/codex@$codex-darwin-$arch")

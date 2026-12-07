@@ -12,6 +12,8 @@ const { pathToFileURL } = require('node:url');
 const { Store, required, CLARIFICATION, materialCategories, isProtectedTag, agentInstructionLimit } = require('./store.cjs');
 const { resultVersions } = require('./results.cjs');
 const { Scheduler } = require('./scheduler.cjs');
+const { createComputerUse } = require('./computer-use.cjs');
+const macDesktop = process.platform === 'darwin' ? require('./computer-mac.cjs') : null;
 const { CodexBridge } = require('./codex.cjs');
 const { ChatAccounts, primaryId } = require('./chat-accounts.cjs');
 const { imageResponse, markupSource } = require('./media.cjs');
@@ -165,7 +167,7 @@ function addSpellingMenu(window) {
   });
 }
 function snapshot() {
-  return { version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, accounts: accounts.snapshot(), approvals: scheduler.approvals,
+  return { computerUseAvailable: !!macDesktop, version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, accounts: accounts.snapshot(), approvals: scheduler.approvals,
     participants: scheduler.participants, activeModelRuns: scheduler.activeModelRuns, skills: store.state.skills,
     offices: store.state.offices.map(office => ({ ...office, projectPath: store.project(office.id), accountReady: !!accounts.forOffice(office),
       removableTags: office.tags.filter(tag => !isProtectedTag(tag)),
@@ -275,6 +277,9 @@ async function pickAgentInstructions() {
 async function action(name, data = {}) {
   if (name === 'snapshot') return snapshot();
   if (quitting) throw new Error('Офис завершает работу.');
+  if (macDesktop && name === 'computer.status') return macDesktop.status();
+  if (macDesktop && name === 'computer.request') return macDesktop.request();
+  if (macDesktop && name === 'computer.settings') return macDesktop.settings(data.kind);
   if (name === 'image.stageDrop') {
     const ext = Object.hasOwn(imageExtensions, data.type) && imageExtensions[data.type];
     const bytes = Buffer.from(data.bytes);
@@ -656,6 +661,7 @@ async function action(name, data = {}) {
     }
     return fs.readFileSync(file, 'utf8');
   }
+  if (name === 'task.assignAdmin') return store.assignAdmin(office,task,data.agentId);
   if (name === 'task.delete') return scheduler.remove(office.id, task.id);
   if (name === 'task.move') {
     if (task.status === CLARIFICATION) throw new Error('Ответьте на все вопросы, чтобы продолжить работу.');
@@ -712,6 +718,7 @@ async function boot() {
   }});
   scheduler = new Scheduler({ store, getBridge:office => accounts.runner(office),
     getModels:office => accounts.forOffice(office)?.models || [], onChange: changed,
+    computerUse: macDesktop && createComputerUse(macDesktop),
     runtimeRoot: app.isPackaged ? portableRoot : undefined,
     referenceTools: (...args) => referenceEditor.agentTool(...args) });
   scheduler.recover();
@@ -841,7 +848,7 @@ async function boot() {
     }
     if (name === 'preview.ready') return acknowledgePreview();
     if (name === 'chat.ask' && detached && data?.officeId!==chatWindowState?.officeId) throw new Error('Выбран другой проект чата.');
-    try { return await action(name, data); } finally { if (!['snapshot', 'app.openExternal', 'task.copyComment', 'task.readResult', 'task.previewModel', 'task.matchResultFiles', 'task.markupSource', 'task.pickAttachments', 'task.attachmentPreview', 'office.materials', 'office.openMaterial', 'followUp.plan', 'refdi.embed', 'refdi.selectedImage', 'refdi.boards', 'refdi.home', 'refdi.create'].includes(name)) changed(); }
+    try { return await action(name, data); } finally { if (!['snapshot', 'computer.status', 'computer.request', 'computer.settings', 'app.openExternal', 'task.copyComment', 'task.readResult', 'task.previewModel', 'task.matchResultFiles', 'task.markupSource', 'task.pickAttachments', 'task.attachmentPreview', 'office.materials', 'office.openMaterial', 'followUp.plan', 'refdi.embed', 'refdi.selectedImage', 'refdi.boards', 'refdi.home', 'refdi.create'].includes(name)) changed(); }
   });
   win.once('ready-to-show', () => {
     if (process.argv.includes('--background')) win.showInactive();

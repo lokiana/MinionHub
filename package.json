@@ -6,6 +6,7 @@
   "description": "Локальный агентский офис для Windows",
   "main": "src/main.cjs",
   "scripts": {
+    "prestart": "node scripts/build-computer-mac.cjs",
     "start": "electron .",
     "test": "node --test tests/*.test.cjs",
     "build:win": "powershell -ExecutionPolicy Bypass -File scripts/build.ps1",

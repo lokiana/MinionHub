@@ -328,6 +328,7 @@ function showDialog(next) {
   dialogSignature='';
   renderDialog(true);
   if(!dialog.open) dialog.showModal();
+  if(['agent','agent-new'].includes(next.type)) void updateDesktopPermissions();
   const focusTarget = $(next.type==='task-new' && next.sourceTaskId?'[name="description"]':'input:not([type="checkbox"]),textarea,select',dialog);
   if(next.type!=='task' && focusTarget) RichText.visible(focusTarget).focus();
   if(next.type==='task') $('.task-header-actions [data-action="close"]',dialog)?.focus({preventScroll:true});
@@ -607,7 +608,7 @@ function taskExecutorName(task) {
   if(!task.assignedAgentId) return '';
   const executor=selectedOffice()?.agents.find(agent=>agent.id===task.assignedAgentId);
   if(!executor) return 'Исполнитель недоступен';
-  return executor.enabled===false || executor.role!=='worker' ? executor.name+' · недоступен' : executor.name;
+  return !TaskRequirements.canAssign(executor) ? executor.name+' · недоступен' : executor.name;
 }
 function taskCommentGroups(office,task) {
   const reviewers=new Set(office.agents.filter(agent=>agent.role==='reviewer').map(agent=>agent.id));
@@ -782,6 +783,7 @@ function renderAgents(o) {
     <span class="spread">${a.avatar?messageAvatar(a.avatar,roleIcons[a.role],'agent-card-avatar'):`<span class="role-icon">${icon(roleIcons[a.role])}</span>`}${pill(a.enabled===false?'Выключен':'Включён',a.enabled===false)}</span>
     <span class="subtle">${esc(roles[a.role]||a.role)}</span><h3>${esc(a.name)}</h3>
     <span class="subtle">${esc(a.model||'Модель по умолчанию')} · ${esc(a.effort||'Авто')}</span>
+    ${a.computerUse && state.computerUseAvailable?'<span class="subtle">Управление компьютером</span>':''}
     ${a.allowSubagents?`<span class="subtle">Субагенты · ${esc(a.subagentModel||'Модель не выбрана')}</span>`:''}
     ${tagsView(a.tags)}${skillNames.length?`<span class="agent-skills">${icon('book')}${esc(skillNames.join(' · '))}</span>`:''}</button>`;
   }).join('')}</div></section>`;
@@ -1135,7 +1137,7 @@ function taskForm(o,t) {
   mode.previousKind??=t?.contextOriginalKind||initialKind;
   const types=['image','3d','code','text','fx'].map(kind=>[kind,taskRoutingTag(kind)]);
   types.push(['context','Дополнить карточку']);
-  const executors=[['','Подобрать автоматически'],...o.agents.filter(agent=>agent.role==='worker' && agent.enabled!==false)
+  const executors=[['','Подобрать автоматически'],...o.agents.filter(TaskRequirements.canAssign)
     .map(agent=>[agent.id,agent.name])];
   if(mode.originalExecutorId && !executors.some(([id])=>id===mode.originalExecutorId)) {
     const saved=o.agents.find(agent=>agent.id===mode.originalExecutorId);
@@ -1178,8 +1180,8 @@ function taskForm(o,t) {
 }
 function updateTaskForm(form) {
   const executorId=form.elements.executorId.value;
-  const executor=selectedOffice()?.agents.find(agent=>agent.id===executorId && agent.role==='worker' && agent.enabled!==false);
-  const supported=executor?TaskRequirements.executorKinds(executor.tags||[]):[];
+  const executor=selectedOffice()?.agents.find(agent=>agent.id===executorId && TaskRequirements.canAssign(agent));
+  const supported=executor?TaskRequirements.assignedKinds(executor):[];
   const canUseContext=Boolean(mode.contextTarget||mode.taskChoices.some(card=>card.cardId));
   const allowed=supported.length?supported:[...Object.keys(kinds),...(canUseContext?['context']:[])];
   if(executorId && executorId===mode.originalExecutorId && !allowed.includes(mode.originalKind)) allowed.push(mode.originalKind);
@@ -1188,6 +1190,7 @@ function updateTaskForm(form) {
   if(!allowed.includes(form.elements.kind.value)) form.elements.kind.value=allowed[0];
   const hint=$('[data-executor-hint]',form);
   hint.textContent=executorId && !executor?'Исполнитель недоступен. Можно выбрать другого или вернуть автоматическое назначение.':
+    executor?.role==='admin'?'Админ может создавать связанные карточки по этому поручению.':
     executor && !supported.length?'У агента нет тега с типом работы. Выберите тип для этой карточки.':'';
   hint.hidden=!hint.textContent;
   const kind=form.elements.kind.value;
@@ -2070,7 +2073,10 @@ function taskDialog(o,t) {
     ${activityEntries.length?`<div class="task-activity-list">${activityEntries.map(entry=>activityEntry(entry)).join('')}</div>`:''}
     ${!team && !t.progress && !activityEntries.length?'<p class="subtle">Здесь появятся события по карточке.</p>':''}
   </section>`;
-  const controls=['Created',clarificationStage].includes(t.status)?button('Приложить файл','attach','clip','small'):
+  const adminActions=t.status===clarificationStage && !t.activeAgentId ? o.agents
+    .filter(a=>a.role==='admin' && a.enabled!==false && a.id!==t.assignedAgentId)
+    .map(a=>button(a.name==='Админ'?'Передать Админу':'Передать агенту «'+a.name+'»','assign-admin','user','small',{id:a.id})).join(''):'';
+  const controls=['Created',clarificationStage].includes(t.status)?button('Приложить файл','attach','clip','small')+adminActions:
     [approvalStage,'Done'].includes(t.status)?'':`${t.status===internalReviewStage && !t.activeAgentId && t.needsDecision?button('Продолжить работу','to-do','play','small primary'):''}${button('Вернуть в черновики','return','reload','small')}`;
   const latestVersion=versions.at(-1);
   const canRevise=canReviseResult(t) && !viewingOlderResult(t);
@@ -2154,6 +2160,16 @@ function agentForm(o,a) {
     ${selectField('writable','Доступ к файлам проекта',[['no','Только чтение'],['yes','Чтение и запись']],(a?.writable??true)?'yes':'no')}
     ${selectField('approvalMode','Выполнение команд',[['ask','Запрашивать разрешение'],['auto','Автоматически в разрешённой среде']],a?.approvalMode||'ask','approval-mode-help')}
     <p class="help" id="approval-mode-help">В автоматическом режиме агент запускает разрешённые команды и доступные тесты привязанного проекта Unity без подтверждения. Unity Editor выполняет тесты с правами текущего пользователя Windows.</p>
+    ${state.computerUseAvailable ? `<section data-computer-section ${role==='admin'?'hidden':''}>
+      ${checkField('computerUse','Разрешить управление компьютером (Computer Use)',a?.computerUse===true)}
+      <div data-computer-permissions ${a?.computerUse?'':'hidden'}>
+        <p class="help">Агент сможет видеть основной экран Mac и управлять мышью и клавиатурой при работе по карточке. В режиме «Запрашивать разрешение» первый вызов требует подтверждения в карточке.</p>
+        <p class="help" data-computer-status aria-live="polite"></p>
+        <div class="actions">
+          ${button('Запись экрана','computer-settings','','small',{kind:'screen'})}
+          ${button('Универсальный доступ','computer-settings','','small',{kind:'accessibility'})}
+        </div>
+      </div></section>` : ''}
     ${checkField('shared','Общий контекст — читать итоги и задавать вопросы коллегам',isolated?false:shared,isolated)}
     <p class="help" id="ctx-help">${contextHint(isolated)}</p>
     <div class="context-option">
@@ -2165,6 +2181,19 @@ function agentForm(o,a) {
     ${checkField('enabled','Агент включён',a?.enabled!==false)}
     ${a?`<div>${button('Удалить профиль','agent-remove','','small danger')}</div>`:''}
     `,submitButton('Сохранить'));
+}
+async function updateDesktopPermissions(request=false) {
+  const panel=$('[data-computer-permissions]',dialog);
+  const toggle=$('[name="computerUse"]',dialog);
+  if(!panel || !toggle) return;
+  panel.hidden=!toggle.checked;
+  if(panel.hidden) return;
+  const output=$('[data-computer-status]',panel);
+  try {
+    const status=await invoke(request?'computer.request':'computer.status');
+    output.textContent='Запись экрана — '+(status.screen?'разрешена':'требуется доступ')+' · Универсальный доступ — '+(status.accessibility?'разрешён':'требуется доступ');
+    for(const button of $$('[data-action="computer-settings"]',panel)) button.hidden=status[button.dataset.kind];
+  } catch(error) { output.textContent=shortError(error); }
 }
 async function invoke(action,payload={}) {
   return window.office.invoke(action,payload);
@@ -2671,6 +2700,10 @@ async function doAction(node) {
     RichText.visible($('[name="description"]',dialog)).focus();
     return;
   }
+  if(action==='computer-settings') {
+    await invoke('computer.settings',{kind:node.dataset.kind});
+    return;
+  }
   if(action==='account-view' && mode?.type==='account') {
     mode.accountId=id;
     mode.editProfileName=false;
@@ -2766,6 +2799,9 @@ async function doAction(node) {
         message((removeOffice?'Проект удалён.':'Карточка удалена.')+(result?.cleanupPending?' Очистка файлов продолжится при следующем запуске.':''));
       }
       else if(active.operation==='return') { await invoke('task.move',{...common,taskId:active.id,status:'Created'}); await refresh(); showDialog({type:'task',id:active.id}); }
+    } else if(action==='assign-admin') {
+      await invoke('task.assignAdmin',{...common,taskId:mode.id,agentId:id});
+      message('Карточка передана Админу и поставлена в очередь.');
     } else if(action==='to-do') {
       const session=mode;
       await invoke('task.move',{...common,taskId:session.id,status:'To Do'});
@@ -2892,7 +2928,8 @@ async function submitForm(form) {
       if(allowSubagents && (!subagentModel || (models.length && !models.some(m=>m.id===subagentModel)))) {
         throw new Error('Выберите доступную модель для субагентов.');
       }
-      const agent={name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),writable:str('writable')==='yes',approvalMode:str('approvalMode'),shared:data.has('shared'),enabled:data.has('enabled'),allowSubagents,subagentModel};
+      const agent={name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),writable:str('writable')==='yes',approvalMode:str('approvalMode'),
+        ...(state.computerUseAvailable && {computerUse:data.has('computerUse')}),shared:data.has('shared'),enabled:data.has('enabled'),allowSubagents,subagentModel};
       if(mode.id) agent.id=mode.id;
       if(mode.agentAvatar!==undefined) agent.avatar=mode.agentAvatar;
       const saved=await invoke('agent.save',{...common,agent});
@@ -3192,6 +3229,7 @@ dialog.addEventListener('scroll',event=>{
   if(event.target.matches?.('.chat-log') && document.hasFocus()) markDiscussionSeen();
 },true);
 window.addEventListener('focus',markDiscussionSeen);
+window.addEventListener('focus',()=>{ if(dialog.open) void updateDesktopPermissions(); });
 dialog.addEventListener('click',event=>{
   openFocusedTaskPicker(event);
   const form=$('[data-form="task"]',dialog);
@@ -3223,7 +3261,9 @@ dialog.addEventListener('change',event=>{
     $('[data-action="history-compare-confirm"]',dialog).disabled=selected.size!==2;
     return;
   }
-  if(event.target.name==='allowSubagents') {
+  if(event.target.name==='computerUse') {
+    void updateDesktopPermissions(event.target.checked);
+  } else if(event.target.name==='allowSubagents') {
     const enabled=event.target.checked;
     $('#subagent-settings',dialog).hidden=!enabled;
     const select=$('[name="subagentModel"]',dialog);
@@ -3231,6 +3271,10 @@ dialog.addEventListener('change',event=>{
     select.required=enabled;
     if(enabled) select.focus();
   } else if(event.target.form?.dataset.form==='task' && ['executorId','kind','param-format','param-background'].includes(event.target.name)) {
+    if(event.target.name==='executorId' && mode?.type==='task-new' && selectedOffice()?.agents.find(a=>a.id===event.target.value)?.role==='admin' && !mode.kindChosen) {
+      event.target.form.elements.kind.value='text';
+    }
+    if(event.target.name==='kind') mode.kindChosen=true;
     updateTaskForm(event.target.form);
   } else if(event.target.name==='model') {
     const sel=$('select[name="effort"]',dialog);
@@ -3238,6 +3282,8 @@ dialog.addEventListener('change',event=>{
   } else if(['role','tags'].includes(event.target.name) && $('[data-form="agent"]',dialog)) {
     const agent=selectedOffice()?.agents.find(a=>a.id===mode.id);
     const role=$('[name="role"]',dialog).value;
+    const desktop=$('[data-computer-section]',dialog);
+    if(desktop) desktop.hidden=role==='admin';
     const tags=$$('[name="tags"]:checked',dialog).map(box=>box.value);
     const isolated=requiresFreshContext(role,tags,agent?.forceFreshContext);
     const toggle=$('[name="shared"]',dialog);
