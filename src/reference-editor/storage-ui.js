@@ -126,9 +126,12 @@ if (nativeStorage) {
 if(nativeStorage){if(window.refdi.bootstrap.error)toast(window.refdi.bootstrap.error);else{persist();window.refdi.flushLibrary().catch(e=>toast(e.message));}}
 
 window.refdiRefreshLibrary=()=>{if(libraryRefreshTimer){clearTimeout(libraryRefreshTimer);refreshSharedLibrary();}};
-window.referenceSelection=()=>home ? null : {
-  projectId:data.active,
-  layers:selectedLayers().map(({id,type,name})=>({id,type,name}))
+window.referenceSelection=async()=>{
+  if(home) return null;
+  const layers=selectedLayers();
+  if(!layers.length) return {projectId:data.active,layers:[]};
+  const snapshot=layers.every(layer=>layer.type==='image')?null:await bridgePreview(current(),layers.map(layer=>layer.id),2048);
+  return {projectId:data.active,layers:layers.map(({id,type,name})=>({id,type,name})),snapshot};
 };
 const minionFit = document.createElement('button');
 minionFit.type = 'button';

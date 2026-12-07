@@ -21,7 +21,7 @@ function refdiView(office) {
 
 function renderReferences(office) {
   const pane = refdiView(office);
-  const targets = office.tasks.filter(task => ['Created', clarificationStage].includes(task.status));
+  const targets = office.tasks;
   return `<section class="refdi-pane" aria-label="Редактор досок проекта">
     ${pane.selection ? `<form class="refdi-attach" data-refdi-form="attach">
       <span class="refdi-attachment-name" title="${esc(pane.selection.name)}">${esc(pane.selection.name)}</span>
@@ -59,7 +59,7 @@ function syncRefdiHost() {
       }
       const width = Math.max(0, Math.floor(right-x));
       const height = Math.max(0, Math.floor(Math.min(innerHeight,rect.bottom)-y));
-      data = { officeId: office.id, canAttach: office.tasks.some(task => ['Created', clarificationStage].includes(task.status)), visible: !document.querySelector('dialog[open]') && width > 0 && height > 0,
+      data = { officeId: office.id, canAttach: true, visible: !document.querySelector('dialog[open]') && width > 0 && height > 0,
         bounds: { x, y, width, height } };
     }
     const signature = JSON.stringify([data, data.officeId && state.theme]);
@@ -113,8 +113,14 @@ async function refdiAction(action, node, office) {
     return;
   }
   if (action === 'home' || action === 'create') return invoke('refdi.' + action, common);
-  if (action === 'pick-layer') {
-    pane.selection = await invoke('refdi.selectedImage', common);
+  if (action === 'pick-layer' || action === 'new-card') {
+    const files=await invoke('refdi.stageSelection',common);
+    if(action==='new-card') {
+      showDialog({type:'task-new'});
+      addPickedFiles(files);
+      return;
+    }
+    pane.selection = {files,name:'Выделено файлов: '+files.length};
     render();
     $('[data-refdi-form="attach"] select',main)?.focus({preventScroll:true});
     return;
@@ -167,8 +173,7 @@ async function submitRefdi(form) {
   if (!pane.selection || submit.disabled) return;
   submit.disabled = true;
   try {
-    const { projectId,layerId } = pane.selection;
-    await invoke('refdi.attach',{officeId:office.id,projectId,layerId,taskId:form.elements.taskId.value});
+    await invoke('task.attach',{officeId:office.id,taskId:form.elements.taskId.value,droppedPaths:pane.selection.files.map(file=>file.path)});
     pane.selection = null;
     message('Референс приложен к карточке');
     await refresh();

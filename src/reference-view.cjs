@@ -65,8 +65,8 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
 
   const actions = {
     pickScreenColor: (_office, _args, sender) => require('./screen-color.cjs').pickScreenColor(window, sender),
-    requestAttach: (office, _args, sender) => {
-      if (current?.view.webContents === sender && requested?.visible && requested.canAttach) window.webContents.send('office:reference-attach', office.id)
+    requestAttach: (office, mode, sender) => {
+      if (current?.view.webContents === sender && requested?.visible) window.webContents.send('office:reference-attach', office.id, mode)
     },
     requestChat: (_office, _args, sender) => {
       if (current?.view.webContents === sender && requested?.visible) window.webContents.send('office:reference-chat')
@@ -230,13 +230,14 @@ function createReferenceView(window, library, officeFor, onError, getAvatar = ()
         if (!Number.isFinite(value) || value < 0 || value > 30000) throw new Error('Неверный размер редактора.')
         return [key, Math.round(value * zoom)]
       }))
+      if(target!==requested || window.isDestroyed()) return
       current.view.setBounds(bounds)
       current.view.setVisible(target.visible)
       const becameVisible = target.visible && !current.shown
       current.shown = Boolean(target.visible)
       if (becameVisible) {
         await run(current, 'if(!home)focusLayersOnBoard(null)')
-        if (window.isFocused()) current.view.webContents.focus()
+        if (target===requested && target.visible && window.isFocused()) current.view.webContents.focus()
       }
     })
   }

@@ -68,9 +68,9 @@ function renderTabs(){tabs.replaceChildren();
  if(!home){
    const actions=document.createElement('div');actions.className='boardTabActions';
    const attach=uiButton('Приложить выбранный референс к карточке','link',()=>window.refdi.requestAttach());
-   attach.className='attachReference';attach.append('К карточке');
+   attach.className='attachReference';attach.append('В существующую карточку');
    const image=uiButton('Добавить референс','image',()=>$('#addImage').click());image.className='addReference';image.append('Добавить референс');
-   actions.append(attach,image);tabs.append(actions);
+   const create=uiButton('Прикрепить выделенное к новой карточке','plus',()=>window.refdi.requestAttach('new'));create.append('В новую карточку');actions.append(create,attach,image);tabs.append(actions);
  }
 }
 function finishEditing(){if(editing){const el=board.querySelector('.note.editing');if(el===document.activeElement)el.blur();else el?.onblur?.();}}

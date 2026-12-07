@@ -42,6 +42,9 @@
     </dialog>
     <dialog id="image-viewer" aria-labelledby="image-title">
       <header class="image-topline"><h2 id="image-title"></h2><div class="actions">
+        <button class="btn small" data-image-export="download" type="button">Скачать</button>
+        <button class="btn small" data-image-export="board" type="button">На доску</button>
+        <button class="btn small" data-image-export="card" type="button">В новую карточку</button>
         <output id="image-position" aria-live="polite" hidden></output>
         <button class="btn small" id="image-fit" type="button" title="Вписать в окно" aria-label="Вписать в окно">Вписать</button>
         <button class="icon-btn" id="image-close" type="button" aria-label="Закрыть" title="Закрыть">

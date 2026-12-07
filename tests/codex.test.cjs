@@ -152,15 +152,15 @@ test('full access uses the host profile for native and approved commands', async
 const packagedCodex = process.env.MINION_HUB_TEST_CODEX ||
   path.join(__dirname, '../dist/MinionHub-win-x64/resources/codex/bin/codex.exe');
 
-test('automatic agents in other projects keep their native sandbox shell', async t => {
+test('Windows restricted agents route commands through the office shell', async t => {
   const mock = harness();
   t.after(() => mock.bridge.shutdown());
   const started = once(mock.events, 'turn/start');
   const run = mock.bridge.run({ ...input, approvalMode: 'auto' });
   const [{ threadId }] = await started;
   const options = mock.calls.find(c => c.method === 'thread/start').params;
-  assert.equal(options.config.features.shell_tool, true);
-  assert.ok(!options.dynamicTools?.some(t => t.name === 'office_command'));
+  assert.equal(options.config.features.shell_tool, process.platform!=='win32');
+  assert.equal(Boolean(options.dynamicTools?.some(t => t.name === 'office_command')),process.platform==='win32');
   finish(mock, threadId, []);
   await run;
 });
@@ -420,4 +420,67 @@ test('cancelling a parent interrupts each child and waits for cleanup', async t 
   assert.deepEqual(new Set(interrupted), new Set([root, ...ids]));
   assert.ok(ids.every(id => actors.some(p => p.threadId === id && p.status === 'cancelled')));
   assert.equal(mock.calls.filter(c => c.method === 'thread/unsubscribe').length, 4);
+});
+
+test('Windows restricted commands reject browser launches before spawning and retain ordinary reads', {skip:process.platform!=='win32'}, async t=>{
+  const mock=harness(); t.after(()=>mock.bridge.shutdown());
+  const started=once(mock.events,'turn/start');
+  const run=mock.bridge.run({...input,approvalMode:'auto'});
+  const [{threadId}]=await started;
+  let id=800;
+  for(const command of [
+    ['msedge.exe','--headless'],['chrome.exe','--headless'],
+    ['powershell.exe','-Command', "& 'C:/Program Files/Google/Chrome/Application/chrome.exe' --headless"],
+    ['powershell.exe','-Command', "$browser='C:/Tools/msedge.exe'; & $browser --headless"],
+    ['powershell.exe','-Command','Start-Process -FilePath chrome.exe -ArgumentList --headless']
+  ]) {
+    mock.send({id:++id,method:'item/tool/call',params:{threadId,tool:'office_command',arguments:{command}}});
+    const reply=(await mock.reply(id)).result;
+    assert.equal(reply.success,false);
+    assert.match(reply.contentItems[0].text,/office_render_image/);
+  }
+  assert.equal(mock.calls.filter(c=>c.method==='command/exec').length,0);
+  mock.send({id:++id,method:'item/tool/call',params:{threadId,tool:'office_command',arguments:{command:['powershell.exe','-Command','Get-Command msedge,chrome']}}});
+  assert.equal((await mock.reply(id)).result.success,true);
+  assert.equal(mock.calls.filter(c=>c.method==='command/exec').length,1);
+  finish(mock,threadId,[]);await run;
+})
+
+test('writable card can use the supplied SVG renderer without running a browser command',async t=>{
+  const mock=harness();t.after(()=>mock.bridge.shutdown());
+  mock.bridge.renderImage=async(cwd,args)=>{assert.equal(cwd,path.resolve(input.cwd));assert.equal(args.source,'input.svg');return {file:'result.png'}};
+  const started=once(mock.events,'turn/start');
+  const run=mock.bridge.run({...input,approvalMode:'auto'});
+  const [{threadId}]=await started;
+  assert.ok(mock.calls.find(c=>c.method==='thread/start').params.dynamicTools.some(t=>t.name==='office_render_image'));
+  mock.send({id:850,method:'item/tool/call',params:{threadId,tool:'office_render_image',arguments:{source:'input.svg',output:'result.png',width:128,height:128}}});
+  assert.equal((await mock.reply(850)).result.success,true);
+  assert.equal(mock.calls.filter(c=>c.method==='command/exec').length,0);
+  finish(mock,threadId,[]);await run;
+})
+
+test('video inspection uses the built-in frame extractor and rejects a WinRT thumbnail helper',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'minion-video-tool-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  fs.mkdirSync(path.join(root,'.review'));
+  fs.writeFileSync(path.join(root,'.review','Grab.exe'),'test placeholder');
+  fs.writeFileSync(path.join(root,'.review','Grab.cs'),'using Windows.Media.Editing; class Grab { void Run() { var x = new MediaComposition(); x.GetThumbnailAsync(); } }');
+  const mock=harness();t.after(()=>mock.bridge.shutdown());
+  mock.bridge.extractVideo=async(cwd,args)=>{
+    assert.equal(cwd,path.resolve(root));assert.equal(args.source,'clip.mp4');
+    return {duration:100,frames:[{time:2,file:path.join(root,'frames','02.png')}]};
+  };
+  const started=once(mock.events,'turn/start');
+  const run=mock.bridge.run({...input,cwd:root,approvalMode:'ask',onApproval:()=>true});
+  const [{threadId}]=await started;
+  const spec=mock.calls.find(c=>c.method==='thread/start').params;
+  assert.ok(spec.dynamicTools.some(tool=>tool.name==='office_extract_video_frames'));
+  mock.send({id:860,method:'item/tool/call',params:{threadId,tool:'office_command',
+    arguments:{command:['powershell.exe','-Command','& .review/Grab.exe clip.mp4']}}});
+  assert.equal((await mock.reply(860)).result.success,false);
+  assert.equal(mock.calls.filter(call=>call.method==='command/exec').length,0);
+  mock.send({id:861,method:'item/tool/call',params:{threadId,tool:'office_extract_video_frames',
+    arguments:{source:'clip.mp4',outputDirectory:'frames',times:[2]}}});
+  assert.equal((await mock.reply(861)).result.success,true);
+  finish(mock,threadId,[]);await run;
 });

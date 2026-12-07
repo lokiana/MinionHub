@@ -1882,3 +1882,58 @@ test('slash-separated gameplay terms and an issue URL leave the code card in its
   await f.scheduler.tick()
   assert.equal(card.status,'Awaiting Approval',card.blocked)
 })
+
+test('Admin discussion can copy a delivered file into current project instructions', async t => {
+  const f=fixture(t,opts=>{
+    assert.equal(opts.cwd,f.project)
+    assert.equal(opts.writable,true)
+    assert.equal(opts.fullAccess,true)
+    const brief=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    const source=brief.sourceFiles.find(file=>file.name==='Live2D.md')
+    assert.ok(source)
+    const target=path.join(opts.cwd,'Инструкции','Live2D.md')
+    fs.mkdirSync(path.dirname(target),{recursive:true})
+    fs.copyFileSync(source.path,target)
+    return {text:JSON.stringify({reply:'Файл добавлен.',drafts:[]})}
+  })
+  const task=f.card()
+  const source=path.join(f.project,'Live2D.md')
+  fs.writeFileSync(source,'Точная инструкция Live2D')
+  f.store.addOutput(f.office.id,task.id,source,'Live2D.md')
+  task.status='Awaiting Approval'
+  const admin=f.office.agents.find(agent=>agent.role==='admin')
+  Object.assign(admin,{writable:false,fullAccess:false})
+  f.store.sendComment(task,{text:'@Админ добавь этот файл в инструкции проекта',discuss:true})
+  await f.scheduler.tick()
+  assert.equal(fs.readFileSync(path.join(f.project,'Инструкции','Live2D.md'),'utf8'),'Точная инструкция Live2D')
+  assert.equal(task.status,'Awaiting Approval')
+})
+
+test('Admin understands a request to turn the delivered plan into image cards without a trigger phrase', async t=>{
+  const draft={title:'Концепт скамейки',description:'Создать отдельное изображение скамейки по плану.',
+    kind:'image',assignedAgentId:'',criteria:['Скамейка показана целиком.'],audience:'',textFormat:'',referenceUrls:[]};
+  const f=fixture(t,opts=>{
+    const input=JSON.parse(opts.prompt.split('\n\n').at(-1));
+    assert.ok(input.executors.some(executor=>executor.kinds.includes('image')));
+    assert.ok(input.documents.some(document=>document.name==='План.md' && document.text.includes('Скамейка')));
+    const direct=input.question.includes('Отправь это в качестве карточек');
+    return {text:JSON.stringify({reply:direct?'Задания подготовлены.':'Объясняю план.',createDrafts:direct,drafts:[draft],attachmentUrls:[]})};
+  });
+  const task=f.card();
+  const filename=path.join(f.project,'План.md');
+  fs.writeFileSync(filename,'Скамейка — отдельный концепт. Палитра зелёная.');
+  f.store.addOutput(f.office.id,task.id,filename,'План.md');
+  task.status='Awaiting Approval';
+  f.store.sendComment(task,{text:'@Админ Отправь это в качестве карточек генерацию картинок',discuss:true});
+  await f.scheduler.tick();
+  assert.equal(f.office.tasks.length,2);
+  const created=f.office.tasks.at(-1);
+  assert.equal(created.kind,'image');
+  assert.equal(created.title,draft.title);
+  assert.ok(created.attachments.some(file=>file.name==='План.md'));
+  assert.ok(created.relatedIds.includes(task.id));
+  assert.ok(task.comments.at(-1).text.includes(created.cardId));
+  f.store.sendComment(task,{text:'@Админ почему план предлагает скамейку?',discuss:true});
+  await f.scheduler.tick();
+  assert.equal(f.office.tasks.length,2);
+})

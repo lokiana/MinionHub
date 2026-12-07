@@ -65,6 +65,8 @@ svg { display: inline-block; width: 17px; height: 17px; flex: 0 0 auto; vertical
 .project-row { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 2px; margin: 3px 0; padding-right: 5px; border-radius: 8px }
 .project-row .navline { min-width: 0; min-height: 44px; margin: 0; padding-right: 3px; font-size: 14px }
 .project-row .office-icon { width: 26px; height: 26px; border-radius: 6px }
+.project-row .office-icon { position: relative }
+.project-has-updates .office-icon::after { content: ''; position: absolute; width: 8px; height: 8px; right: -3px; top: -4px; border-radius: 50%; background: #8fb2ff; box-shadow: 0 0 0 2px var(--sidebar-bg, #191e27) }
 :root[data-keyboard-focus] .project-row:has(.navline:focus-visible) { outline: 1px solid var(--focus-ring); outline-offset: -1px }
 :root[data-keyboard-focus] .project-row .navline:focus-visible { outline: none }
 .project-row .project-settings { width: 28px; height: 28px; opacity: 0 }
@@ -956,6 +958,10 @@ button.chat-attachment-thumb:hover, button.chat-file:hover { border-color: var(-
 .task-window .chat-composer-tools .attach-comment:not(:disabled):hover { color: var(--task-blue); background: var(--task-selection) }
 .chat-composer-tools .send-comment { display: flex; gap: 5px; justify-content: center; margin-inline-start: auto; width: auto; padding-inline: 9px; font-size: 11px; white-space: nowrap }
 .chat-composer-tools .send-comment svg { width: 13px; height: 13px }
+.chat-composer-tools .comment-revise-toggle { display: flex; gap: 4px; width: auto; margin-inline-start: auto; padding-inline: 7px; font-size: 11px; white-space: nowrap; color: var(--muted); background: transparent; border-color: transparent }
+.chat-composer-tools .comment-revise-toggle[aria-pressed="true"] { color: var(--task-blue); background: var(--task-selection) }
+.chat-composer-tools .comment-revise-toggle + .send-comment { margin-inline-start: 0 }
+.chat-composer-tools .comment-revise-toggle svg { width: 13px; height: 13px }
 .comment-form:not([data-revision-source]:not([data-revision-source=""])):not(:has(.chat-attachments-drafts)) .chat-composer:has(.rich-input[data-empty]) .send-comment:not(:hover) {
   color: var(--muted); background: var(--task-panel); border-color: var(--line)
 }

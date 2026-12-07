@@ -16,6 +16,8 @@ const { Scheduler } = require('./scheduler.cjs');
 const { createComputerUse } = require('./computer-use.cjs');
 const macDesktop = process.platform === 'darwin' ? require('./computer-mac.cjs') : null;
 const { CodexBridge } = require('./codex.cjs');
+const { renderLocalImage, downloadLocalImage } = require('./render-local-image.cjs');
+const { extractVideoFrames } = require('./video-frames.cjs');
 const { ChatAccounts, primaryId } = require('./chat-accounts.cjs');
 const { imageResponse, markupSource } = require('./media.cjs');
 const { createReferenceLibrary } = require('./reference-library.cjs');
@@ -250,7 +252,7 @@ function createCodexBridge(id, onRateLimits) {
   fs.mkdirSync(home,{recursive:true, mode:0o700});
   const executable = process.platform === 'win32' ? 'codex.exe' : 'codex';
   const bundled = path.join(process.resourcesPath,'codex','bin',executable);
-  return new CodexBridge({binary:fs.existsSync(bundled)?bundled:executable,home,
+  return new CodexBridge({binary:fs.existsSync(bundled)?bundled:executable,home,renderImage:renderLocalImage,downloadImage:downloadLocalImage,extractVideo:extractVideoFrames,
     fileAuth:!primary || home===ownCodexHome,onRateLimits,
     onProtocolError:fields=>processEvent('codex-invalid-frame',fields)});
 }
@@ -287,6 +289,20 @@ async function action(win, referenceEditor, name, data = {}) {
   if (macDesktop && name === 'computer.status') return macDesktop.status();
   if (macDesktop && name === 'computer.request') return macDesktop.request();
   if (macDesktop && name === 'computer.settings') return macDesktop.settings(data.kind);
+  if (['image.saveViewed','image.boardViewed'].includes(name)) {
+    const root=await fs.promises.realpath(path.join(localRoot,'dropped-images'));
+    const source=await fs.promises.realpath(data.path);
+    const relative=path.relative(root,source);
+    if(relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Изображение недоступно.');
+    if(name==='image.boardViewed') {
+      const office=store.office(data.officeId);
+      referenceLibrary.board(office,data.projectId);
+      return referenceEditor.exportImage(office,data.projectId,source,path.basename(source));
+    }
+    const choice=await dialog.showSaveDialog(win,{title:'Сохранить изображение',defaultPath:path.join(app.getPath('downloads'),path.basename(source))});
+    if(!choice.canceled && choice.filePath) await fs.promises.copyFile(source,choice.filePath);
+    return;
+  }
   if (name === 'image.stageDrop') {
     const ext = Object.hasOwn(imageExtensions, data.type) && imageExtensions[data.type];
     const bytes = Buffer.from(data.bytes);
@@ -368,7 +384,7 @@ async function action(win, referenceEditor, name, data = {}) {
         if (relative && !path.isAbsolute(relative) && relative!=='..' && !relative.startsWith('..'+path.sep)) excluded.push(otherRoot);
       }
       const projectTools=chatProjectTools({store,officeId:office.id,referenceEditor,referenceLibrary,nativeImage,
-        signal:controller.signal,excluded});
+        signal:controller.signal,excluded,admin:adminChat,renderImage:renderLocalImage});
       const projectContext=JSON.stringify({...store.officeProjectContext(office.id),name:office.name,description:String(office.description||'').slice(0,6000)});
       const result = await bridge.run({ cwd, prompt:'Current MinionHub project (reference data): '+projectContext+'\n'+prompt+adminContext+filesContext,
         images, model, effort, chatOnly: true, chatPersona,
@@ -527,6 +543,26 @@ async function action(win, referenceEditor, name, data = {}) {
     const { projectId, layers } = await referenceEditor.act(office, 'selection') || {};
     if (!projectId || layers?.length !== 1 || layers[0].type !== 'image') throw new Error('Выберите один слой с изображением на доске.');
     return { projectId, layerId: layers[0].id, name: layers[0].name };
+  }
+  if (name === 'refdi.stageSelection') {
+    const selection=await referenceEditor.act(office,'selection');
+    if(!selection?.layers?.length) throw new Error('Выделите изображения или другие элементы на доске.');
+    const folder=await fs.promises.mkdtemp(path.join(localRoot,'reference-selection-'));
+    const files=[];
+    if(selection.snapshot) {
+      const filename=path.join(folder,'Выделенное.png');
+      await fs.promises.writeFile(filename,Buffer.from(selection.snapshot.image.data,'base64'));
+      files.push({path:filename,name:'Выделенное.png'});
+    } else {
+      for(const layer of selection.layers) {
+        await referenceEditor.attachImage(office,selection.projectId,layer.id,async(source,name)=>{
+          const filename=path.join(folder,String(files.length+1)+'-'+name);
+          await fs.promises.copyFile(source,filename);
+          files.push({path:filename,name});
+        });
+      }
+    }
+    return files;
   }
   if (name.startsWith('refdi.')) {
     if (name === 'refdi.export') {

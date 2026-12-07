@@ -5,7 +5,27 @@ const sidebar = $('#sidebar');
 const main = $('#main');
 const dialog = $('#dialog');
 const imageViewer = $('#image-viewer');
-const imageReader = createImageViewer(imageViewer);
+const imageReader = createImageViewer(imageViewer,exportViewedImage);
+async function exportViewedImage(action,blob,name) {
+  const targetOffice=officeId;
+  const staged=await invoke('image.stageDrop',{name:name.replace(/\.[^.]+$/,'')+'.png',type:blob.type,bytes:await blob.arrayBuffer()});
+  if(action==='download') {
+    await invoke('image.saveViewed',{...staged,officeId:targetOffice});
+  } else if(action==='board') {
+    const {active,boards}=await invoke('refdi.boards',{officeId:targetOffice});
+    if(!boards.length) throw new Error('Сначала создайте доску на вкладке «Референсы».');
+    const projectId=boards.length===1?boards[0].id:await pickReferenceBoard(boards,active);
+    if(!projectId) return;
+    await invoke('image.boardViewed',{...staged,officeId:targetOffice,projectId});
+    message('Изображение добавлено на доску');
+  } else {
+    imageViewer.close();
+    showDialog({type:'task-new'});
+    mode.pickedFiles.push(staged);
+    renderPickedFiles();
+    saveTaskDraft();
+  }
+}
 const markupDrafts = new Map();
 const fileDrafts = new Map();
 const discussionKey = taskId => JSON.stringify([officeId,taskId]);
@@ -545,10 +565,16 @@ function renderProjects() {
   const list=$('#project-list',sidebar);
   const query=sidebarCollapsed?'':$('#project-search',sidebar).value.trim().toLocaleLowerCase('ru');
   const projects=state.offices.filter(o=>o.name.toLocaleLowerCase('ru').includes(query));
-  const html=projects.map(o=>`<div class="project-row">
-      <button type="button" class="navline" ${attrs({action:'office',id:o.id})} title="${esc(o.name)}" aria-label="${esc(o.name)}">${officeIcon(o)}<span>${esc(o.name)}</span></button>
+  const html=projects.map(o=>{
+    const pending=o.tasks.some(task=>unreadDiscussion(task,taskCommentGroups(o,task).discussion,o.id)
+      .some(comment=>Date.parse(comment.time)>projectNotificationsSince &&
+        (comment.text?.trim() || comment.questions?.length || comment.attachmentIds?.length || comment.markupIds?.length)));
+    const label=o.name+(pending?' · Есть новые сообщения, вопрос или результат':'');
+    return `<div class="project-row${pending?' project-has-updates':''}">
+      <button type="button" class="navline" ${attrs({action:'office',id:o.id})} title="${esc(label)}" aria-label="${esc(label)}">${officeIcon(o)}<span>${esc(o.name)}</span></button>
       ${iconButton(`${names.settings} «${o.name}»`,'office-settings','settings','side-icon project-settings',{id:o.id})}
-    </div>`).join('') || (query?'<p class="project-empty" role="status">Проекты не найдены</p>':'');
+    </div>`;
+  }).join('') || (query?'<p class="project-empty" role="status">Проекты не найдены</p>':'');
   if(list.dataset.signature!==html) {
     const active=document.activeElement;
     const focused=list.contains(active) && active.matches(':focus-visible')?active.dataset:null;
@@ -751,21 +777,43 @@ function activityEntry(entry,chat=false) {
     <span>${esc([entry.label,...(chat?entry.details:[])].join(' · '))}</span>${!chat && entry.details.length?`<small>${esc(entry.details.join(' · '))}</small>`:''}</div>`;
 }
 const readDiscussionStorage='minion-hub.read-discussions';
+const projectNotificationStartKey='minion-hub.project-notifications-since';
+let projectNotificationsSince=Date.now();
+try {
+  const saved=Number(localStorage.getItem(projectNotificationStartKey));
+  if(saved>0) projectNotificationsSince=saved;
+  else localStorage.setItem(projectNotificationStartKey,String(projectNotificationsSince));
+} catch {}
+const seenProjectResultsStorage='minion-hub.seen-project-results';
+let seenProjectResults=new Map();
+try { seenProjectResults=new Map(JSON.parse(localStorage.getItem(seenProjectResultsStorage)||'[]')); } catch {}
 const unreadCountFormat=new Intl.PluralRules('ru');
 let readDiscussions=new Map();
 try { readDiscussions=new Map(JSON.parse(localStorage.getItem(readDiscussionStorage)||'[]')); } catch {}
 window.addEventListener('storage',event=>{
   if(event.key===taskDraftStorage) taskDrafts=new Map(JSON.parse(event.newValue||'[]'));
   if(event.key===readDiscussionStorage) readDiscussions=new Map(JSON.parse(event.newValue||'[]'));
+  if(event.key===seenProjectResultsStorage) seenProjectResults=new Map(JSON.parse(event.newValue||'[]'));
+  if([readDiscussionStorage,seenProjectResultsStorage].includes(event.key)) renderProjects();
 });
-function unreadDiscussion(task,comments) {
+function unreadDiscussion(task,comments,projectId=officeId) {
   const incoming=comments.filter(comment=>comment.author!=='Вы');
-  const lastRead=readDiscussions.get(discussionKey(task.id));
+  const lastRead=readDiscussions.get(JSON.stringify([projectId,task.id]));
   return incoming.slice(incoming.findIndex(comment=>comment.id===lastRead)+1);
 }
 function markDiscussionSeen() {
   if(mode?.type!=='task' || !dialog.open) return;
   const task=taskBy(mode.id);
+  if(task && ['Awaiting Approval','Done'].includes(task.status) && task.versions?.length &&
+      (!mode.taskTab || mode.taskTab==='result')) {
+    const key=JSON.stringify([officeId,task.id]), version=task.versions.at(-1).id;
+    if(seenProjectResults.get(key)!==version) {
+      try { seenProjectResults=new Map(JSON.parse(localStorage.getItem(seenProjectResultsStorage)||'[]')); } catch {}
+      seenProjectResults.set(key,version);
+      try { localStorage.setItem(seenProjectResultsStorage,JSON.stringify([...seenProjectResults])); } catch {}
+      renderProjects();
+    }
+  }
   const chat=$('.chat-log',dialog);
   if(!task || !chat || chat.scrollHeight-chat.clientHeight-chat.scrollTop>40) return;
   const last=unreadDiscussion(task,taskCommentGroups(selectedOffice(),task).discussion).at(-1);
@@ -775,6 +823,7 @@ function markDiscussionSeen() {
   readDiscussions.delete(key);
   readDiscussions.set(key,last.id);
   try { localStorage.setItem(readDiscussionStorage,JSON.stringify([...readDiscussions].slice(-1000))); } catch {}
+  renderProjects();
   requestAnimationFrame(render);
 }
 function renderCard(office,t) {
@@ -1141,7 +1190,45 @@ function renderDialog(force=false,background=false) {
   dialog.className={task:'task-window','task-new':'task-form-window','task-edit':'task-form-window','tag-color':'tag-color-window',account:'account-window'}[mode.type]||'';
   dialog.classList.toggle('quick-chat-confirm',mode.operation==='quick-chat-delete');
   CSS.highlights?.delete('chat-recipient');
-  dialog.innerHTML=text;
+  let preservedComment=false;
+  if(!force && mode.type==='task' && oldComment) {
+    const replacement=document.createElement('div');
+    replacement.innerHTML=text;
+    const oldForm=oldComment.form;
+    const newForm=$('#task-comment-form',replacement);
+    if(newForm && commentContext(oldForm)===commentContext(newForm) &&
+        oldForm.dataset.revisionSource===newForm.dataset.revisionSource) {
+      // Keep the live editor and its ancestors mounted so selection and IME
+      // composition survive asynchronous result and discussion updates.
+      for(const selector of ['.task-card-head','.task-left','.chat-head','.chat-log']) {
+        const previous=$(selector,dialog),next=$(selector,replacement);
+        if(previous && next && previous.outerHTML!==next.outerHTML) previous.replaceWith(next);
+      }
+      const editor=$('.format-editor',oldForm);
+      const newEditor=$('.format-editor',newForm);
+      if(editor && newEditor) {
+        for(const child of [...oldForm.children]) if(child!==editor) child.remove();
+        let before=true;
+        for(const child of [...newForm.children]) {
+          if(child===newEditor) { before=false; continue; }
+          if(before) oldForm.insertBefore(child,editor);
+          else oldForm.append(child);
+        }
+        const tools=$('.chat-composer-tools',editor);
+        const newTools=$('.chat-composer-tools',newEditor);
+        if(tools && newTools) tools.replaceWith(newTools);
+        const nextInput=$('[name="comment"]',newEditor);
+        oldComment.disabled=nextInput.disabled;
+        oldComment.placeholder=nextInput.placeholder;
+        const surface=RichText.visible(oldComment);
+        if(surface.contentEditable!==String(!oldComment.disabled)) surface.contentEditable=String(!oldComment.disabled);
+        surface.dataset.placeholder=nextInput.placeholder;
+        surface.setAttribute('aria-label',nextInput.getAttribute('aria-label'));
+        preservedComment=true;
+      }
+    }
+  }
+  if(!preservedComment) dialog.innerHTML=text;
   RichText.mount(dialog);
   const newModel=$('[data-model]',dialog);
   if(oldModel) {
@@ -1173,7 +1260,7 @@ function renderDialog(force=false,background=false) {
     const context=commentContext(current.form);
     current.value=readCommentDrafts(commentStorageKey(mode.officeId,mode.id)).texts[context]||'';
     updateAnswerOptions(current);
-    if(!force && focused && !current.disabled) {
+    if(!force && focused && !current.disabled && !preservedComment) {
       RichText.visible(current).focus({preventScroll:true});
       if(oldComment && context===commentContext(oldComment.form)) RichText.restoreSelection(current,selection);
     }
@@ -1907,10 +1994,10 @@ function loadTaskResult() {
   for(let i=0;i<pairs.length;i+=120) requests.push(invoke('task.matchResultFiles',{officeId,taskId:t.id,pairs:pairs.slice(i,i+120)}));
   Promise.all(requests).then(result=>{
     session.imageMatches.set(version.id,result.flat());
-    if(mode===session && dialog.open) renderDialog();
+    if(mode===session && dialog.open) renderDialog(false,true);
   }).catch(()=>{
     session.imageMatches.set(version.id,pairs.map(()=>null));
-    if(mode===session && dialog.open) renderDialog();
+    if(mode===session && dialog.open) renderDialog(false,true);
   });
 }
 function taskQuestions(task) {
@@ -2044,7 +2131,7 @@ function taskDiscussion(office,task,comments,activity) {
   }).join('');
   const chatActions={
     attach:`<button type="button" class="btn attach-comment" data-action="chat-pick-files" aria-label="Прикрепить файлы" title="Прикрепить файлы" ${disabled?'disabled':''}>${icon('clip')}</button>`,
-    send:`<button type="submit" class="btn primary send-comment" ${disabled?'disabled':''}>${esc(sendLabel)}${icon('send')}</button>`
+    send:`${canRevise && !reply? `<button type="button" class="btn comment-revise-toggle" data-action="chat-revise-send" title="Отправить правки и поставить в очередь">${icon('reply')}На доработку</button>`:''}<button type="submit" class="btn primary send-comment" ${disabled?'disabled':''}>${esc(sendLabel)}${icon('send')}</button>`
   };
   return `<section class="task-discussion" aria-labelledby="chat-heading">
     <header class="chat-head"><h3 class="section-h" id="chat-heading">Обсуждение</h3>${task.clarificationCheck?'<span class="subtle">Агент проверяет ответы</span>':!current && task.pendingFeedback?'<span class="subtle">Правка в очереди</span>':''}</header>
@@ -2563,12 +2650,37 @@ async function doAction(node) {
     message('Сообщение скопировано');
     return;
   }
+  if(action==='chat-revise-send' && mode?.type==='task' && !inFlight) {
+    const input=$('[name="comment"]',dialog);
+    if(!input.value.trim() && !taskFiles(mode.id)?.size && !taskMarkup(mode.id)?.size) {
+      const warning=$('.comment-input-error',input.form);
+      warning.hidden=false;
+      RichText.visible(input)?.focus({preventScroll:true});
+      return;
+    }
+    if(!mode.reviseDiscussion) await doAction({dataset:{action:'chat-revise'}});
+    await submitForm($('#task-comment-form',dialog));
+    return;
+  }
   if(action==='chat-revise' && mode?.type==='task' && canReviseResult(taskBy(mode.id))) {
     if(mode.replyToId) selectDiscussionReply('');
+    const input=$('[name="comment"]',dialog);
+    saveCommentDraft();
+    const storageKey=commentStorageKey(mode.officeId,mode.id);
+    const drafts=readCommentDrafts(storageKey);
+    const oldContext=commentContext(input.form);
     mode.reviseDiscussion=!mode.reviseDiscussion;
     const task=taskBy(mode.id);
+    input.form.dataset.revision=mode.reviseDiscussion?'yes':'';
+    input.form.dataset.revisionVersion=mode.reviseDiscussion?task.versions.at(-1).id:'';
+    const newContext=commentContext(input.form);
+    const saved=drafts.texts[newContext]||'';
+    if(input.value && saved && saved!==input.value) input.value+='\n\n'+saved;
+    else if(!input.value) input.value=saved;
+    delete drafts.texts[oldContext];
+    writeCommentDrafts(storageKey,drafts);
     const deliveryIndex=task.comments.findIndex(comment=>comment.id===task.versions.at(-1)?.commentId);
-    mode.reviseSourceId=mode.reviseDiscussion && deliveryIndex>=0 ?
+    mode.reviseSourceId=mode.reviseDiscussion && !input.value.trim() && deliveryIndex>=0 ?
       task.comments.slice(deliveryIndex+1).findLast(comment=>comment.author==='Вы' && !comment.questionId &&
         comment.text!=='Отправлено в To Do.' && (comment.text || comment.markupIds?.length || comment.attachmentIds?.length))?.id : undefined;
     renderDialog();
@@ -3371,10 +3483,10 @@ window.addEventListener('scroll',syncRefdiHost,true);
 window.office.onReferenceChat?.(()=>{
   if(view==='references') handleQuickChat({dataset:{action:'quick-chat-floating'}}).catch(error=>message(shortError(error),true));
 });
-window.office.onReferenceAttach?.(officeId => {
+window.office.onReferenceAttach?.((officeId,mode) => {
   const office = selectedOffice();
   if (view === 'references' && office?.id === officeId) {
-    refdiAction('pick-layer', null, office).catch(error => message(shortError(error)));
+    refdiAction(mode==='new'?'new-card':'pick-layer', null, office).catch(error => message(shortError(error)));
   }
 });
 window.office.onRefdiDetached?.(notifyDetachedRefdi);

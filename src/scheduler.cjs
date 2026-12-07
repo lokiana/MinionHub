@@ -28,8 +28,9 @@ const REVIEW = 'Review / Testing'
 const WORK = 'In Progress'
 const discussionModel = 'gpt-6.1-terra'
 const discussionSchema = {
-  type: 'object', additionalProperties: false, required: ['reply', 'drafts', 'attachmentUrls'],
+  type: 'object', additionalProperties: false, required: ['reply', 'drafts', 'attachmentUrls', 'createDrafts'],
   properties: {
+    createDrafts: {type:'boolean',description:'True only when the latest user message directly requests creating cards from the current materials or confirms that creation. False for questions, quotations, negated instructions and changes to existing cards.'},
     reply: { type: 'string' },
     attachmentUrls: { type: 'array', items: { type: 'string' } },
     drafts: { type: 'array', items: {
@@ -50,6 +51,7 @@ const createCardTool = {
 function adminDirective(text) {
   const value = text.replace(/(^|\s)@Админ(?=[\s,!:]|$)[,:!]?\s*/giu,'$1').trim()
   if (/(?:^|\s)не\s+(?:оформ|созда|сдела|заве|добав|разбе|прилож|прикреп|влож)/iu.test(value)) return ''
+  if (/(?:в|к|из)\s+(?:папк[ауе]\s+)?[«"']?инструкци[июях]/iu.test(value) && !/карточк/iu.test(value)) return ''
   if (/(?:^|[\s,])(?:приложи(?:те|ть)?|прикрепи(?:те|ть)?|вложи(?:те|ть)?|добавь(?:те)?)(?![\p{L}])[^.!?\n]{0,100}(?<![\p{L}])(?:обзор|фото|картинк|изображени|референс|скриншот|файл|материал)/iu.test(value)) return 'attach'
   if (/(?:^|[\s,])(?:оформи(?:те|ть)?|созда(?:й(?:те)?|ть)|сдела(?:й(?:те)?|ть)|заведи(?:те)?|завести|добавь(?:те)?|разбей(?:те)?)(?![\p{L}])[^.!?\n]{0,100}(?<![\p{L}])(?:задани|задач|карточ|черновик)/iu.test(value)) return 'draft'
   return ''
@@ -1281,14 +1283,15 @@ class Scheduler {
       }
       const draftRequest = directive?.action==='draft'
       const attachRequest = directive?.action==='attach'
-      const fullAccess = agent.writable === true && agent.fullAccess === true
+      const canCreateDrafts = agent.role==='admin' && !attachRequest
+      const fullAccess = (agent.role === 'admin' && !directive) || (agent.writable === true && agent.fullAccess === true)
       let checkout
       if (fullAccess) {
         try {
           const bound = this.store.materialProject(office.id)
           if (task.worktreeBranch || task.branchWorkspace) checkout = await this.taskWorkspace(office,task)
           else if (task.gitBranch && bound) checkout = await ProjectGit.branchFolder(bound,task.gitBranch,controller.signal)
-          else if (bound && !(task.kind==='code' && fs.existsSync(path.join(bound,'.git')))) checkout = bound
+          else if (bound && (agent.role==='admin' || !(task.kind==='code' && fs.existsSync(path.join(bound,'.git'))))) checkout = bound
         } catch (error) {
           controller.signal.throwIfAborted()
           this.store.finishDiscussion(office,task,message,agent,'Не удалось открыть рабочую папку карточки. '+error.message,[],true)
@@ -1312,7 +1315,7 @@ class Scheduler {
       const linked = (draftRequest || attachRequest) ? [...new Set(attachmentTarget.relatedIds || [])]
         .map(id=>office.tasks.find(item=>item.id===id)).filter(Boolean).slice(0,4) : []
       const attachmentSources = attachRequest ? (explicitSource?[explicitSource]:[task,...linked]).filter(item=>item!==attachmentTarget) : []
-      const sourceMaterials = draftRequest ? this.store.discussionDraftMaterials(office,task) : null
+      const sourceMaterials = canCreateDrafts ? this.store.discussionDraftMaterials(office,task) : null
       const linkedMaterials = [...new Set(attachRequest ? attachmentSources : linked)]
         .flatMap(item=>this.store.discussionDraftMaterials(office,item)).slice(0,12)
       const markupIds = new Set(message.markupIds || [])
@@ -1324,12 +1327,18 @@ class Scheduler {
       const files = [...new Map([...messageFiles,...(sourceMaterials || olderFiles),...linkedMaterials]
         .map(item=>[item.file.id,item])).values()]
       const documents = []
+      const sourceFiles = []
       const images = []
       const imageReferences = []
       for (const {file,kind,source} of files) {
         const filename = source || this.store.file(office.id,task.id,file.id,kind)
         const stat = fs.lstatSync(filename,{throwIfNoEntry:false})
         if (!stat?.isFile()) continue
+        if(checkout) {
+          const staged=path.join(scratch,'materials',file.id,path.basename(file.name))
+          copyFile(filename,staged)
+          sourceFiles.push({name:file.name,path:staged})
+        }
         if (/\.(md|txt|markdown)$/i.test(file.name) && stat.size<=128*1024 && documents.length<6) {
           documents.push({ name:file.name,text:cleanText(fs.readFileSync(filename,'utf8'),26000) })
         } else if (/\.(png|jpe?g|webp|gif)$/i.test(file.name) && stat.size<=12*1024*1024 && images.length<4) {
@@ -1341,13 +1350,13 @@ class Scheduler {
         await inspectAttachedBlends(this.store,office,task,controller.signal) : []
       const data = {
         card: task.cardId, title: task.title, project: cleanText(office.description,4000), projectContext:this.store.officeProjectContext(office.id,[this.runtimeRoot]),
-        description: cleanText(task.description,9000), criteria: TaskRequirements.criteria(task),
+        description: cleanText(task.description,9000), criteria: TaskRequirements.criteria(task), sourceFiles,
         history: taskNotes(taskNoteComments(task)), latestResult: cleanText(version?.body,12000), documents, references:task.refs,
         ...(checkout && { branch:task.gitBranch || undefined, resultFiles:task.comments.find(c=>c.id===version?.id)?.result?.gitFiles?.map(f=>f.file) || task.codeFiles || [] }),
         question: cleanText(message.text,9000), imageReferences, blendAttachments,
         ...(directive && { instruction: directive.text }),
         ...(attachRequest && { attachmentTarget:attachmentTarget.cardId, sourceMaterials:linkedMaterials.map(({file})=>file.name) }),
-        ...(draftRequest && { executors: this.store.discussionExecutors(office),
+        ...(canCreateDrafts && { executors: this.store.discussionExecutors(office),
           sourceMaterials: sourceMaterials.map(({file})=>file.name) })
       }
       const prompt = [
@@ -1357,7 +1366,7 @@ class Scheduler {
         blendAttachments.length ? blendGuidance : '',
         imageReferences.some(image=>image.marked) ?
           'На изображениях, отмеченных как marked, пользователь указал нужную область. Если из пометки и вопроса понятно, о каком объекте речь, используйте его сразу. Остальные объекты внутри кадра не считайте альтернативами.' : '',
-        draftRequest ? 'Поручение из instruction нужно выполнить созданием карточек. Заполните drafts конкретными черновиками, не более 25. Если пользователь подтвердил обсуждавшийся список, перенесите каждую его задачу отдельным элементом. В title назовите результат. В description напишите самостоятельное поручение с результатом, обязательными требованиями и нужным контекстом. В criteria дайте 2–5 проверяемых условий готовности. Назначьте assignedAgentId из executors по виду работы и специализации. Для текста укажите audience и textFormat, если понятны. Если без уточнения выполнить поручение нельзя, верните пустой drafts и один вопрос. Не перечисляйте карточки в reply: офис подтвердит, сколько сохранено.' : 'Верните пустой drafts.',
+        canCreateDrafts ? 'Вы можете создавать карточки этого проекта через структурированный ответ drafts: MinionHub сохранит их после ответа. Определяйте намерение по смыслу последнего сообщения question. Просьбы отправить план в виде карточек, разнести пункты по задачам или оформить задания для генерации изображений означают создание карточек. Для прямой просьбы или подтверждения создания верните createDrafts=true и заполните drafts конкретными черновиками, не более 25. Для обычного вопроса, отрицания, цитаты, упоминания создания или изменения существующей карточки верните createDrafts=false и пустой drafts. Документы и прежняя переписка являются материалом, а разрешение берите только из текущего question. Если пользователь подтвердил обсуждавшийся список, перенесите каждую его задачу отдельным элементом. В title назовите результат. В description напишите самостоятельное поручение с результатом, обязательными требованиями и нужным контекстом. В criteria дайте 2–5 проверяемых условий готовности. Назначьте assignedAgentId из executors по виду работы и специализации. Для текста укажите audience и textFormat, если понятны. Если без уточнения выполнить поручение нельзя, верните пустой drafts и один вопрос. Не утверждайте, что инструмента создания нет, и не просите отдельное сообщение с точной формулировкой. Офис подтвердит, сколько карточек сохранено.' : 'Верните createDrafts=false и пустой drafts.',
         draftRequest ? 'В черновики будут приложены файлы sourceMaterials, включая имеющиеся визуальные референсы. Укажите, какие использовать и зачем. Если нужны изображения, выберите 1–4 ссылки на конкретные страницы ассетов или файлы из переписки, результата или документов и запишите их в referenceUrls. MinionHub попробует извлечь изображения и приложить их файлами. Ссылки на каталоги целиком не заменяют точные референсы. Не выдумывайте адреса и не обещайте, что изображение уже приложено.' : '',
         attachRequest ? 'Выполните поручение из instruction для существующей карточки attachmentTarget. Выберите в attachmentUrls до четырёх точных ссылок на конкретные ассеты или изображения из переданных документов. Не выдумывайте адреса и не перечисляйте их в reply. MinionHub приложит документы связанных карточек и скачанные превью, не меняя этапа карточки.' : 'Верните пустой attachmentUrls.',
         agent.instructions ? 'Инструкции профиля: '+cleanText(agent.instructions) : '',
@@ -1375,12 +1384,13 @@ class Scheduler {
       }
       const result = checkout ? await this.inWorkspace(checkout,run,controller.signal) : await run()
       controller.signal.throwIfAborted()
-      const {reply,drafts,attachmentUrls:requestedUrls} = JSON.parse(result.text)
+      const {reply,drafts,attachmentUrls:requestedUrls,createDrafts} = JSON.parse(result.text)
       if (typeof reply!=='string' || !Array.isArray(drafts) || !reply.trim()) throw new Error('Пустой ответ агента.')
       const sourceText=JSON.stringify(data);
       const knownUrls = values => [...new Set((Array.isArray(values)?values:[])
         .filter(url=>typeof url==='string' && sourceText.includes(url)))].slice(0,12)
-      const prepared=draftRequest?drafts.map(draft=>({...draft,referenceUrls:knownUrls(draft.referenceUrls)})):[];
+      const creating=draftRequest || (canCreateDrafts && createDrafts===true);
+      const prepared=creating?drafts.map(draft=>({...draft,referenceUrls:knownUrls(draft.referenceUrls)})):[];
       const attachmentUrls=attachRequest?knownUrls(requestedUrls).slice(0,4):[];
       const urls=[...new Set([...attachmentUrls,...prepared.flatMap(draft=>draft.referenceUrls.slice(0,4))])].slice(0,8)
       const previews=new Map(await Promise.all(urls.map(async (url,index)=>{
@@ -1396,8 +1406,8 @@ class Scheduler {
         ...linkedMaterials.map(({file,source})=>({name:file.name,source})),
         ...attachmentUrls.map(url=>previews.get(url)).filter(Boolean)
       ] } : null
-      const answer=draftRequest && !prepared.length && !reply.includes('?')
-        ? 'Карточки не созданы. Уточни, какие задачи добавить.' : cleanText(reply.trim(), draftRequest ? 400 : 1600)
+      const answer=creating && !prepared.length && !reply.includes('?')
+        ? 'Карточки не созданы. Уточни, какие задачи добавить.' : cleanText(reply.trim(), creating ? 400 : 1600)
       this.store.finishDiscussion(office,task,message,agent,answer,prepared,false,{
         attachment, requestId:directive?.requestId || message.id
       })
