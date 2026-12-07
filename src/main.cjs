@@ -12,7 +12,8 @@ const { pathToFileURL } = require('node:url');
 const { Store, required, CLARIFICATION, materialCategories, isProtectedTag, agentInstructionLimit } = require('./store.cjs');
 const { resultVersions } = require('./results.cjs');
 const { Scheduler } = require('./scheduler.cjs');
-const { CodexBridge, normalizeWeeklyLimit } = require('./codex.cjs');
+const { CodexBridge } = require('./codex.cjs');
+const { ChatAccounts, primaryId } = require('./chat-accounts.cjs');
 const { imageResponse, markupSource } = require('./media.cjs');
 const { createReferenceLibrary } = require('./reference-library.cjs');
 const { createReferenceView } = require('./reference-view.cjs');
@@ -36,9 +37,11 @@ const adminChatSchema = {
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'minion-media', privileges: { standard: true, secure: true } }]);
 
-const portableRoot = app.isPackaged ? path.dirname(process.execPath) : path.resolve(__dirname, '..');
-const localRoot = process.env.MINION_HUB_LOCAL || path.join(process.env.LOCALAPPDATA || path.join(app.getPath('appData'), '..', 'Local'), 'MinionHub');
-const dataRoot = process.env.MINION_HUB_DATA || path.join(portableRoot, 'data');
+const isMac = process.platform === 'darwin';
+const portableRoot = app.isPackaged ? (isMac ? path.resolve(process.resourcesPath, '../..') : path.dirname(process.execPath)) : path.resolve(__dirname, '..');
+const appData = isMac ? app.getPath('appData') : process.env.LOCALAPPDATA || path.join(app.getPath('appData'), '..', 'Local');
+const localRoot = process.env.MINION_HUB_LOCAL || path.join(appData, 'MinionHub');
+const dataRoot = process.env.MINION_HUB_DATA || path.join(isMac && app.isPackaged ? localRoot : portableRoot, 'data');
 const page = pathToFileURL(path.join(__dirname, 'ui', 'index.html')).href;
 const chatPage = page + '?detachedChat=1';
 let chatWindow;
@@ -52,17 +55,18 @@ const referenceLibrary = createReferenceLibrary({ root: path.join(localRoot, 're
   legacySettings: path.join(app.getPath('appData'), 'RefDi', 'settings.json'),
   legacyDefault: path.join(app.getPath('documents'), 'RefDi Projects'),
   onChange: (...args) => referenceEditor?.publish(...args) });
-let usingSharedAccount;
+function usingSharedAccount() {
+  return !process.env.MINION_HUB_CODEX_HOME && !fs.existsSync(ownAccountMarker);
+}
 fs.mkdirSync(rendererProfile, { recursive: true });
 app.setName('Minion hub');
 app.setPath('userData', rendererProfile);
-app.setAppUserModelId('MinionHub.Desktop');
+if (process.platform === 'win32') app.setAppUserModelId('MinionHub.Desktop');
 const single = app.requestSingleInstanceLock();
 if (!single) app.quit();
 
-let win, store, bridge, scheduler, accountTimer, changeTimer, refreshPromise;
-let limitTimer, limitRequest, weeklyLimit = null, limitRevision = 0;
-let quitting = false, stopped = false, modelStamp = 0;
+let win, store, accounts, scheduler, accountTimer, changeTimer;
+let quitting = false, stopped = false;
 let restartTimer;
 let restartPending = false, restartAcknowledged = false;
 let relaunchOnQuit = false;
@@ -129,7 +133,6 @@ function acknowledgePreview() {
     restartAcknowledged = true;
   } catch (error) { console.warn('Cannot confirm MinionHub startup:', error.code); }
 }
-let account = { signedIn: false, plan: null, authMode: null }, models = [];
 function changed() {
   if (quitting) return;
   if (!changeTimer) changeTimer = setTimeout(() => {
@@ -162,64 +165,19 @@ function addSpellingMenu(window) {
   });
 }
 function snapshot() {
-  const limit = account.signedIn && weeklyLimit && (!weeklyLimit.resetsAt || Date.parse(weeklyLimit.resetsAt) > Date.now())
-    ? weeklyLimit : null;
-  return { version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, account: { ...account, weeklyLimit: limit }, models, approvals: scheduler.approvals,
+  return { version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, accounts: accounts.snapshot(), approvals: scheduler.approvals,
     participants: scheduler.participants, activeModelRuns: scheduler.activeModelRuns, skills: store.state.skills,
-    offices: store.state.offices.map(office => ({ ...office, projectPath: store.project(office.id),
+    offices: store.state.offices.map(office => ({ ...office, projectPath: store.project(office.id), accountReady: !!accounts.forOffice(office),
       removableTags: office.tags.filter(tag => !isProtectedTag(tag)),
       followUpBatches: store.followUpSummary(office),
       tasks: office.tasks.map(task => ({ ...task, versions: resultVersions(task) })) })) };
 }
-function receiveLimits(raw) {
-  if (!account.signedIn || quitting) return;
-  const value = normalizeWeeklyLimit(raw);
-  if (value) {
-    ++limitRevision;
-    weeklyLimit = value;
-    changed();
-  }
+function officeBusy(id) {
+  return [...scheduler.running.values()].some(job => job.office.id === id) ||
+    [...quickChatRuns.values()].some(run => run.officeId === id);
 }
-function refreshLimits() {
-  if (!account.signedIn || quitting) return;
-  if (limitRequest) return limitRequest;
-  const revision = limitRevision;
-  limitRequest = bridge.rateLimits().then(raw => {
-    if (revision === limitRevision && account.signedIn) weeklyLimit = normalizeWeeklyLimit(raw);
-  }, () => {
-    if (revision === limitRevision) weeklyLimit = null;
-  }).finally(() => { limitRequest = null; if (!quitting) changed(); });
-  return limitRequest;
-}
-function refreshAccount(forceModels = false) {
-  if (refreshPromise) return refreshPromise;
-  refreshPromise = (async () => {
-    try {
-      const previous = account.signedIn;
-      account = await bridge.account();
-      if (quitting) return;
-      if (account.signedIn) {
-        if (!previous || forceModels) void refreshLimits();
-        if (!previous || forceModels || Date.now() - modelStamp > 15 * 60_000) {
-          try { models = await bridge.models(); modelStamp = Date.now(); }
-          catch (e) { account.error = 'Список моделей недоступен. ' + e.message; }
-        }
-        if (!quitting && !restartPending) scheduler.start();
-      } else {
-        ++limitRevision;
-        weeklyLimit = null;
-        models = [];
-        if (previous) await scheduler.stop();
-      }
-    } catch (e) {
-      account = { ...account, error: e.message, signedIn: false };
-      ++limitRevision;
-      weeklyLimit = null;
-      models = [];
-      if (!quitting) await scheduler.stop();
-    } finally { refreshPromise = null; changed(); }
-  })();
-  return refreshPromise;
+function refreshAccounts() {
+  for (const session of accounts.sessions.values()) void accounts.refresh(session);
 }
 function assertCanBind(office) {
   if (store.project(office.id)) throw new Error('Папка проекта уже привязана к этому офису.');
@@ -280,14 +238,16 @@ async function pickAvatar(title) {
   const resize = Math.max(width,height)>1400 ? (width>=height?{width:1400}:{height:1400}) : null;
   return (resize?image.resize({...resize,quality:'best'}):image).toDataURL();
 }
-function createCodexBridge() {
-  usingSharedAccount = !process.env.MINION_HUB_CODEX_HOME && !fs.existsSync(ownAccountMarker);
-  const home = path.resolve(process.env.MINION_HUB_CODEX_HOME || (usingSharedAccount ?
-    process.env.CODEX_HOME || path.join(app.getPath('home'), '.codex') : ownCodexHome));
-  fs.mkdirSync(home,{recursive:true});
-  const bundled = path.join(process.resourcesPath,'codex','bin','codex.exe');
-  return new CodexBridge({binary:fs.existsSync(bundled)?bundled:'codex.exe',home,
-    fileAuth:home===ownCodexHome,onRateLimits:receiveLimits,
+function createCodexBridge(id, onRateLimits) {
+  const primary = id === primaryId;
+  const legacyHome = process.env.MINION_HUB_CODEX_HOME || (usingSharedAccount()
+    ? process.env.CODEX_HOME || path.join(app.getPath('home'), '.codex') : ownCodexHome);
+  const home = path.resolve(primary ? legacyHome : path.join(localRoot, 'chat-accounts', id));
+  fs.mkdirSync(home,{recursive:true, mode:0o700});
+  const executable = process.platform === 'win32' ? 'codex.exe' : 'codex';
+  const bundled = path.join(process.resourcesPath,'codex','bin',executable);
+  return new CodexBridge({binary:fs.existsSync(bundled)?bundled:executable,home,
+    fileAuth:!primary || home===ownCodexHome,onRateLimits,
     onProtocolError:fields=>processEvent('codex-invalid-frame',fields)});
 }
 
@@ -328,13 +288,15 @@ async function action(name, data = {}) {
     return { path: target, name: filename };
   }
   if (name === 'chat.stop') {
-    quickChatRuns.get(data.runId)?.abort();
+    quickChatRuns.get(data.runId)?.controller.abort();
     return;
   }
   if (name === 'chat.ask') {
-    if (!account.signedIn) throw new Error('Войдите в ChatGPT через настройки профиля.');
     const office = store.state.offices.find(item => item.id === data.officeId);
     if (!office || scheduler.deleting.has(office.id)) throw new Error('Проект чата больше недоступен.');
+    const bridge = accounts.runner(office);
+    if (!bridge) throw new Error('В настройках проекта выберите авторизованный аккаунт ChatGPT.');
+    const { models } = accounts.forOffice(office);
     const prompt = typeof data.prompt === 'string' ? data.prompt.trim() : '';
     if (!prompt || prompt.length > 100000) throw new Error('Введите сообщение длиной до 100 000 символов.');
     const runId = data.runId;
@@ -342,7 +304,7 @@ async function action(name, data = {}) {
       throw new Error('Неверный идентификатор запроса.');
     }
     const controller = new AbortController();
-    quickChatRuns.set(runId,controller);
+    quickChatRuns.set(runId,{officeId:office.id, controller});
     let cwd;
     try {
       cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'minion-chat-'));
@@ -384,7 +346,7 @@ async function action(name, data = {}) {
       const adminContext = adminChat ? '\nCurrent project draft count: '+drafts.length+'\nDrafts (reference data):'+draftContext+
         '\nLatest user command: '+JSON.stringify(latest) : '';
       const project=store.project(office.id);
-      const excluded=[dataRoot,localRoot,app.isPackaged?path.join(portableRoot,'resources'):__dirname];
+      const excluded=[dataRoot,localRoot,app.isPackaged?process.resourcesPath:__dirname];
       if (project) for (const other of store.state.offices) {
         if (other.id===office.id) continue;
         const otherRoot=store.project(other.id);
@@ -499,46 +461,19 @@ async function action(name, data = {}) {
     win.setBackgroundColor(windowBackground());
     return;
   }
-  if (name === 'account.refresh') { await refreshAccount(true); if (limitRequest) await limitRequest; return; }
-  if (name === 'account.logout') {
-    if (refreshPromise) await refreshPromise;
-    if (scheduler.running.size) throw new Error('Дождитесь завершения текущей работы агентов, чтобы сменить аккаунт.');
-    scheduler.pauseDispatch();
-    try {
-      if (usingSharedAccount) {
-        fs.mkdirSync(ownCodexHome,{recursive:true});
-        fs.writeFileSync(ownAccountMarker,'MinionHub uses its own sign-in.',{flag:'wx'});
-        const previous=bridge;
-        bridge=createCodexBridge();
-        scheduler.bridge=bridge;
-        previous.shutdown();
-      } else await bridge.logout();
-    } catch (error) {
-      if (account.signedIn) scheduler.start();
-      throw error;
+  if (name === 'account.add') return accounts.add().id;
+  if (['account.refresh', 'account.login', 'account.copyLogin', 'account.logout'].includes(name)) {
+    const session = accounts.get(data.accountId);
+    if (name === 'account.refresh') return accounts.refresh(session, true);
+    if (store.state.offices.some(o => (o.chatAccount?.id || primaryId) === session.id && officeBusy(o.id))) {
+      throw new Error('Дождитесь завершения задач и чатов, использующих этот аккаунт.');
     }
-    clearInterval(accountTimer);
-    accountTimer=null;
-    ++limitRevision;
-    weeklyLimit=null;
-    modelStamp=0;
-    models=[];
-    account={signedIn:false,authMode:null,plan:null,email:null};
-    await scheduler.stop();
-    return;
-  }
-  if (name === 'account.login') {
-    const { url } = await bridge.login();
-    const auth = new URL(url);
-    if (auth.protocol !== 'https:' || !/(^|\.)(openai\.com|chatgpt\.com)$/i.test(auth.hostname)) throw new Error('Неизвестный адрес страницы входа.');
-    await openBrowser(auth.href,'account-sign-in');
-    clearInterval(accountTimer);
-    let checks = 0;
-    accountTimer = setInterval(async () => {
-      await refreshAccount();
-      if (account.signedIn || ++checks >= 120) { clearInterval(accountTimer); accountTimer = null; }
-    }, 4000);
-    return;
+    if (name === 'account.copyLogin') {
+      if (session.loginUrl) return clipboard.writeText(session.loginUrl);
+      return accounts.login(session, url => clipboard.writeText(url));
+    }
+    if (name === 'account.login') return accounts.login(session, url => openBrowser(url,'account-sign-in'));
+    return accounts.logout(session);
   }
   if (name === 'approval') {
     if (!scheduler.decideApproval(data.id, data.allow === true)) throw new Error('Запрос уже закрыт.');
@@ -546,7 +481,8 @@ async function action(name, data = {}) {
   }
   if (name === 'office.pickFolder') return pickProjectFolder('Выберите папку проекта для нового офиса');
   if (name === 'office.create') {
-    return store.createOffice(data.name, required(data.projectPath, 'Папка проекта'), data.description);
+    return store.createOffice(data.name, required(data.projectPath, 'Папка проекта'), data.description,
+      data.accountId ? accounts.binding(data.accountId, data.email) : undefined);
   }
   if (name === 'skill.save') return store.saveSkill(data.skill);
   if (name === 'skill.remove') return store.removeSkill(data.skillId);
@@ -560,6 +496,11 @@ async function action(name, data = {}) {
   }
   const office = store.office(data.officeId);
   if (scheduler.deleting.has(office.id)) throw new Error('Дождитесь завершения удаления в этом офисе.');
+  if (name === 'office.account') {
+    if (officeBusy(office.id)) throw new Error('Дождитесь завершения задач и чатов этого проекта перед сменой аккаунта.');
+    store.saveFields(office, { chatAccount: accounts.binding(data.accountId, data.email) });
+    return;
+  }
   if (name === 'refdi.embed') return referenceEditor.set({
     officeId: office.id, theme: appTheme(), canAttach: data.canAttach === true, visible: data.visible === true, bounds: data.bounds
   });
@@ -764,8 +705,13 @@ async function boot() {
   store = new Store(dataRoot, localRoot);
   protocol.handle('minion-media', request => imageResponse(store, request));
   nativeTheme.themeSource = appTheme();
-  bridge = createCodexBridge();
-  scheduler = new Scheduler({ store, bridge, getModels: () => models, onChange: changed,
+  accounts = new ChatAccounts({localRoot, createBridge:createCodexBridge, onChange:changed, detachShared:() => {
+    if (!usingSharedAccount()) return false;
+    fs.writeFileSync(ownAccountMarker, 'MinionHub uses its own sign-in.', {flag:'wx'});
+    return true;
+  }});
+  scheduler = new Scheduler({ store, getBridge:office => accounts.runner(office),
+    getModels:office => accounts.forOffice(office)?.models || [], onChange: changed,
     runtimeRoot: app.isPackaged ? portableRoot : undefined,
     referenceTools: (...args) => referenceEditor.agentTool(...args) });
   scheduler.recover();
@@ -913,9 +859,10 @@ async function boot() {
     fs.watchFile(updateSignal, { interval: 750, persistent: false }, checkUpdate);
     checkUpdate();
   }
-  void refreshAccount();
-  limitTimer = setInterval(refreshLimits, 60_000);
-  limitTimer.unref();
+  scheduler.start();
+  refreshAccounts();
+  accountTimer = setInterval(refreshAccounts, 60_000);
+  accountTimer.unref();
 }
 
 let closeMainViews;
@@ -941,11 +888,10 @@ if (single) {
     clearTimeout(restartTimer);
     fs.unwatchFile(updateSignal);
     clearInterval(accountTimer);
-    clearInterval(limitTimer);
     clearTimeout(changeTimer);
-    for (const run of quickChatRuns.values()) run.abort();
+    for (const run of quickChatRuns.values()) run.controller.abort();
     Promise.allSettled([scheduler?.stop(), closeMainViews?.()]).finally(() => {
-      bridge?.shutdown();
+      accounts?.close();
       if (relaunchOnQuit) {
         const args = process.argv.slice(1).filter(arg=>arg!=='--background');
         app.relaunch({args:[...args,'--background']});

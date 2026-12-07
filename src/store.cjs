@@ -419,9 +419,10 @@ class Store {
   setUserAvatar(avatar) {
     this.saveFields(this.state, { userAvatar: avatarValue(avatar) });
   }
-  createOffice(name, projectPath, description = '') {
+  createOffice(name, projectPath, description = '', chatAccount) {
     const office = defaults(this.uniqueOfficeName(name));
     office.description = clean(description);
+    if (chatAccount) office.chatAccount = chatAccount;
     const previousMap = this.map;
     let created = [];
     if (projectPath !== undefined) {
@@ -1473,4 +1474,4 @@ class Store {
     }
   }
 }
-module.exports = { Store, required, isUnder, normalizeRef, CLARIFICATION, AWAITING_APPROVAL, materialCategories, isProtectedTag, agentInstructionLimit };
+module.exports = { Store, readJSON, saveJSON, required, isUnder, normalizeRef, CLARIFICATION, AWAITING_APPROVAL, materialCategories, isProtectedTag, agentInstructionLimit };

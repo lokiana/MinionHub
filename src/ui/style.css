@@ -1483,3 +1483,8 @@ dialog.task-form-window[open], .task-form-window > form { display: flex; flex-di
   :is(.task-create-related, .task-draft-queue, .task-result-accept, .chat-revise) span { display: none }
   .task-card-head h2 { font-size: 17px }
 }
+
+.account-list { display: grid; gap: 10px; justify-items: start; }
+.account-list .actions { flex-wrap: wrap; }
+.account-list [aria-pressed="true"] { border-color: currentColor; }
+.project-account-form { margin-top: 20px; }

@@ -540,9 +540,9 @@ function sharedNotes(office, source) {
 }
 
 class Scheduler {
-  constructor({ store, bridge, getModels = () => [], onChange = () => {}, runtimeRoot, referencePreview = fetchReferencePreview, referenceTools }) {
+  constructor({ store, bridge, getBridge = () => bridge, getModels = () => [], onChange = () => {}, runtimeRoot, referencePreview = fetchReferencePreview, referenceTools }) {
     this.store = store
-    this.bridge = bridge
+    this.getBridge = getBridge
     this.getModels = getModels
     this.onChange = onChange
     this.referencePreview = referencePreview
@@ -606,7 +606,7 @@ class Scheduler {
     let resultStatus = 'failed'
     const boardTools = modelOptions.writable && !job.review ? [...referenceBoardTools, manageReferenceBoard] : referenceBoardTools
     try {
-      const result = await this.bridge.run({
+      const result = await job.bridge.run({
         ...modelOptions, allowSubagents: !!agent.allowSubagents, subagentModel: agent.subagentModel || '',
         ...(this.referenceTools && {
           dynamicTools: [...(modelOptions.dynamicTools || []), ...boardTools],
@@ -903,7 +903,9 @@ class Scheduler {
     const launches = []
     for (const office of this.store.state.offices) {
       if (office.paused || this.deleting.has(office.id)) continue
-      this.dispatchDiscussions(office, launches)
+      const bridge = this.getBridge(office)
+      if (!bridge) continue
+      this.dispatchDiscussions(office, launches, bridge)
       for (const task of office.tasks) {
         const key = office.id + '/' + task.id
         if (task.needsDecision || this.running.has(key) || !(['To Do', REVIEW].includes(task.status) || (task.status === WORK && task.reworkPending))) continue
@@ -989,7 +991,7 @@ class Scheduler {
         task.blocked = ''
         task.progress = task.clarificationCheck ? 'Агент проверяет ответы' : review ? 'Агент проверяет результат' : 'Агент приступил к работе'
         this.log(task, 'Офис', task.progress + ': ' + agent.name + '.')
-        const job = { office, task, agent, review, before, controller: new AbortController() }
+        const job = { office, bridge, task, agent, review, before, controller: new AbortController() }
         this.running.set(key, job)
         job.promise = Promise.resolve().then(() => this.execute(job)).catch(err => {
           if (job.controller.signal.aborted) {
@@ -1030,7 +1032,7 @@ class Scheduler {
     await Promise.all(launches)
   }
 
-  dispatchDiscussions(office, launches) {
+  dispatchDiscussions(office, launches, bridge) {
     for (const task of office.tasks) {
       const key = office.id + '/' + task.id + '/discussion'
       if (this.running.has(key)) continue
@@ -1045,7 +1047,7 @@ class Scheduler {
         this.onChange()
         continue
       }
-      const job = { office, task, agent, discussion: true, controller: new AbortController() }
+      const job = { office, bridge, task, agent, discussion: true, controller: new AbortController() }
       this.running.set(key,job)
       job.promise = this.replyInDiscussion(job,message).catch(error=>{
         if (job.controller.signal.aborted) return
@@ -1071,7 +1073,7 @@ class Scheduler {
       }
       const draftRequest = directive?.action==='draft'
       const attachRequest = directive?.action==='attach'
-      const lightReply = !directive && this.getModels().some(model => model.id===discussionModel && model.efforts.includes('low'))
+      const lightReply = !directive && this.getModels(office).some(model => model.id===discussionModel && model.efforts.includes('low'))
       const findCard = label => label && [...office.tasks].sort((a,b)=>b.cardId.length-a.cardId.length).find(item=>{
         const name=label.trimStart().replace(/^["«]/,'').toLowerCase()
         return name.startsWith(item.cardId.toLowerCase()) && !/^[\p{L}\d_-]/u.test(name.slice(item.cardId.length))

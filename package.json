@@ -8,7 +8,8 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test tests/*.test.cjs",
-    "build:win": "powershell -ExecutionPolicy Bypass -File scripts/build.ps1"
+    "build:win": "powershell -ExecutionPolicy Bypass -File scripts/build.ps1",
+    "build:mac": "bash scripts/build-mac.sh"
   },
   "devDependencies": { "electron": "45.5.0" }
 }
