@@ -144,6 +144,20 @@ test('Admin adds references to the existing card and executes a confirmed bulk d
   assert.equal(task.comments.at(-1).text,'Последнее поручение уже выполнено.')
 })
 
+test('manual review keeps objections for the user without scheduling rework', async t => {
+  const {card,office,store,scheduler,calls}=fixture(t,(_options,n)=>n===2?rejected():accepted());
+  const reviewer=office.agents.find(agent=>agent.role==='reviewer');
+  store.saveAgent(office.id,{...reviewer,autoRework:false});
+  const task=card();
+  await scheduler.tick();
+  await scheduler.tick();
+  await scheduler.tick();
+  assert.equal(task.status,'Awaiting Approval');
+  assert.equal(calls.length,2);
+  assert.equal(task.comments.findLast(comment=>comment.source==='review')?.manualDecision,true);
+  assert.equal(task.revisionRequest,undefined);
+});
+
 test('the worker and reviewer receive filled task parameters and the selected acceptance criteria', async t => {
   const f=fixture(t,opts=>{
     const brief=JSON.parse(opts.prompt.split('\n\n').at(-1))
@@ -679,9 +693,15 @@ test('unchanged rework snapshots never publish duplicate revisions or pass indep
 test('image revisions check the actual image even if a worker calls the revision changes', async t => {
   const original = Buffer.from(png, 'base64')
   const revision = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOoMDrxHwAFCgJyBK2doAAAAABJRU5ErkJggg==', 'base64')
-  const { card, office, store, scheduler } = fixture(t, (opts, n) => {
+  const { card, office, store, scheduler, project } = fixture(t, (opts, n) => {
     const isWorker = opts.outputSchema.required.includes('resultText')
     const dir = path.join(opts.cwd, 'deliverables')
+    const {imageMaterials} = JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.equal(imageMaterials.references.length, 2)
+    for (const reference of imageMaterials.references) {
+      assert.ok(opts.images.includes(path.join(opts.cwd, reference)))
+    }
+    assert.deepEqual(imageMaterials.deliverables, n===1 ? [] : [path.join('deliverables','avatar.png')])
     if (isWorker) assert.deepEqual(opts.outputSchema.properties.outcome.enum, ['complete', 'needs_input'])
     if (n === 1) {
       fs.writeFileSync(path.join(dir, 'avatar.png'), original)
@@ -690,7 +710,8 @@ test('image revisions check the actual image even if a worker calls the revision
     if (n === 2 || n === 5) {
       assert.equal(isWorker, false)
       assert.match(opts.prompt, /Возвращайте changes только за конкретное несоответствие/)
-      assert.match(opts.prompt, /Проверку визуальной логики и художественных деталей оставьте пользователю/)
+      assert.match(opts.prompt, /видимый дефект, мешающий использовать кадр как референс/)
+      assert.match(opts.prompt, /Выбор художественного направления оставьте пользователю/)
       const deliveredImage = path.join(dir, 'avatar.png')
       assert.ok(opts.images.includes(deliveredImage))
       assert.deepEqual(fs.readFileSync(deliveredImage), n === 2 ? original : revision)
@@ -710,6 +731,13 @@ test('image revisions check the actual image even if a worker calls the revision
     return { text: JSON.stringify({ outcome: 'changes', summary: 'Перерисовал аватар', files: [] }) }
   })
   const task = card({ kind: 'image', tags: ['Изображения'] })
+  task.status = 'Created'
+  for (const name of ['roads.png','lights.png']) {
+    const file = path.join(project,name)
+    fs.writeFileSync(file,original)
+    store.addFile(office.id,task.id,file,name,false)
+  }
+  task.status = 'To Do'
   await scheduler.tick()
   await scheduler.tick()
   store.requestRevision(office.id, task, 'Сделай в аниме-стиле')

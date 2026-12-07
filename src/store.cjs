@@ -1160,6 +1160,7 @@ class Store {
       role: input.role, tags: selection(input.tags, office.tags), skillIds, model: clean(input.model),
       effort: clean(input.effort), writable: input.writable === true, allowSubagents, subagentModel,
       approvalMode: input.approvalMode === 'ask' ? 'ask' : 'auto',
+      autoRework: (input.autoRework ?? existing?.autoRework) !== false,
       ...(existing?.forceFreshContext && { forceFreshContext }),
       ...(Object.hasOwn(input, 'avatar') && { avatar: avatarValue(input.avatar) }),
       shared: !forceFreshContext && input.shared === true, enabled: input.enabled !== false };
