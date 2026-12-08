@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const readline = require('node:readline');
 const { createHash } = require('node:crypto');
 const { attachChatFile, getChatFile, chatFileContext } = require('./chat-files.cjs');
+const { startTaskAdvice } = require('./task-advice.cjs');
 const { chatProjectTools } = require('./chat-project-tools.cjs');
 const { downloadDroppedImage, imageExtensions, maxBytes } = require('./dropped-image.cjs');
 const { pathToFileURL } = require('node:url');
@@ -174,7 +175,7 @@ function snapshot() {
     offices: store.state.offices.map(office => ({ ...office, projectPath: store.project(office.id), accountReady: !!accounts.forOffice(office),
       removableTags: office.tags.filter(tag => !isProtectedTag(tag)),
       followUpBatches: store.followUpSummary(office),
-      tasks: office.tasks.map(task => ({ ...task, versions: resultVersions(task) })) })) };
+      tasks: office.tasks.map(task => ({ ...task, adviceBusy:quickChatRuns.has(office.id+'/'+task.id+'/advice'), versions: resultVersions(task) })) })) };
 }
 function officeBusy(id) {
   return store.office(id).tasks.some(t=>scheduler.accepting.has(t)) || [...scheduler.running.values()].some(job => job.office.id === id) ||
@@ -663,6 +664,11 @@ async function action(win, referenceEditor, name, data = {}) {
     return store.setFollowUpDrafts(office.id, data.batchId, name === 'followUp.restore');
   }
   const task = store.task(office.id, data.taskId);
+  if (name==='task.advice') {
+    startTaskAdvice({store,scheduler,office,task,bridge:accounts.runner(office),runs:quickChatRuns,
+      changed,referenceEditor,referenceLibrary,nativeImage},data).catch(error=>console.error('Task consultation:',error.message));
+    return;
+  }
   if (name!=='task.accept' && scheduler.accepting.has(task)) throw new Error('Дождитесь сохранения принятого результата.');
   if (name === 'task.openWorktree') {
     const folder=await scheduler.taskWorkspace(office,task);

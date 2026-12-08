@@ -36,6 +36,13 @@ test('Admin transfers actual files between current project cards, instructions a
   await assert.rejects(tools.call('office_copy_file_to_project',{...input,destination:'../escape.md'}));
   await assert.rejects(tools.call('office_copy_file_to_project',{...input,destination:'.git/config'}));
   await assert.rejects(tools.call('office_attach_file',{...input,sourceCardId:'Другой проект-1',cardId:target.cardId}),/текущем проекте/);
+  const consultation=chatProjectTools({...common,admin:true,consultation:{project,task:store.task(office.id,target.id)}});
+  for(const name of ['office_attach_file','office_copy_file_to_project','office_add_reference_image','office_move_reference_layers']) {
+    assert.ok(!consultation.tools.some(item=>item.name===name));
+    await assert.rejects(consultation.call(name),/недоступен/);
+  }
+  assert.equal(JSON.parse(await consultation.call('office_read_card',{cardId:target.cardId})).cardId,target.cardId);
+  await assert.rejects(consultation.call('office_read_card',{cardId:source.cardId}),/текущей карточки/);
   const reader=chatProjectTools(common);
   assert.ok(!reader.tools.some(tool=>tool.name==='office_attach_file'));
   await assert.rejects(reader.call('office_attach_file',{...input,cardId:target.cardId}),/недоступен/);

@@ -6,6 +6,7 @@ const os = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { downloadDroppedImage } = require('./dropped-image.cjs');
 const { projectTools, referenceBoardTools, readProject, resolveProjectPath } = require('./scheduler.cjs');
+const ProjectGit = require('./project-git.cjs');
 const { resultVersions } = require('./results.cjs');
 const { inspectBlend } = require('./blend-inspection.cjs');
 
@@ -32,7 +33,6 @@ const tools = [
   },['cardId','id','kind'])
 ];
 
-const names = new Set(tools.map(item=>item.name));
 const sourceProperties={
   sourceCardId:string,fileId:string,kind:{type:'string',enum:['input','output']},
   path:{type:'string',description:'Source path relative to this project.'},
@@ -104,16 +104,22 @@ async function readMaterial(filename, name, args, nativeImage, signal, readText)
   } finally { await handle.close(); }
 }
 
-function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, nativeImage, signal, excluded = [], admin=false, renderImage}) {
+function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, nativeImage, signal, excluded = [], admin=false, renderImage, consultation}) {
   store.office(officeId);
   const boundProject = store.project(officeId);
-  const project = boundProject && realpathSync.native(boundProject);
+  const folder = consultation ? consultation.project : boundProject;
+  const project = folder && realpathSync.native(folder);
   const protectedRoots = excluded.map(root=>{
     try { return realpathSync.native(root); }
     catch { return root; }
   });
-  const available = project ? tools : tools.filter(item=>item!==listProject && item.name!==readProjectFile.name);
-  const writableTools=admin ? adminTools.filter(item=>project || item.name!=='office_copy_file_to_project') : [];
+  const available = tools.filter(item=>{
+    if (item===listProject || item.name===readProjectFile.name) return Boolean(project);
+    return !consultation || boardNames.has(item.name) || ['office_read_card','office_read_card_file'].includes(item.name);
+  });
+  const writableTools=admin && !consultation ? adminTools.filter(item=>project || item.name!=='office_copy_file_to_project') : [];
+  const enabledTools=[...available,...writableTools];
+  const enabledNames=new Set(enabledTools.map(tool=>tool.name));
   function card(office, id) {
     const key = String(id || '').trim().toLowerCase();
     const task = office.tasks.find(item=>item.cardId.toLowerCase()===key);
@@ -121,11 +127,12 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
     return task;
   }
   return {
-    tools:[...available,...writableTools],
+    tools:enabledTools,
     async call(name,args={}) {
       signal?.throwIfAborted();
-      if (!names.has(name) && !writableTools.some(tool=>tool.name===name)) throw new Error('Инструмент недоступен в чате.');
+      if (!enabledNames.has(name)) throw new Error('Инструмент недоступен в чате.');
       const current = store.office(officeId);
+      if (consultation && !current.tasks.includes(consultation.task)) throw new Error('Карточка больше недоступна.');
       if(writableTools.some(tool=>tool.name===name)) {
         const folder=await fs.mkdtemp(path.join(os.tmpdir(),'minion-chat-file-'));
         try {
@@ -216,11 +223,13 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
       }
       if (name===listProject.name || name===readProjectFile.name) {
         if (!project || store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта изменилась или недоступна.');
-        if (name===listProject.name) return readProject(name,args,project,protectedRoots);
-        const source=resolveProjectPath(args,project,protectedRoots);
+        if (consultation?.branch && await ProjectGit.current(project,signal)!==consultation.branch) throw new Error('Ветка карточки изменилась.');
+        const allowed=consultation?.allowedRoots;
+        if (name===listProject.name) return readProject(name,args,project,protectedRoots,undefined,undefined,allowed);
+        const source=resolveProjectPath(args,project,protectedRoots,allowed);
         const options={path:args.path,offset:args.offset,page:args.page};
         return readMaterial(source,path.basename(source),options,nativeImage,signal,
-          ()=>readProject(name,options,project,protectedRoots));
+          ()=>readProject(name,options,project,protectedRoots,undefined,undefined,allowed));
       }
       if (name==='office_find_cards') {
         const terms = brief(args.query,200).toLowerCase().trim().split(/\s+/);
@@ -231,6 +240,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
           nextOffset:start+40<matches.length?start+40:null});
       }
       const task = card(current,args.cardId);
+      if (consultation && consultation.task!==task) throw new Error('Откройте материалы текущей карточки.');
       if (name==='office_read_card') {
         const latest=resultVersions(task).at(-1);
         return JSON.stringify({cardId:task.cardId,title:task.title,status:task.status,kind:task.kind,

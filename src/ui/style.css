@@ -1504,3 +1504,8 @@ dialog.task-form-window[open], .task-form-window > form { display: flex; flex-di
 .git-settings form .field { flex: 1 1 230px }
 .git-settings code { white-space: pre-wrap; overflow-wrap: anywhere }
 .git-output { max-height: 28rem; overflow: auto; padding: 12px; font-size: 13px }
+
+.conversation-tabs { display: flex; flex-wrap: wrap; gap: 4px }
+.conversation-tabs button { font: inherit; font-weight: 600; color: var(--muted); padding: 5px 8px; border: 0; border-radius: 6px; background: transparent; cursor: pointer }
+.conversation-tabs button[aria-pressed="true"] { color: var(--ink); background: color-mix(in srgb,var(--ink) 10%,transparent) }
+.advice-agent { margin: 8px 18px 0; font-size: .85em }
