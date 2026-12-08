@@ -1853,6 +1853,42 @@ test('FX branch selection uses an existing linked checkout and reports a closed 
   assert.equal(git('branch','--list','task/*'),'')
 })
 
+test('full-access code works across the selected branch and its read-only reviewer sees the same files', async t=>{
+  const {execFileSync}=require('node:child_process')
+  const f=fixture(t,async (opts,call)=>{
+    assert.equal(opts.cwd,fs.realpathSync.native(linked))
+    assert.deepEqual(JSON.parse(opts.prompt.split('\n\n').at(-1)).scopedPaths,[])
+    assert.equal(opts.fullAccess,call===1)
+    assert.equal(opts.writable,call===1)
+    const read=async file=>JSON.parse(await opts.onTool('office_read_project',{path:file})).text
+    assert.equal(await read('backend.txt'),'uncommitted in branch')
+    if (call===1) fs.writeFileSync(path.join(opts.cwd,'client.cs'),'new client')
+    else assert.equal(await read('client.cs'),'new client')
+    return accepted('Готово',['client.cs'])
+  })
+  const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  git('init','-q','-b','main')
+  git('config','user.name','Test')
+  git('config','user.email','test@example.invalid')
+  fs.writeFileSync(path.join(f.project,'README.md'),'project docs')
+  git('add','README.md')
+  git('commit','-qm','Initial')
+  const linked=path.join(path.dirname(f.project),'friends')
+  git('worktree','add','-qb','feature/friends',linked)
+  fs.writeFileSync(path.join(linked,'backend.txt'),'uncommitted in branch')
+  const worker=f.office.agents.find(a=>a.role==='worker' && a.tags.includes('Код'))
+  worker.fullAccess=true
+  const card=f.card({kind:'code',tags:['Код'],gitBranch:'feature/friends',assignedAgentId:worker.id,
+    description:'Реализовать систему друзей по `README.md`.',refs:['README.md']})
+  await f.scheduler.tick()
+  assert.equal(card.status,'Review / Testing',card.blocked)
+  assert.deepEqual(card.comments.findLast(c=>c.result).result.gitFiles.map(entry=>entry.file),['client.cs'])
+  await f.scheduler.tick()
+  assert.equal(card.status,'Awaiting Approval',card.blocked)
+  assert.equal(fs.existsSync(path.join(f.project,'client.cs')),false)
+  assert.equal(git('branch','--show-current'),'main')
+})
+
 test('slash-separated gameplay terms and an issue URL leave the code card in its full branch checkout', async t=>{
   const {execFileSync}=require('node:child_process')
   const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()

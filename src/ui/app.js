@@ -317,6 +317,7 @@ function writeCommentDrafts(key,drafts) {
   } catch {}
 }
 function commentContext(form) {
+  if(form.dataset.form==='task-advice') return 'advice';
   const {reply,question,revision,revisionVersion}=form.dataset;
   if(reply) return 'reply/'+reply;
   if(question) return 'question/'+question;
@@ -374,6 +375,7 @@ function showDialog(next) {
     const drafts=readCommentDrafts(commentStorageKey(officeId,mode.id));
     const task=taskBy(mode.id);
     const active=drafts.active||'';
+    if(active==='advice') mode.adviceOpen=true;
     const reply=active.startsWith('reply/') && active.slice(6);
     if(reply && task && discussionReplyTarget(task,reply)) mode.replyToId=reply;
     if(task && active==='revision/'+task.versions.at(-1)?.id && canReviseResult(task)) {
@@ -730,7 +732,7 @@ function unreadDiscussion(task,comments) {
   return incoming.slice(incoming.findIndex(comment=>comment.id===lastRead)+1);
 }
 function markDiscussionSeen() {
-  if(mode?.type!=='task' || !dialog.open) return;
+  if(mode?.type!=='task' || mode.adviceOpen || !dialog.open) return;
   const task=taskBy(mode.id);
   const chat=$('.chat-log',dialog);
   if(!task || !chat || chat.scrollHeight-chat.clientHeight-chat.scrollTop>40) return;
@@ -1988,6 +1990,35 @@ function discussionPreviews(taskId) {
     ${iconButton('Убрать разметку','remove-chat-markup','close','icon-btn',{id})}</div>`);
   return [...picked,...marks].join('');
 }
+function conversationTabs(advice) {
+  return `<nav class="conversation-tabs" aria-label="Чаты карточки">
+    <button type="button" data-action="task-conversation" data-id="discussion" aria-pressed="${!advice}">Обсуждение</button>
+    <button type="button" data-action="task-conversation" data-id="advice" aria-pressed="${advice}">Размышления</button>
+  </nav>`;
+}
+function taskAdvice(office,task) {
+  const agent=office.agents.find(a=>a.id===(task.assignedAgentId || task.workerId) && a.enabled!==false);
+  const turns=task.advice || [];
+  const disabled=!agent || task.adviceBusy;
+  const bubble=(human,author,text,time)=>`<article class="entry" data-author="${human?'human':'agent'}">
+    <header><b class="comment-author">${esc(author)}</b><time>${esc(dateLabel(time))}</time></header>
+    <div class="entry-bubble"><div class="formatted-text">${renderMarkdown(text)}</div></div></article>`;
+  const messages=turns.map((turn,index)=>{
+    const question=bubble(true,'Вы',turn.question,turn.time);
+    if(turn.answer) return question+bubble(false,turn.author,turn.answer,turn.answeredAt);
+    const latest=index===turns.length-1;
+    if(latest && task.adviceBusy) return question+`<p role="status" class="subtle">${esc(turn.author)} готовит ответ…</p>`;
+    return question+`<div class="subtle">${esc(turn.error || 'Ответ прерван.')} ${latest && turn.agentId===agent?.id?button('Повторить','advice-retry','','small',{id:turn.id}):''}</div>`;
+  }).join('');
+  return `<section class="task-discussion" aria-label="Размышления">
+    <header class="chat-head">${conversationTabs(true)}</header>
+    <p class="advice-agent subtle">${agent?'Собеседник · '+esc(agent.name):'Назначьте исполнителя в карточке, чтобы начать чат.'}</p>
+    <div class="chat-log" role="log" tabindex="0" aria-label="Переписка с исполнителем">${messages || '<p class="chat-empty subtle">Обсудите варианты реализации. Идеи из чата не меняют задание.</p>'}</div>
+    <form class="comment-form" data-form="task-advice">
+      ${formatEditor(`<textarea name="comment" aria-label="Вопрос исполнителю" placeholder="Как лучше реализовать…" ${disabled?'disabled':''}></textarea>`,
+        {disabled,chatActions:{attach:'',send:`<button type="submit" class="btn primary send-comment" ${disabled?'disabled':''}>Спросить ${icon('send')}</button>`}})}
+    </form></section>`;
+}
 function taskDiscussion(office,task,comments,activity) {
   const round=taskQuestions(task);
   const current=round.find(q=>!q.answerId);
@@ -2011,8 +2042,8 @@ function taskDiscussion(office,task,comments,activity) {
     attach:`<button type="button" class="btn attach-comment" data-action="chat-pick-files" aria-label="Прикрепить файлы" title="Прикрепить файлы" ${disabled?'disabled':''}>${icon('clip')}</button>`,
     send:`<button type="submit" class="btn primary send-comment" ${disabled?'disabled':''}>${esc(sendLabel)}${icon('send')}</button>`
   };
-  return `<section class="task-discussion" aria-labelledby="chat-heading">
-    <header class="chat-head"><h3 class="section-h" id="chat-heading">Обсуждение</h3>${task.clarificationCheck?'<span class="subtle">Агент проверяет ответы</span>':!current && task.pendingFeedback?'<span class="subtle">Правка в очереди</span>':''}</header>
+  return `<section class="task-discussion" aria-label="Обсуждение">
+    <header class="chat-head">${conversationTabs(false)}${task.clarificationCheck?'<span class="subtle">Агент проверяет ответы</span>':!current && task.pendingFeedback?'<span class="subtle">Правка в очереди</span>':''}</header>
     <div class="chat-log" role="log" tabindex="0" aria-label="Сообщения">
       ${comments.length||activity.length?discussionMessages(comments,office,task,current,activity):typing?'':'<p class="chat-empty subtle">Здесь будут сообщения по карточке.</p>'}${typing}
     </div>
@@ -2206,7 +2237,7 @@ function taskDialog(o,t) {
       ${controls?`<div class="actions task-actions">${controls}</div>`:''}
       ${approvals.length?`<section><h3 class="section-h">Разрешения на действия</h3>${approvals.map(req=>`<div class="surface panel"><strong class="subtle">Запрос агента</strong><p class="detail-text">${esc(typeof req.detail==='string'?req.detail:JSON.stringify(req.detail))}</p><div class="actions">${button('Разрешить','approval','check','small',{id:req.id,allow:'yes'})}${button('Отклонить','approval','close','small danger',{id:req.id,allow:'no'})}</div></div>`).join('')}</section>`:''}
       ${mode.taskTab==='activity'?activity():mode.taskTab==='assignment'?assignment():resultSections(t)}
-    </div></div>${taskDiscussion(o,t,discussion,activityEntries)}</div>`;
+    </div></div>${mode.adviceOpen?taskAdvice(o,t):taskDiscussion(o,t,discussion,activityEntries)}</div>`;
 }
 function modelEntries(current) {
   const entries=(projectAccount().models||[]).map(m=>[m.id,m.name||m.id]);
@@ -2523,12 +2554,27 @@ async function doAction(node) {
   const o=selectedOffice();
   const common={officeId};
   if(action.startsWith('refdi-') && o) return refdiAction(action.slice(6),node,o);
+  if(action==='task-conversation' && mode?.type==='task') {
+    saveCommentDraft();
+    mode.adviceOpen=id==='advice';
+    renderDialog();
+    const log=$('.chat-log',dialog);
+    if(log) scrollDiscussion(log);
+    markDiscussionSeen();
+    return;
+  }
+  if(action==='advice-retry' && mode?.type==='task') {
+    await invoke('task.advice',{...common,taskId:mode.id,retryId:id});
+    await refresh();
+    return;
+  }
   if(action==='chat-copy' && mode?.type==='task') {
     await invoke('task.copyComment',{...common,taskId:mode.id,id});
     message('Сообщение скопировано');
     return;
   }
   if(action==='chat-revise' && mode?.type==='task' && canReviseResult(taskBy(mode.id))) {
+    if(mode.adviceOpen) { saveCommentDraft(); mode.adviceOpen=false; renderDialog(); }
     if(mode.replyToId) selectDiscussionReply('');
     mode.reviseDiscussion=!mode.reviseDiscussion;
     const task=taskBy(mode.id);
@@ -3221,6 +3267,22 @@ async function submitForm(form) {
       await invoke('task.reviseImage',{...common,taskId:task.id,versionId:request.versionId,fileId:request.fileId,text:str('revision')});
       await refresh();
       if(mode===request) showDialog({...request.back,taskTab:'result'});
+    } else if(type==='task-advice') {
+      const field=form.elements.comment;
+      const text=field.value.trim();
+      if(!text || task.adviceBusy) return;
+      const request=mode;
+      const storage=commentStorageKey(common.officeId,task.id);
+      await invoke('task.advice',{...common,taskId:task.id,text});
+      const drafts=readCommentDrafts(storage);
+      if(drafts.texts.advice?.trim()===text) {
+        delete drafts.texts.advice;
+        writeCommentDrafts(storage,drafts);
+      }
+      if(field.value.trim()===text) field.value='';
+      await refresh();
+      if(mode===request && mode.adviceOpen) renderDialog(true);
+      return;
     } else if(type==='comment') {
       saveCommentDraft();
       const storageKey=commentStorageKey(common.officeId,task.id), context=commentContext(form);

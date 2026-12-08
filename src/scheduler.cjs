@@ -3,7 +3,7 @@ const path = require('node:path')
 const os = require('node:os')
 const crypto = require('node:crypto')
 const { isUnityProject, unityTestTool, runUnityTests } = require('./unity.cjs')
-const { CLARIFICATION, AWAITING_APPROVAL } = require('./store.cjs')
+const { CLARIFICATION, AWAITING_APPROVAL, readJSON, saveJSON } = require('./store.cjs')
 const { resultVersions } = require('./results.cjs')
 const { computerTool } = require('./computer-use.cjs')
 const { fetchReferencePreview } = require('./public-images.cjs')
@@ -772,6 +772,47 @@ class Scheduler {
     return (await ProjectGit.cardWorktree({root,localRoot:this.store.localRoot,officeId:office.id,taskId:task.id,name:task.gitBranch,existing:true})).folder
   }
 
+  async adviceContext(office,task,agent,signal) {
+    const boundRoot=this.store.materialProject(office.id)
+    const saved=readJSON(path.join(this.store.workDir(office.id,task.id),'worker-context.json'),()=>null)
+    const branch=task.gitBranch || ''
+    const loaded=saved?.agentId===agent.id && saved.boundRoot===boundRoot && saved.branch===branch ? saved : null
+    let project=boundRoot, workspaceIssue=''
+    if (branch) {
+      try { project=await ProjectGit.branchFolder(boundRoot,branch,signal) }
+      catch (error) { signal.throwIfAborted(); project=null; workspaceIssue=error.message }
+    }
+    const protectedRoots=[this.store.dataRoot,this.store.localRoot,this.runtimeRoot,process.env.CODEX_HOME,path.join(os.homedir(),'.codex')]
+      .filter(Boolean).map(root=>fs.existsSync(root)?fs.realpathSync.native(root):path.resolve(root))
+    // A verified linked checkout under localRoot/worktrees is itself a readable project.
+    const hosted=project && branch && path.dirname(project)===path.join(fs.realpathSync.native(this.store.localRoot),'worktrees')
+    const excluded=protectedRoots.filter(root=>!(hosted && within(root,project)))
+    for (const other of this.store.state.offices) {
+      const root=other.id!==office.id && this.store.project(other.id)
+      if (root && boundRoot && root!==boundRoot && within(boundRoot,root)) excluded.push(root)
+    }
+    if (project && boundRoot && project!==boundRoot) {
+      excluded.push(...excluded.filter(root=>within(boundRoot,root)).map(root=>path.join(project,path.relative(boundRoot,root))))
+    }
+    let allowedRoots
+    if (project && !(agent.fullAccess && task.kind==='code' && !task.contextTarget) && !(task.kind==='fx' && branch && task.branchWorkspace===branch)) {
+      const target=task.contextTarget && contextCard(office,task)
+      const scopes=[task,...(target?[target]:[])].flatMap(card=>codeRefs(card,project,[card.gitBranch,card.gitBase]))
+      if (scopes.length) allowedRoots=[...new Set([...scopes.map(s=>path.join(project,s.rel)),
+        ...this.store.listProjectMaterials(office.id).filter(group=>group.hasContent).map(group=>path.join(project,group.name))])]
+    }
+    const current={
+      title:task.title, description:task.description, acceptance:TaskRequirements.acceptance(task),
+      status:task.status, progress:task.progress, branch, workspaceIssue, refs:task.refs,
+      history:taskNotes(taskNoteComments(task)), officeContext:this.store.officeProjectContext(office.id,protectedRoots),
+      result:resultVersions(task).at(-1)?.body, resultFiles:task.codeFiles,
+      questions:task.comments.filter(c=>c.questions?.length).slice(-8).map(c=>c.questions.map(q=>({
+        question:q.text,answer:task.comments.find(a=>a.id===q.answerId)?.text
+      })))
+    }
+    return {project,allowedRoots,excluded,loaded:loaded && {card:loaded.cardContext,skills:loaded.skills},current}
+  }
+
   async commitResult(office,task,version,delivery,root) {
     const branch=await ProjectGit.current(root)
     if (!branch || (task.gitBranch && branch!==task.gitBranch)) throw new Error('Рабочая ветка изменилась. Откройте ветку результата для принятия.')
@@ -1488,9 +1529,12 @@ class Scheduler {
     job.unityProject = process.platform === 'win32' && isUnityProject(project)
     const canShare = shared(agent, task)
     const codeTask = !task.contextTarget && task.kind === 'code'
+    const deliveryIndex = task.comments.findLastIndex(c => c.result)
+    const lastDelivery = task.comments[deliveryIndex]?.result
+    const wholeProjectCode = codeTask && (agent.fullAccess === true || (review && lastDelivery?.wholeProject === true))
     const cardPaths = (card, code) => codeRefs(card, project,[card.gitBranch,card.gitBase]).filter(s => code || fs.existsSync(path.join(project, s.rel)) ||
       s.rel.includes(path.sep) || (card.refs || []).some(r => localPath(r, project) === path.join(project, s.rel)))
-    const scopes = branchFx ? [] : cardPaths(task, codeTask)
+    const scopes = branchFx || wholeProjectCode ? [] : cardPaths(task, codeTask)
     await pruneScratch(workRoot)
     signal.throwIfAborted()
     const root = fs.mkdtempSync(path.join(workRoot, 'run-'))
@@ -1569,8 +1613,6 @@ class Scheduler {
       if (!codeTask && !branchFx) fs.mkdirSync(deliverables, { recursive: true })
       const refsWithPaths = (card, specified) => [...new Set([...(card.refs || []).filter(r => localPath(r, project) !== project),
         ...specified.filter(s => s.rel && fs.existsSync(path.join(project, s.rel))).map(s => s.rel.replaceAll(path.sep, '/'))])]
-      const deliveryIndex = task.comments.findLastIndex(c => c.result)
-      const lastDelivery = task.comments[deliveryIndex]?.result
       const lastReview = !review && task.kind === 'image' && deliveryIndex >= 0 &&
         task.comments.slice(deliveryIndex + 1).findLast(comment => comment.outcome === 'changes' &&
           (comment.source === 'review' || office.agents.some(agent => agent.id === comment.agentId && agent.role === 'reviewer')))
@@ -1657,6 +1699,7 @@ class Scheduler {
             readMessages: answeredQuestions.map(q=>q.answerId),
             prompt: [
               'Проверьте, достаточно ли ответов пользователя, чтобы выполнить именно запрошенную работу. Это только уточнение: не выполняйте задачу, не вызывайте инструменты и не меняйте файлы.',
+              wholeProjectCode ? 'Исполнителю доступна вся рабочая папка проекта. Упоминания файлов в карточке служат ориентирами. Вопрос о расширении scopedPaths уже снят.' : '',
               'Верните complete и пустой questions только если ответы однозначно снимают все вопросы, влияющие на результат. Не принимайте уклончивые, бессвязные, неполные или противоречивые ответы за согласие. Не выбирайте вариант за пользователя. Если всё ещё неясен объём, результат или важное ограничение, верните needs_input с конкретными оставшимися вопросами; уже прояснённое не спрашивайте снова. Предложите варианты, где это помогает. Верните пустой files.',
               blendAttachments.length ? blendGuidance : '',
               JSON.stringify({ title: task.title, description: task.description, criteria: TaskRequirements.criteria(task), kind: task.kind,
@@ -1682,6 +1725,24 @@ class Scheduler {
       const reviewCards = review && lastDelivery?.createdCardIds?.length
       const linkedDrafts = (assignedAdmin || reviewCards) ? office.tasks.filter(t=>t.adminOrigin?.sourceId===task.id)
         .map(({cardId,title,description,kind,criteria,status,assignedAgentId})=>({cardId,title,description,kind,criteria,status,assignedAgentId})) : []
+      const cardContext = { cardId: task.cardId, title: task.title, instructions: task.description, acceptance: TaskRequirements.acceptance(requirements),
+          ...(agentInstructions && { agentInstructions }),
+          ...(assignedAdmin && { executors:this.store.discussionExecutors(office),
+            openQuestions:previousComments.flatMap(c=>(c.questions || []).filter(q=>!q.answerId).map(q=>q.text)) }),
+          ...((assignedAdmin || reviewCards) && {linkedDrafts}),
+          ...(reviewCards && {deliveredCardIds:lastDelivery.createdCardIds}),
+          requirements: Object.fromEntries(TaskRequirements.entries(requirements)), kind: task.kind, tags: task.tags,
+          ...(context && { targetCard: context.view, proposedSupplement: task.contextDraft?.supplement || '' }),
+          ...(!target && agent.fullAccess && agent.writable && { projectDirectory:project }),
+          ...(direct && { excludedProjectPaths: protectedRoots.filter(r => within(project, r)).map(r => path.relative(project, r)) }),
+          refs: task.refs, scopedPaths: scopes.map(s => s.rel), materials: files.map(relFile), comments: previous, officeContext,
+          ...(sourceResult && { approvedSource: { cardId: sourceResult.cardId, title: sourceResult.title,
+            version: sourceResult.number, body: cleanText(sourceResult.body, 24000) } }),
+          clarificationAnswers, blendAttachments, imageMaterials,
+          previousResultText: lastDelivery?.body || undefined,
+          revisionRequest: revision?.text,
+          ...(imageBase && { imageBase: { version: imageBase.number, variant: imageBase.variant } }),
+          relatedTasks: relatedContext, colleagues: names }
       const instructions = [
         gitRepo ? 'Рабочая ветка Git: '+(branch || 'detached HEAD')+'. Выбор ветки уже выполнен офисом до подготовки файлов. Для проверки используйте office_git. Не меняйте ветку и индекс из оболочки. Если явно запрошен коммит, используйте office_request_commit, перечислите свои изменённые файлы в files. Офис создаст коммит после переноса файлов и запишет его номер в обсуждение.' : '',
         assignedAdmin ? 'Вы назначены Админом. Если поручено создать задачи, вызовите office_create_card для каждой. Передайте исполнителю подготовленный контекст в description, требования в criteria. Используйте executors для назначения. Создавайте только задачи, запрошенные в поручении. Учитывайте уже созданные linkedDrafts при повторном запуске. Подтверждайте создание только по номерам, которые вернул офис.' : '',
@@ -1696,12 +1757,12 @@ class Scheduler {
         sourceResult ? 'approvedSource описывает одобренную версию исходной карточки. Используйте её и приложенные материалы как источник для текущего поручения.' : '',
         canShare ? 'Для смежных задач можно задать вопрос согласившемуся коллеге через ask_office_agent.' :
           'Начинайте с чистого контекста. Используйте текущую карточку, её материалы и предоставленную область проекта.',
-        projectAccess ? 'Без явно заданных путей область задачи — вся привязанная папка проекта. Для изучения используйте office_list_project и office_read_project. Служебные папки Minion hub, его база карточек, учётные данные и память других агентов исключены из задачи.' : '',
+        projectAccess ? 'Область задачи — вся рабочая папка проекта. Для изучения используйте office_list_project и office_read_project. Служебные папки Minion hub, его база карточек, учётные данные и память других агентов исключены из задачи.' : '',
         projectContext.overview || projectContext.documents?.length ? 'Начните с документации проекта в officeContext.documents и общего описания в officeContext.overview. В office_read_project полный текст доступен по пути @office/<path>. Это справочные материалы офиса. Сверяйте сведения с файлами текущей рабочей ветки.' : '',
         materialRoots.length ? 'В officeContext перечислены общие папки офиса. Перед работой проверьте папку «Инструкции», если она содержит материалы. Референсы и другие файлы открывайте по мере необходимости. Для доступа к этим папкам используйте office_list_project и office_read_project с относительным путём из officeContext. Эти материалы доступны для чтения в рамках карточки.' : '',
         target ? 'Целевая карточка указана явно. Используйте её как источник требований. Подготовьте только дополнительный контекст для её описания. Выполнение самой целевой задачи остаётся за её исполнителем. Сохраняйте действующие требования и опирайтесь на доступные факты.' :
           branchFx ? 'Рабочая папка — выбранная ветка проекта. Используйте её текущие файлы, включая незакоммиченные правки. Сохраняйте FX по проектным путям, перечислите свои файлы в files. Предыдущий результат доступен в материалах last-result для сверки и переноса нужных изменений.' :
-          codeTask ? (direct ? 'Рабочая папка — каталог проекта, выделенный этой карточке.' :
+          codeTask ? (direct ? 'Рабочая папка — каталог проекта, выделенный этой карточке. Пути в описании и ссылках служат ориентирами. Изучайте все нужные файлы здесь и сохраняйте изменения по их проектным путям, если вам разрешена запись.' :
           'Рабочая папка содержит копию только разрешённых путей. Изменения переносятся обратно только в эти пути. При необходимости других путей запросите уточнение.') :
           'Рабочая папка изолирована. Записывайте все конечные файлы и сопутствующие ресурсы в deliverables/, сохраняя структуру каталогов.',
         imageBase ? (review ?
@@ -1720,25 +1781,13 @@ class Scheduler {
           'Сравните каждый итоговый кадр из imageMaterials.deliverables с приложенными imageMaterials.references и заданием. При серии вариантов оцените рядом, достаточно ли различаются силуэты, конструкция или другие запрошенные признаки, сохраняя общие условия сравнения. Возвращайте changes только за конкретное несоответствие заданию, эталону или видимый дефект, мешающий использовать кадр как референс: нарушенный масштаб, пересечение деталей, опоры без контакта, нелогичные проходы или нечитаемая графика. Назовите файл или вариант и видимую проблему. Выбор художественного направления оставьте пользователю; не требуйте правок из личных предпочтений и не повторяйте уже исправленные замечания.' :
           'Используйте встроенный генератор изображений, когда он доступен. Перед генерацией изучите приложенные imageMaterials.references и передайте генератору нужные изображения как визуальные референсы. В запросе укажите, какие признаки взять из каждого (масштаб, формы, материалы, детализация). Предыдущие imageMaterials.deliverables используйте как основу только там, где требуется доработка существующего кадра. Если пользователь просит варианты, сделайте всю запрошенную серию для его выбора: заранее определите, чем отличается каждый вариант, а общие условия сравнения сохраняйте. Сравните кадры между собой, проверьте видимые дефекты и исправьте или замените проблемные кадры до сдачи. Перечисляйте в files только итоговые файлы из deliverables/. Используйте needs_input только при блокирующей нехватке данных.') : '',
         'Ответьте JSON по выданной схеме. В summary начните с вывода или нужного от пользователя действия. Пишите простым русским языком, 1–3 короткими предложениями, ориентир — до 350 знаков. Если ревьюер возвращает задачу на доработку, в summary укажите исполнителю, что именно изменить. Подробности, ход работы и источники оставляйте в самом результате. Если в комментарии нужна ссылка, дайте ей короткое понятное имя в Markdown. В files перечислите пути к итоговым файлам.',
-        JSON.stringify({ cardId: task.cardId, title: task.title, instructions: task.description, acceptance: TaskRequirements.acceptance(requirements),
-          ...(agentInstructions && { agentInstructions }),
-          ...(assignedAdmin && { executors:this.store.discussionExecutors(office),
-            openQuestions:previousComments.flatMap(c=>(c.questions || []).filter(q=>!q.answerId).map(q=>q.text)) }),
-          ...((assignedAdmin || reviewCards) && {linkedDrafts}),
-          ...(reviewCards && {deliveredCardIds:lastDelivery.createdCardIds}),
-          requirements: Object.fromEntries(TaskRequirements.entries(requirements)), kind: task.kind, tags: task.tags,
-          ...(context && { targetCard: context.view, proposedSupplement: task.contextDraft?.supplement || '' }),
-          ...(!target && agent.fullAccess && agent.writable && { projectDirectory:project }),
-          ...(direct && { excludedProjectPaths: protectedRoots.filter(r => within(project, r)).map(r => path.relative(project, r)) }),
-          refs: task.refs, scopedPaths: scopes.map(s => s.rel), materials: files.map(relFile), comments: previous, officeContext,
-          ...(sourceResult && { approvedSource: { cardId: sourceResult.cardId, title: sourceResult.title,
-            version: sourceResult.number, body: cleanText(sourceResult.body, 24000) } }),
-          clarificationAnswers, blendAttachments, imageMaterials,
-          previousResultText: lastDelivery?.body || undefined,
-          revisionRequest: revision?.text,
-          ...(imageBase && { imageBase: { version: imageBase.number, variant: imageBase.variant } }),
-          relatedTasks: relatedContext, colleagues: names })
+        JSON.stringify(cardContext)
       ].filter(Boolean)
+      if (!review) {
+        saveJSON(path.join(workRoot,'worker-context.json'), {
+          agentId:agent.id, boundRoot, branch, skills, cardContext
+        })
+      }
       let lastProgress = 0
       const result = await this.runModel(job, agent, {
         cwd, prompt: instructions.join('\n\n'), model: agent.model, effort: agent.effort, writable: !target && agent.writable,
@@ -1958,6 +2007,7 @@ class Scheduler {
       if (changedImageReport) comment.outcome = 'complete'
       const summaryOnly = !body && !(task.outputs || []).some(f => f.batchId === task.latestBatch)
       comment.result = { batchId: task.latestBatch, request: revisionId, ...(gitRepo && {gitBranch:branch}), ...(gitFiles && {gitFiles}), ...(gitCommit && {gitCommit}),
+        ...(codeTask && direct && { wholeProject:true }),
         body: body || (summaryOnly ? report.summary : ''), summaryOnly, ...(cardIds.length && { createdCardIds:cardIds }), ...(imageBase && { imageBase }) }
       delete task.revisionRequest
       task.status = REVIEW
