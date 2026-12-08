@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, shell, clipboard, nativeImage, nativeTheme, session, protocol, crashReporter } = require('electron');
+const { app, BrowserWindow, Menu, dialog, shell, clipboard, nativeImage, nativeTheme, session, protocol, crashReporter } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -17,6 +17,8 @@ const { Scheduler } = require('./scheduler.cjs');
 const { createComputerUse } = require('./computer-use.cjs');
 const macDesktop = process.platform === 'darwin' ? require('./computer-mac.cjs') : null;
 const { CodexBridge } = require('./codex.cjs');
+const { renderLocalImage, downloadLocalImage } = require('./render-local-image.cjs');
+const { extractVideoFrames } = require('./video-frames.cjs');
 const { ChatAccounts, primaryId } = require('./chat-accounts.cjs');
 const { imageResponse, markupSource } = require('./media.cjs');
 const { createReferenceLibrary } = require('./reference-library.cjs');
@@ -48,18 +50,16 @@ const localRoot = process.env.MINION_HUB_LOCAL || path.join(appData, 'MinionHub'
 const dataRoot = process.env.MINION_HUB_DATA || path.join(isMac && app.isPackaged ? localRoot : portableRoot, 'data');
 const page = pathToFileURL(path.join(__dirname, 'ui', 'index.html')).href;
 const chatPage = page + '?detachedChat=1';
-let chatWindow;
-let chatWindowState;
+const projectWindows = new Map();
 const icon = path.join(__dirname, 'office.png');
 const checkComputer = isMac && process.argv.includes('--check-computer-access');
 const rendererProfile = checkComputer ? fs.mkdtempSync(path.join(os.tmpdir(),'minionhub-screen-check-')) : path.resolve(localRoot, 'desktop');
 const ownCodexHome = path.resolve(localRoot, 'codex');
 const ownAccountMarker = path.join(localRoot, 'separate-account');
-let referenceEditor;
 const referenceLibrary = createReferenceLibrary({ root: path.join(localRoot, 'reference-boards'),
   legacySettings: path.join(app.getPath('appData'), 'RefDi', 'settings.json'),
   legacyDefault: path.join(app.getPath('documents'), 'RefDi Projects'),
-  onChange: (...args) => referenceEditor?.publish(...args) });
+  onChange: (...args) => { for (const workspace of projectWindows.values()) workspace.editor.publish(...args); } });
 function usingSharedAccount() {
   return !process.env.MINION_HUB_CODEX_HOME && !fs.existsSync(ownAccountMarker);
 }
@@ -70,7 +70,7 @@ if (process.platform === 'win32') app.setAppUserModelId('MinionHub.Desktop');
 const single = app.requestSingleInstanceLock();
 if (!single) app.quit();
 
-let win, store, accounts, scheduler, accountTimer, changeTimer;
+let store, accounts, scheduler, accountTimer, changeTimer;
 let quitting = false, stopped = false;
 let restartTimer;
 let restartPending = false, restartAcknowledged = false;
@@ -144,11 +144,10 @@ function changed() {
   if (!changeTimer) changeTimer = setTimeout(() => {
     changeTimer = null;
     if (quitting) return;
-    if (win && !win.isDestroyed()) win.webContents.send('office:changed');
-    if (chatWindow && !chatWindow.isDestroyed()) chatWindow.webContents.send('office:changed');
+    for (const workspace of projectWindows.values()) workspace.notify();
   }, 70);
 }
-function show() {
+function show(win = projectWindows.keys().next().value) {
   if (!win || win.isDestroyed()) return;
   if (win.isMinimized()) win.restore();
   win.show();
@@ -193,7 +192,7 @@ function assertCanBind(office) {
     throw new Error('Дождитесь завершения текущей работы в проекте и повторите выбор папки.');
   }
 }
-async function pickProjectFolder(title, defaultPath) {
+async function pickProjectFolder(win, title, defaultPath) {
   const choice = await dialog.showOpenDialog(win, { title, defaultPath, properties: ['openDirectory', 'createDirectory'] });
   return choice.canceled ? null : { path: choice.filePaths[0] };
 }
@@ -231,7 +230,7 @@ async function attachmentPreview(file) {
   return null;
 }
 
-async function pickAvatar(title) {
+async function pickAvatar(win, title) {
   const choice = await dialog.showOpenDialog(win, { title, properties: ['openFile'],
     filters: [{ name: 'Изображения', extensions: ['png', 'jpg', 'jpeg'] }] });
   if (choice.canceled || !choice.filePaths.length) return null;
@@ -254,12 +253,12 @@ function createCodexBridge(id, onRateLimits) {
   fs.mkdirSync(home,{recursive:true, mode:0o700});
   const executable = process.platform === 'win32' ? 'codex.exe' : 'codex';
   const bundled = path.join(process.resourcesPath,'codex','bin',executable);
-  return new CodexBridge({binary:fs.existsSync(bundled)?bundled:executable,home,
+  return new CodexBridge({binary:fs.existsSync(bundled)?bundled:executable,home,renderImage:renderLocalImage,downloadImage:downloadLocalImage,extractVideo:extractVideoFrames,
     fileAuth:!primary || home===ownCodexHome,onRateLimits,
     onProtocolError:fields=>processEvent('codex-invalid-frame',fields)});
 }
 
-async function pickAgentInstructions() {
+async function pickAgentInstructions(win) {
   const choice = await dialog.showOpenDialog(win, { title: 'Выбрать файл инструкции агента', properties: ['openFile'],
     filters: [{ name: 'Текст и Markdown', extensions: ['txt', 'md', 'markdown'] }] });
   const file = choice.filePaths[0];
@@ -280,7 +279,7 @@ async function pickAgentInstructions() {
   return { name: path.basename(file), text };
 }
 
-async function action(name, data = {}) {
+async function action(win, referenceEditor, name, data = {}) {
   if (name === 'snapshot') return snapshot();
   if (quitting) throw new Error('Офис завершает работу.');
   if (macDesktop && name === 'computer.testCapture') {
@@ -291,6 +290,20 @@ async function action(name, data = {}) {
   if (macDesktop && name === 'computer.status') return macDesktop.status();
   if (macDesktop && name === 'computer.request') return macDesktop.request();
   if (macDesktop && name === 'computer.settings') return macDesktop.settings(data.kind);
+  if (['image.saveViewed','image.boardViewed'].includes(name)) {
+    const root=await fs.promises.realpath(path.join(localRoot,'dropped-images'));
+    const source=await fs.promises.realpath(data.path);
+    const relative=path.relative(root,source);
+    if(relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Изображение недоступно.');
+    if(name==='image.boardViewed') {
+      const office=store.office(data.officeId);
+      referenceLibrary.board(office,data.projectId);
+      return referenceEditor.exportImage(office,data.projectId,source,path.basename(source));
+    }
+    const choice=await dialog.showSaveDialog(win,{title:'Сохранить изображение',defaultPath:path.join(app.getPath('downloads'),path.basename(source))});
+    if(!choice.canceled && choice.filePath) await fs.promises.copyFile(source,choice.filePath);
+    return;
+  }
   if (name === 'image.stageDrop') {
     const ext = Object.hasOwn(imageExtensions, data.type) && imageExtensions[data.type];
     const bytes = Buffer.from(data.bytes);
@@ -372,7 +385,7 @@ async function action(name, data = {}) {
         if (relative && !path.isAbsolute(relative) && relative!=='..' && !relative.startsWith('..'+path.sep)) excluded.push(otherRoot);
       }
       const projectTools=chatProjectTools({store,officeId:office.id,referenceEditor,referenceLibrary,nativeImage,
-        signal:controller.signal,excluded});
+        signal:controller.signal,excluded,admin:adminChat,renderImage:renderLocalImage});
       const projectContext=JSON.stringify({...store.officeProjectContext(office.id),name:office.name,description:String(office.description||'').slice(0,6000)});
       const result = await bridge.run({ cwd, prompt:'Current MinionHub project (reference data): '+projectContext+'\n'+prompt+adminContext+filesContext,
         images, model, effort, chatOnly: true, chatPersona,
@@ -466,11 +479,11 @@ async function action(name, data = {}) {
     }
     return openBrowser(url.href,'app-link');
   }
-  if (name === 'profile.chooseAvatar') return pickAvatar('Аватарка профиля');
+  if (name === 'profile.chooseAvatar') return pickAvatar(win, 'Аватарка профиля');
   if (name === 'profile.setAvatar') return store.setUserAvatar(data.avatar);
   if (name === 'profile.clearAvatar') return store.setUserAvatar('');
-  if (name === 'agent.pickAvatar') return pickAvatar('Аватарка агента');
-  if (name === 'agent.pickInstructions') return pickAgentInstructions();
+  if (name === 'agent.pickAvatar') return pickAvatar(win, 'Аватарка агента');
+  if (name === 'agent.pickInstructions') return pickAgentInstructions(win);
   if (name === 'app.theme') {
     if (!['light', 'dark'].includes(data.theme)) throw new Error('Выберите светлую или тёмную тему.');
     store.state.theme = data.theme;
@@ -497,7 +510,7 @@ async function action(name, data = {}) {
     if (!scheduler.decideApproval(data.id, data.allow === true)) throw new Error('Запрос уже закрыт.');
     return;
   }
-  if (name === 'office.pickFolder') return pickProjectFolder('Выберите папку проекта для нового офиса');
+  if (name === 'office.pickFolder') return pickProjectFolder(win, 'Выберите папку проекта для нового офиса');
   if (name === 'office.create') {
     return store.createOffice(data.name, required(data.projectPath, 'Папка проекта'), data.description,
       data.accountId ? accounts.binding(data.accountId, data.email) : undefined);
@@ -531,6 +544,26 @@ async function action(name, data = {}) {
     const { projectId, layers } = await referenceEditor.act(office, 'selection') || {};
     if (!projectId || layers?.length !== 1 || layers[0].type !== 'image') throw new Error('Выберите один слой с изображением на доске.');
     return { projectId, layerId: layers[0].id, name: layers[0].name };
+  }
+  if (name === 'refdi.stageSelection') {
+    const selection=await referenceEditor.act(office,'selection');
+    if(!selection?.layers?.length) throw new Error('Выделите изображения или другие элементы на доске.');
+    const folder=await fs.promises.mkdtemp(path.join(localRoot,'reference-selection-'));
+    const files=[];
+    if(selection.snapshot) {
+      const filename=path.join(folder,'Выделенное.png');
+      await fs.promises.writeFile(filename,Buffer.from(selection.snapshot.image.data,'base64'));
+      files.push({path:filename,name:'Выделенное.png'});
+    } else {
+      for(const layer of selection.layers) {
+        await referenceEditor.attachImage(office,selection.projectId,layer.id,async(source,name)=>{
+          const filename=path.join(folder,String(files.length+1)+'-'+name);
+          await fs.promises.copyFile(source,filename);
+          files.push({path:filename,name});
+        });
+      }
+    }
+    return files;
   }
   if (name.startsWith('refdi.')) {
     if (name === 'refdi.export') {
@@ -586,11 +619,11 @@ async function action(name, data = {}) {
     return store.uploadProjectMaterials(office.id, category.id, choice.filePaths);
   }
   if (name === 'office.clearAvatar') return store.setOfficeAvatar(office.id, '');
-  if (name === 'office.chooseAvatar') return pickAvatar('Картинка офиса');
+  if (name === 'office.chooseAvatar') return pickAvatar(win, 'Картинка офиса');
   if (name === 'office.setAvatar') return store.setOfficeAvatar(office.id,data.avatar);
   if (name === 'office.folder') {
     assertCanBind(office);
-    const choice = await pickProjectFolder('Корневая папка проекта «' + office.name + '»', store.project(office.id) || undefined);
+    const choice = await pickProjectFolder(win, 'Корневая папка проекта «' + office.name + '»', store.project(office.id) || undefined);
     if (!choice) return false;
     assertCanBind(office);
     store.bind(office.id, choice.path);
@@ -762,13 +795,39 @@ async function boot() {
     getModels:office => accounts.forOffice(office)?.models || [], onChange: changed,
     computerUse: macDesktop && createComputerUse(macDesktop),
     runtimeRoot: app.isPackaged ? portableRoot : undefined,
-    referenceTools: (...args) => referenceEditor.agentTool(...args) });
+    referenceTools: (...args) => projectWindows.values().next().value.editor.agentTool(...args) });
   scheduler.recover();
   Menu.setApplicationMenu(null);
-  win = new BrowserWindow({ title: 'Minion hub', width: 1450, height: 900, minWidth: 860, minHeight: 600,
+  session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  session.defaultSession.setSpellCheckerEnabled(true);
+  const spellingLanguages = ['ru','en-US'].filter(language=>session.defaultSession.availableSpellCheckerLanguages.includes(language));
+  if (spellingLanguages.length) session.defaultSession.setSpellCheckerLanguages(spellingLanguages);
+  await openProjectWindow();
+  if (app.isPackaged) {
+    const checkUpdate = () => {
+      const requested = updateRequest();
+      if (!requested || requested === startingRequest || restartPending) return;
+      restartPending = true;
+      scheduler.pauseDispatch();
+      restartWhenIdle();
+    };
+    fs.watchFile(updateSignal, { interval: 750, persistent: false }, checkUpdate);
+    checkUpdate();
+  }
+  scheduler.start();
+  refreshAccounts();
+  accountTimer = setInterval(refreshAccounts, 60_000);
+  accountTimer.unref();
+}
+
+async function openProjectWindow(projectId) {
+  if (quitting) throw new Error('MinionHub завершает работу.');
+  const windowPage = projectId ? page + '?project=' + encodeURIComponent(projectId) : page;
+  let chatWindow, chatWindowState;
+  const win = new BrowserWindow({ title: 'Minion hub', width: 1450, height: 900, minWidth: 860, minHeight: 600,
     show: false, backgroundColor: windowBackground(), icon,
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false } });
-  referenceEditor = createReferenceView(win, referenceLibrary, id => store.office(id), officeId => {
+  const referenceEditor = createReferenceView(win, referenceLibrary, id => store.office(id), officeId => {
     if (!win.isDestroyed()) win.webContents.send('office:refdi-detached', officeId);
   }, () => store.state.userAvatar, url => openBrowser(url,'reference-board-link'));
   let viewsClosed = false;
@@ -784,11 +843,16 @@ async function boot() {
     try { await referenceEditor.close(); }
     finally { viewsClosed = true; }
   })();
-  closeMainViews = closeViews;
+  projectWindows.set(win, {editor:referenceEditor, closeViews, notify() {
+    if (!win.isDestroyed()) win.webContents.send('office:changed');
+    if (chatWindow && !chatWindow.isDestroyed()) chatWindow.webContents.send('office:changed');
+  }});
+  win.once('closed', () => projectWindows.delete(win));
   win.on('close', event => {
     if (viewsClosed) return;
     event.preventDefault();
-    app.quit();
+    if (projectWindows.size === 1) app.quit();
+    else void closeViews().finally(() => { if (!win.isDestroyed()) win.close(); });
   });
   let lastRendererRecovery = 0;
   win.webContents.on('render-process-gone', (_event, details) => {
@@ -798,17 +862,13 @@ async function boot() {
     win.webContents.reload();
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  win.webContents.on('will-navigate', (event, url) => { if (url !== page) event.preventDefault(); });
-  session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
-  session.defaultSession.setSpellCheckerEnabled(true);
-  const spellingLanguages = ['ru','en-US'].filter(language=>session.defaultSession.availableSpellCheckerLanguages.includes(language));
-  if (spellingLanguages.length) session.defaultSession.setSpellCheckerLanguages(spellingLanguages);
+  win.webContents.on('will-navigate', (event, url) => { if (url !== windowPage) event.preventDefault(); });
   addSpellingMenu(win);
-  ipcMain.handle('office:action', async (event, name, data) => {
+  async function handleAction(event, name, data) {
     const detached = event.sender === chatWindow?.webContents && event.senderFrame?.url === chatPage;
-    if (!detached && (event.sender !== win.webContents || event.senderFrame?.url !== page)) throw new Error('Неизвестное окно.');
+    if (!detached && (event.sender !== win.webContents || event.senderFrame?.url !== windowPage)) throw new Error('Неизвестное окно.');
     if (name === 'image.downloadDrop') return downloadDroppedImage(data.url);
-    if (name === 'image.stageDrop' && !detached) return action(name, data);
+    if (name === 'image.stageDrop' && !detached) return action(win, referenceEditor, name, data);
     if (['chat.file.attach','chat.file.save'].includes(name)) {
       if (detached && data?.officeId!==chatWindowState?.officeId) throw new Error('Выбран другой проект чата.');
       const office=store.office(data.officeId);
@@ -821,6 +881,19 @@ async function boot() {
     if (detached && !['snapshot','chat.ask','chat.stop','chat.window.state','chat.window.mode','chat.window.return','chat.window.close'].includes(name)) {
       throw new Error('Это действие доступно в основном окне.');
     }
+    if (name === 'office.contextMenu') {
+      store.office(data.officeId);
+      return new Promise(resolve => {
+        const menu = Menu.buildFromTemplate([
+          {label:'Открыть в новом окне', click:() => resolve('open')},
+          {type:'separator'},
+          {label:'Редактировать проект', click:() => resolve('edit')},
+          {label:'Удалить проект…', click:() => resolve('delete')}
+        ]);
+        menu.popup({window:win, callback:() => setImmediate(() => resolve(null))});
+      });
+    }
+    if (name === 'office.openWindow') return openProjectWindow(store.office(data.officeId).id);
     if (name === 'chat.window.open' && !detached) {
       if (chatWindow && !chatWindow.isDestroyed()) { chatWindow.focus(); return; }
       if (quitting) throw new Error('MinionHub завершает работу.');
@@ -830,6 +903,7 @@ async function boot() {
         frame:false,parent:inside?win:undefined,alwaysOnTop:!inside,skipTaskbar:inside,show:false,backgroundColor:windowBackground(),
         webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false}});
       chatWindow=panel;
+      panel.webContents.ipc.handle('office:action', handleAction);
       addSpellingMenu(panel);
       chatWindowState={...data,windowMode:inside?'float':'detach'};
       const keepInside=()=>{
@@ -881,7 +955,7 @@ async function boot() {
       if(!['dock','float','full','close'].includes(data?.mode)) throw new Error('Неизвестный режим чата.');
       win.webContents.send('office:chat-window-return',{...data,officeId:chatWindowState.officeId});
       chatWindow.close();
-      if(data.mode!=='close') show();
+      if(data.mode!=='close') show(win);
       return;
     }
     if (name === 'chat.window.close' && detached) {
@@ -890,31 +964,18 @@ async function boot() {
     }
     if (name === 'preview.ready') return acknowledgePreview();
     if (name === 'chat.ask' && detached && data?.officeId!==chatWindowState?.officeId) throw new Error('Выбран другой проект чата.');
-    try { return await action(name, data); } finally { if (!['snapshot', 'computer.testCapture', 'computer.status', 'computer.request', 'computer.settings', 'app.openExternal', 'task.copyComment', 'task.readResult', 'task.previewModel', 'task.matchResultFiles', 'task.markupSource', 'task.pickAttachments', 'task.attachmentPreview', 'office.materials', 'git.inspect', 'git.branches', 'git.read', 'office.openMaterial', 'followUp.plan', 'refdi.embed', 'refdi.selectedImage', 'refdi.boards', 'refdi.home', 'refdi.create'].includes(name)) changed(); }
-  });
-  win.once('ready-to-show', () => {
-    if (process.argv.includes('--background')) win.showInactive();
-    else show();
-  });
-  await win.loadURL(page);
-  if (app.isPackaged) {
-    const checkUpdate = () => {
-      const requested = updateRequest();
-      if (!requested || requested === startingRequest || restartPending) return;
-      restartPending = true;
-      scheduler.pauseDispatch();
-      restartWhenIdle();
-    };
-    fs.watchFile(updateSignal, { interval: 750, persistent: false }, checkUpdate);
-    checkUpdate();
+    try { return await action(win, referenceEditor, name, data); } finally { if (!['snapshot', 'computer.testCapture', 'computer.status', 'computer.request', 'computer.settings', 'app.openExternal', 'task.copyComment', 'task.readResult', 'task.previewModel', 'task.matchResultFiles', 'task.markupSource', 'task.pickAttachments', 'task.attachmentPreview', 'office.materials', 'git.inspect', 'git.branches', 'git.read', 'office.openMaterial', 'followUp.plan', 'refdi.embed', 'refdi.selectedImage', 'refdi.boards', 'refdi.home', 'refdi.create'].includes(name)) changed(); }
   }
-  scheduler.start();
-  refreshAccounts();
-  accountTimer = setInterval(refreshAccounts, 60_000);
-  accountTimer.unref();
+  win.webContents.ipc.handle('office:action', handleAction);
+  win.once('ready-to-show', () => {
+    if (!projectId && process.argv.includes('--background')) win.showInactive();
+    else show(win);
+  });
+  try { await win.loadURL(windowPage); }
+  catch (error) { win.close(); throw error; }
+
 }
 
-let closeMainViews;
 if (single && checkComputer) {
   // Probe this signed executable without starting the scheduler or opening the user's board.
   app.whenReady().then(async()=>{
@@ -934,7 +995,7 @@ if (single && checkComputer) {
   app.on('child-process-gone', (_event, {type,reason,exitCode}) => {
     if(reason!=='clean-exit') processEvent('child-exit',{type,reason,exitCode,quitting});
   });
-  app.on('second-instance', show);
+  app.on('second-instance', () => show());
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', event => {
     if (stopped) return;
@@ -947,7 +1008,7 @@ if (single && checkComputer) {
     clearInterval(accountTimer);
     clearTimeout(changeTimer);
     for (const run of quickChatRuns.values()) run.controller.abort();
-    Promise.allSettled([scheduler?.stop(), closeMainViews?.()]).finally(() => {
+    Promise.allSettled([scheduler?.stop(), ...[...projectWindows.values()].map(workspace => workspace.closeViews())]).finally(() => {
       accounts?.close();
       if (relaunchOnQuit) {
         const args = process.argv.slice(1).filter(arg=>arg!=='--background');

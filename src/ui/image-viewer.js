@@ -1,6 +1,6 @@
 'use strict';
 
-function createImageViewer(dialog) {
+function createImageViewer(dialog,onExport) {
   const stage=dialog.querySelector('.image-stage');
   const title=dialog.querySelector('#image-title');
   const close=dialog.querySelector('#image-close');
@@ -28,6 +28,26 @@ function createImageViewer(dialog) {
   const undo=dialog.querySelector('#image-undo');
   const apply=dialog.querySelector('#image-apply');
   const error=dialog.querySelector('.image-markup-error');
+  const exportButtons=[...dialog.querySelectorAll('[data-image-export]')];
+  for(const button of exportButtons) button.addEventListener('click',async()=>{
+    const current=session;
+    if(!current || current.busy) return;
+    const panel=current.activePanel;
+    current.busy=true;
+    exportButtons.forEach(item=>item.disabled=true);
+    error.hidden=true;
+    try {
+      const blob=panel.canvas ? (await annotatedImage(panel,current.callbacks.loadSource)).blob :
+        await (await fetch(panel.image.src)).blob();
+      await onExport(button.dataset.imageExport,blob,title.textContent);
+    } catch(reason) {
+      error.textContent=reason.message||'Не удалось сохранить изображение.';
+      error.hidden=false;
+    } finally {
+      current.busy=false;
+      exportButtons.forEach(item=>item.disabled=false);
+    }
+  });
   let session;
   const defaultColor='#ff628a';
   const colors={brush:defaultColor,fill:null,outline:defaultColor};

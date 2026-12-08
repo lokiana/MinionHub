@@ -2,6 +2,9 @@ const fs = require('node:fs/promises');
 const { realpathSync } = require('node:fs');
 const path = require('node:path');
 const { Worker } = require('node:worker_threads');
+const os = require('node:os');
+const { randomUUID } = require('node:crypto');
+const { downloadDroppedImage } = require('./dropped-image.cjs');
 const { projectTools, referenceBoardTools, readProject, resolveProjectPath } = require('./scheduler.cjs');
 const ProjectGit = require('./project-git.cjs');
 const { resultVersions } = require('./results.cjs');
@@ -30,6 +33,19 @@ const tools = [
   },['cardId','id','kind'])
 ];
 
+const sourceProperties={
+  sourceCardId:string,fileId:string,kind:{type:'string',enum:['input','output']},
+  path:{type:'string',description:'Source path relative to this project.'},
+  url:{type:'string',description:'Direct HTTP(S) image URL.'}
+};
+const adminTools=[
+  tool('office_attach_file','Attach one existing card file, project file or downloaded image to a card in this project. Supply exactly one source: sourceCardId+fileId+kind, path, or url.',
+    {...sourceProperties,cardId:string},['cardId']),
+  tool('office_add_reference_image','Add an image from an existing card file, project file or direct image URL to a reference board in this project. SVG is converted to PNG.',
+    {...sourceProperties,boardId:string},['boardId']),
+  tool('office_copy_file_to_project','Copy a card or project file to a relative project destination, for example Инструкции/Live2D.md. Supply exactly one source. Set overwrite only for an explicit replacement request.',
+    {...sourceProperties,destination:string,overwrite:{type:'boolean'}},['destination'])
+];
 const boardNames = new Set(referenceBoardTools.map(item=>item.name));
 const picture = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
 const readable = /\.(txt|md|markdown|csv|tsv|json|xml|yaml|yml|rtf|log|ini|toml|cs|js|ts|py|html|css|shader|glsl|hlsl|gltf|obj|mtl|usda|svg)$/i;
@@ -88,7 +104,7 @@ async function readMaterial(filename, name, args, nativeImage, signal, readText)
   } finally { await handle.close(); }
 }
 
-function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, nativeImage, signal, excluded = [], consultation}) {
+function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, nativeImage, signal, excluded = [], admin=false, renderImage, consultation}) {
   store.office(officeId);
   const boundProject = store.project(officeId);
   const folder = consultation ? consultation.project : boundProject;
@@ -101,6 +117,9 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
     if (item===listProject || item.name===readProjectFile.name) return Boolean(project);
     return !consultation || boardNames.has(item.name) || ['office_read_card','office_read_card_file'].includes(item.name);
   });
+  const writableTools=admin && !consultation ? adminTools.filter(item=>project || item.name!=='office_copy_file_to_project') : [];
+  const enabledTools=[...available,...writableTools];
+  const enabledNames=new Set(enabledTools.map(tool=>tool.name));
   function card(office, id) {
     const key = String(id || '').trim().toLowerCase();
     const task = office.tasks.find(item=>item.cardId.toLowerCase()===key);
@@ -108,12 +127,84 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
     return task;
   }
   return {
-    tools:available,
+    tools:enabledTools,
     async call(name,args={}) {
       signal?.throwIfAborted();
-      if (!available.some(tool=>tool.name===name)) throw new Error('Инструмент недоступен в чате.');
+      if (!enabledNames.has(name)) throw new Error('Инструмент недоступен в чате.');
       const current = store.office(officeId);
       if (consultation && !current.tasks.includes(consultation.task)) throw new Error('Карточка больше недоступна.');
+      if(writableTools.some(tool=>tool.name===name)) {
+        const folder=await fs.mkdtemp(path.join(os.tmpdir(),'minion-chat-file-'));
+        try {
+          if(store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта изменилась.');
+          if([Boolean(args.sourceCardId || args.fileId),Boolean(args.path),Boolean(args.url)].filter(Boolean).length!==1) throw new Error('Укажите один источник файла.');
+          let source,displayName;
+          if(args.sourceCardId || args.fileId) {
+            const task=card(current,args.sourceCardId);
+            if(!['input','output'].includes(args.kind)) throw new Error('Укажите вид файла.');
+            const record=(args.kind==='input'?task.attachments:task.outputs)?.find(file=>file.id===args.fileId);
+            if(!record) throw new Error('Файл отсутствует в карточке текущего проекта.');
+            source=store.file(officeId,task.id,record.id,args.kind);
+            displayName=path.basename(record.name);
+          } else if(args.path) {
+            if(!project) throw new Error('Привяжите папку проекта.');
+            source=resolveProjectPath({path:args.path},project,protectedRoots);
+            displayName=path.basename(source);
+          } else {
+            const image=await downloadDroppedImage(args.url);
+            signal?.throwIfAborted();
+            source=path.join(folder,image.name);displayName=image.name;
+            await fs.writeFile(source,image.bytes);
+          }
+          if(!(await fs.stat(source)).isFile()) throw new Error('Нужен обычный файл.');
+          signal?.throwIfAborted();
+          if(name==='office_attach_file') {
+            const target=card(current,args.cardId);
+            const file=store.addFile(officeId,target.id,source,displayName,false);
+            return JSON.stringify({cardId:target.cardId,file:fileInfo(file,'input')});
+          }
+          if(name==='office_add_reference_image') {
+            referenceLibrary.board(current,args.boardId);
+            if(/\.svg$/i.test(displayName) && renderImage) {
+              const svg=path.join(folder,'source.svg');
+              await fs.copyFile(source,svg);
+              const result=await renderImage(folder,{source:'source.svg',output:'preview.png',width:1600,height:1200},signal);
+              source=result.file;displayName=displayName.replace(/\.svg$/i,'.png');
+            }
+            await referenceEditor.exportImage(current,args.boardId,source,displayName);
+            return JSON.stringify({boardId:args.boardId,name:displayName,added:true});
+          }
+          if(!project || typeof args.destination!=='string' || !args.destination) throw new Error('Укажите путь назначения в проекте.');
+          if(path.isAbsolute(args.destination) || /[:\x00-\x1f]/.test(args.destination) || args.destination.split(/[\\/]/).some(part=>part.toLowerCase()==='.git' || /[. ]$/.test(part))) throw new Error('Укажите относительный путь внутри проекта.');
+          const destination=path.resolve(project,args.destination);
+          let parent=path.dirname(destination);
+          while(!require('node:fs').existsSync(parent)) {
+            const next=path.dirname(parent);
+            if(next===parent) throw new Error('Папка назначения недоступна.');
+            parent=next;
+          }
+          resolveProjectPath({path:path.relative(project,parent)||'.'},project,protectedRoots);
+          const relative=path.relative(project,destination);
+          if(!relative || relative==='..' || relative.startsWith('..'+path.sep) || path.isAbsolute(relative) ||
+              protectedRoots.some(root=>destination===root || destination.startsWith(root+path.sep))) throw new Error('Путь назначения вне доступной папки проекта.');
+          await fs.mkdir(path.dirname(destination),{recursive:true});
+          if(require('node:fs').existsSync(destination)) {
+            resolveProjectPath({path:path.relative(project,destination)},project,protectedRoots);
+            if(!args.overwrite) {
+              if((await fs.readFile(source)).equals(await fs.readFile(destination))) return JSON.stringify({path:relative,copied:true,unchanged:true});
+              throw new Error('Файл уже существует. Для запрошенной замены укажите overwrite.');
+            }
+          }
+          const temporary=destination+'.'+randomUUID()+'.tmp';
+          try {
+            await fs.copyFile(source,temporary);
+            signal?.throwIfAborted();
+            if(args.overwrite) await fs.rename(temporary,destination);
+            else { await fs.copyFile(temporary,destination,require('node:fs').constants.COPYFILE_EXCL); }
+          } finally { await fs.unlink(temporary).catch(()=>{}); }
+          return JSON.stringify({path:relative,copied:true});
+        } finally { await fs.rm(folder,{recursive:true,force:true}); }
+      }
       if (name===moveReferences.name) {
         const {boardId,layerIds,dx,dy}=args;
         if (typeof boardId!=='string' || !boardId || !Array.isArray(layerIds) ||

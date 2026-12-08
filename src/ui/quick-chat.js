@@ -402,7 +402,7 @@ async function attachQuickChatFiles(chat, files) {
 }
 
 function floatChatAboveReferences() {
-  if(detachedQuickChat || quickChatWindowOpen || view!=='references' || !floatingChatOpen ||
+  if(detachedQuickChat || dialog.open || imageViewer.open || quickChatWindowOpen || view!=='references' || !floatingChatOpen ||
     floatingChatMode!=='float' || chatHistory.some(chat=>chat.pending)) return;
   const rect=main.querySelector('.quick-chat-floating.float')?.getBoundingClientRect();
   const position=rect && {x:rect.left,y:rect.top};

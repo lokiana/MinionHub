@@ -21,7 +21,7 @@ contextBridge.exposeInMainWorld('refdi', {
   saveBoard: data => invoke('saveBoard', data),
   openBoard: () => invoke('openBoard'),
   saveImage: data => invoke('saveImage', data),
-  requestAttach: () => invoke('requestAttach'),
+  requestAttach: mode => invoke('requestAttach',mode),
   requestChat: () => invoke('requestChat'),
   pickImages: () => invoke('pickImages'),
   downloadDroppedImage: url => invoke('downloadDroppedImage', url),

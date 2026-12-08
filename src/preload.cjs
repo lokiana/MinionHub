@@ -11,7 +11,7 @@ contextBridge.exposeInMainWorld('office', {
     ipcRenderer.on('office:changed', callback);
     return () => ipcRenderer.removeListener('office:changed', callback);
   },
-  onReferenceAttach: listener => ipcRenderer.on('office:reference-attach', (_event, id) => listener(id)),
+  onReferenceAttach: listener => ipcRenderer.on('office:reference-attach', (_event, id, mode) => listener(id, mode)),
   onReferenceChat: listener => ipcRenderer.on('office:reference-chat', () => listener()),
   onChatWindowClosed: listener => ipcRenderer.on('office:chat-window-closed', () => listener()),
   onChatWindowReturn: listener => ipcRenderer.on('office:chat-window-return', (_event, mode) => listener(mode)),
