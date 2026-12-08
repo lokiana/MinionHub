@@ -179,7 +179,8 @@ let view = 'board';
 let settingsReturnView = 'board';
 let mode = null;
 let loadId = 0;
-let timer;
+let refreshScheduled=false;
+let refreshRequested=false;
 let toastTimer;
 let inFlight = false;
 let dragTask = '';
@@ -258,7 +259,19 @@ async function refresh() {
     }
   } catch (err) { if(current===loadId) message(shortError(err),true); }
 }
-function scheduleRefresh() { clearTimeout(timer); timer = setTimeout(refresh,65); }
+function scheduleRefresh() {
+  refreshRequested=true;
+  if(refreshScheduled) return;
+  refreshScheduled=true;
+  setTimeout(async()=>{
+    refreshRequested=false;
+    try { await refresh(); }
+    finally {
+      refreshScheduled=false;
+      if(refreshRequested) scheduleRefresh();
+    }
+  },65);
+}
 const taskDraftStorage='minion-hub.task-drafts';
 let taskDrafts=new Map();
 try { taskDrafts=new Map(JSON.parse(localStorage.getItem(taskDraftStorage)||'[]')); } catch {}
@@ -1108,13 +1121,19 @@ dialog.addEventListener('focusout',event=>{
     if(discussionRefreshPending && dialog.open) renderDialog(false,true);
   },150);
 });
+let composingComment=null;
+dialog.addEventListener('compositionstart',event=>{
+  composingComment=event.target.closest('.comment-form .rich-input');
+});
+dialog.addEventListener('compositionend',()=>{
+  composingComment=null;
+  if(discussionRefreshPending && dialog.open) queueMicrotask(()=>renderDialog(false,true));
+});
 function renderDialog(force=false,background=false) {
   if(!mode) return;
   if(!force && !['task','account','participant'].includes(mode.type)) return;
-  // Replacing the card while typing interrupts the editor and active IME input.
-  if(background && dialog.contains(document.activeElement) &&
-      document.activeElement.closest(editableField+', .comment-form') &&
-      (mode.type!=='task' || taskBy(mode.id))) {
+  if(background && mode.type!=='task' && dialog.contains(document.activeElement) &&
+      document.activeElement.closest(editableField+', .comment-form')) {
     discussionRefreshPending=true;
     return;
   }
@@ -1197,12 +1216,12 @@ function renderDialog(force=false,background=false) {
     const replacement=document.createElement('div');
     replacement.innerHTML=text;
     const oldForm=oldComment.form;
-    const newForm=$('#task-comment-form',replacement);
+    const newForm=$('.comment-form',replacement);
     if(newForm && commentContext(oldForm)===commentContext(newForm) &&
         oldForm.dataset.revisionSource===newForm.dataset.revisionSource) {
       // Keep the live editor and its ancestors mounted so selection and IME
       // composition survive asynchronous result and discussion updates.
-      for(const selector of ['.task-card-head','.task-left','.chat-head','.chat-log']) {
+      for(const selector of ['.task-card-head','.task-left','.chat-head','.advice-agent','.chat-log']) {
         const previous=$(selector,dialog),next=$(selector,replacement);
         if(previous && next && previous.outerHTML!==next.outerHTML) previous.replaceWith(next);
       }
@@ -1218,16 +1237,22 @@ function renderDialog(force=false,background=false) {
         }
         const tools=$('.chat-composer-tools',editor);
         const newTools=$('.chat-composer-tools',newEditor);
-        if(tools && newTools) tools.replaceWith(newTools);
+        if(tools && newTools && tools.outerHTML!==newTools.outerHTML) tools.replaceWith(newTools);
         const nextInput=$('[name="comment"]',newEditor);
         oldComment.disabled=nextInput.disabled;
         oldComment.placeholder=nextInput.placeholder;
         const surface=RichText.visible(oldComment);
         if(surface.contentEditable!==String(!oldComment.disabled)) surface.contentEditable=String(!oldComment.disabled);
+        if(oldComment.disabled) surface.setAttribute('aria-disabled','true');
+        else surface.removeAttribute('aria-disabled');
         surface.dataset.placeholder=nextInput.placeholder;
         surface.setAttribute('aria-label',nextInput.getAttribute('aria-label'));
         preservedComment=true;
       }
+    } else if(background && composingComment?.isConnected && oldForm.contains(composingComment)) {
+      // A new question needs a different draft. Finish the current IME input before swapping forms.
+      discussionRefreshPending=true;
+      return;
     }
   }
   if(!preservedComment) dialog.innerHTML=text;
@@ -1260,7 +1285,7 @@ function renderDialog(force=false,background=false) {
   const current=$('[name="comment"]',dialog);
   if(current && mode.type==='task') {
     const context=commentContext(current.form);
-    current.value=readCommentDrafts(commentStorageKey(mode.officeId,mode.id)).texts[context]||'';
+    if(!preservedComment) current.value=readCommentDrafts(commentStorageKey(mode.officeId,mode.id)).texts[context]||'';
     updateAnswerOptions(current);
     if(!force && focused && !current.disabled && !preservedComment) {
       RichText.visible(current).focus({preventScroll:true});
@@ -3577,7 +3602,7 @@ dialog.addEventListener('input',event=>{
   if(['name','instructions'].includes(event.target.name) && event.target.form?.dataset.form==='agent') {
     scheduleAgentProfile(event.target.form,350);
   }
-  if(event.target.name==='comment') {
+  if(event.target.name==='comment' && event.target.form?.dataset.form==='comment') {
     if(event.target.value.trim()) $('.comment-input-error',event.target.form).hidden=true;
     updateAnswerOptions(event.target);
     showChatMentions(event.target.form);
