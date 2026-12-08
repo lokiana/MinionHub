@@ -1,7 +1,7 @@
 {
   "name": "minion-hub",
   "productName": "Minion hub",
-  "version": "1.3.6",
+  "version": "1.3.7",
   "private": true,
   "description": "Локальный агентский офис для Windows",
   "main": "src/main.cjs",
@@ -10,6 +10,7 @@
     "start": "electron .",
     "test": "node --test tests/*.test.cjs",
     "build:win": "powershell -ExecutionPolicy Bypass -File scripts/build.ps1",
+    "build:installer": "powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1",
     "build:mac": "bash scripts/build-mac.sh"
   },
   "devDependencies": { "electron": "45.5.0" }
