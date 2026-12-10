@@ -898,7 +898,7 @@ class Scheduler {
       }
       const selected=files.filter(entry=>dirty.has(entry.file)).map(entry=>entry.file)
       if (selected.length) {
-        const message=task.cardId+' · '+task.title.slice(0,200)+'\n\nMinionHub-Result: '+version.id
+        const message=task.title.slice(0,200)+'\n\nMinionHub-Result: '+version.id
         hash=await ProjectGit.commit(root,message,branch,selected,undefined,validate)
       } else {
         await validate()

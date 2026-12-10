@@ -1715,7 +1715,7 @@ test('accept commits reviewed edits, additions and deletions only; retries recov
   git(f.project,'add','edit','obsolete')
   git(f.project,'commit','-qm','Initial')
   const base=git(f.project,'rev-parse','HEAD')
-  const card=f.card({kind:'code',tags:['Код']})
+  const card=f.card({kind:'code',tags:['Код'],title:'Реализовать FX взрыва'})
   await f.scheduler.tick(); await f.scheduler.tick()
   assert.equal(card.status,'Awaiting Approval',card.blocked)
   const version=card.comments.findLast(c=>c.result).id
@@ -1737,6 +1737,7 @@ test('accept commits reviewed edits, additions and deletions only; retries recov
   assert.equal(card.status,'Awaiting Approval')
   const hash=git(folder,'rev-parse','HEAD')
   assert.notEqual(hash,base)
+  assert.equal(git(folder,'show','-s','--format=%s',hash),card.title)
   f.store.save=save
   await Promise.all([f.scheduler.acceptResult(f.office,card,version),f.scheduler.acceptResult(f.office,card,version)])
   await f.scheduler.acceptResult(f.office,card,version)
