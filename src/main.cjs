@@ -797,6 +797,10 @@ async function boot() {
     runtimeRoot: app.isPackaged ? portableRoot : undefined,
     referenceTools: (...args) => projectWindows.values().next().value.editor.agentTool(...args) });
   scheduler.recover();
+  // Release bindings left by earlier builds or an interrupted process before any window can dispatch work.
+  for (const root of new Set(store.state.offices.map(office=>store.project(office.id)))) {
+    await ProjectGit.releaseIdleWorktrees(root,localRoot).catch(error=>console.warn('Git worktrees:',error.message));
+  }
   Menu.setApplicationMenu(null);
   session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   session.defaultSession.setSpellCheckerEnabled(true);

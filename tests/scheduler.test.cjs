@@ -1973,3 +1973,133 @@ test('Admin understands a request to turn the delivered plan into image cards wi
   await f.scheduler.tick();
   assert.equal(f.office.tasks.length,2);
 })
+
+test('idle managed checkout releases its branch and preserves the card files and index through resume and review',async t=>{
+  const Git=require('../src/project-git.cjs')
+  const {execFileSync}=require('node:child_process')
+  const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8'}).trim()
+  let folder
+  const f=fixture(t,opts=>{
+    assert.equal(git(opts.cwd,'branch','--show-current'),'feature/card')
+    if (opts.writable) {
+      folder=opts.cwd
+      fs.writeFileSync(path.join(folder,'result.txt'),'submitted')
+      fs.writeFileSync(path.join(folder,'separate.txt'),'staged')
+      git(folder,'add','separate.txt')
+      fs.writeFileSync(path.join(folder,'separate.txt'),'unstaged')
+      fs.writeFileSync(path.join(folder,'local.cache'),'ignored')
+    }
+    return accepted('Готово',['result.txt'])
+  })
+  git(f.project,'init','-qb','main')
+  git(f.project,'config','user.name','Test')
+  git(f.project,'config','user.email','test@example.invalid')
+  fs.writeFileSync(path.join(f.project,'.gitignore'),'*.cache\n')
+  fs.writeFileSync(path.join(f.project,'separate.txt'),'original')
+  git(f.project,'add','.')
+  git(f.project,'commit','-qm','Initial')
+  const card=f.card({kind:'code',tags:['Код'],gitCreate:true,gitBranch:'feature/card'})
+  await f.scheduler.tick()
+  assert.equal(card.status,'Review / Testing',card.blocked)
+  assert.equal(await Git.current(folder),'')
+  // An ordinary checkout, as issued by SourceTree, succeeds while the card is idle.
+  git(f.project,'switch','-q','feature/card')
+  assert.equal(await f.scheduler.taskWorkspace(f.office,card),folder)
+  await assert.rejects(Git.attachBranch(f.project,f.store.localRoot,folder,'feature/card'),/открыта/)
+  assert.equal(await Git.current(f.project),'feature/card')
+  git(f.project,'switch','-q','main')
+  await f.scheduler.tick()
+  assert.equal(card.status,'Awaiting Approval',card.blocked)
+  assert.equal(await Git.current(folder),'')
+  assert.equal(git(folder,'show',':separate.txt'),'staged')
+  assert.equal(fs.readFileSync(path.join(folder,'separate.txt'),'utf8'),'unstaged')
+  assert.equal(fs.readFileSync(path.join(folder,'local.cache'),'utf8'),'ignored')
+  assert.equal(fs.readFileSync(path.join(folder,'result.txt'),'utf8'),'submitted')
+})
+
+test('rework follows the user checkout when the previous card worktree is clean and its commits are in the branch',async t=>{
+  const Git=require('../src/project-git.cjs')
+  const {execFileSync}=require('node:child_process')
+  const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8'}).trim()
+  const f=fixture(t,opts=>{
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
+    assert.equal(git(opts.cwd,'branch','--show-current'),'feature/passive')
+    assert.equal(fs.readFileSync(path.join(opts.cwd,'notes.txt'),'utf8'),'user edit')
+    if (opts.writable) fs.writeFileSync(path.join(opts.cwd,'ability.cs'),'revision')
+    return accepted('Готово',['ability.cs'])
+  })
+  git(f.project,'init','-qb','main')
+  git(f.project,'config','user.name','Test')
+  git(f.project,'config','user.email','test@example.invalid')
+  fs.writeFileSync(path.join(f.project,'ability.cs'),'original')
+  git(f.project,'add','ability.cs')
+  git(f.project,'commit','-qm','Initial')
+  const card=f.card({kind:'code',tags:['Код'],gitBranch:'feature/passive'})
+  const {folder}=await Git.cardWorktree({root:f.project,localRoot:f.store.localRoot,officeId:f.office.id,
+    taskId:card.id,name:card.gitBranch,create:true,parkNew:true})
+  card.worktreeBranch=card.gitBranch
+  card.managedWorktreeId=path.basename(folder)
+  git(f.project,'switch','-q',card.gitBranch)
+  git(f.project,'commit','--allow-empty','-qm','Advance branch')
+  fs.writeFileSync(path.join(f.project,'notes.txt'),'user edit')
+  await f.scheduler.tick()
+  assert.equal(card.status,'Review / Testing',card.blocked)
+  assert.equal(card.branchWorkspace,card.gitBranch)
+  assert.equal(card.worktreeBranch,undefined)
+  await f.scheduler.tick()
+  assert.equal(card.status,'Awaiting Approval',card.blocked)
+  await f.scheduler.acceptResult(f.office,card,card.comments.findLast(c=>c.result).id)
+  assert.equal(card.status,'Done')
+  assert.equal(git(f.project,'show','HEAD:ability.cs'),'revision')
+  assert.equal(git(f.project,'status','--porcelain'),'?? notes.txt')
+  assert.equal(await Git.current(folder),'')
+  assert.equal(fs.readFileSync(path.join(folder,'ability.cs'),'utf8'),'original')
+})
+
+for (const conflict of [false,true]) {
+  test('resume a submitted FX delivery in the open branch, overlapping edit='+conflict,async t=>{
+    const Git=require('../src/project-git.cjs')
+    const {execFileSync}=require('node:child_process')
+    const f=fixture(t,opts=>{
+      assert.equal(opts.cwd,fs.realpathSync.native(f.project))
+      assert.equal(fs.readFileSync(path.join(opts.cwd,'effect.shader'),'utf8'),'submitted')
+      assert.deepEqual(fs.readFileSync(path.join(opts.cwd,'new.png')),Buffer.from([255,0,128]))
+      return accepted('FX ready',['effect.shader'])
+    })
+    const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8'}).trim()
+    git(f.project,'init','-qb','main')
+    git(f.project,'config','user.name','Test')
+    git(f.project,'config','user.email','test@example.invalid')
+    fs.writeFileSync(path.join(f.project,'effect.shader'),'initial')
+    git(f.project,'add','effect.shader')
+    git(f.project,'commit','-qm','Initial')
+    const card=f.card({kind:'fx',tags:['FX'],gitBranch:'feature/effect'})
+    const {folder}=await Git.cardWorktree({root:f.project,localRoot:f.store.localRoot,officeId:f.office.id,
+      taskId:card.id,name:card.gitBranch,create:true,parkNew:true})
+    card.managedWorktreeId=path.basename(folder)
+    card.branchWorkspace=card.gitBranch
+    fs.writeFileSync(path.join(folder,'effect.shader'),'submitted')
+    fs.writeFileSync(path.join(folder,'new.png'),Buffer.from([255,0,128]))
+    const snapshot=await Git.dirtySnapshot(folder,[])
+    f.store.addComment(card,'FX','Previous delivery').result={gitBranch:card.gitBranch,
+      gitFiles:[...snapshot].map(([file,stamp])=>({file,stamp}))}
+    git(f.project,'switch','-q',card.gitBranch)
+    fs.writeFileSync(path.join(f.project,'notes.txt'),'my unrelated edit')
+    git(f.project,'add','notes.txt')
+    if (conflict) fs.writeFileSync(path.join(f.project,'new.png'),'my overlapping edit')
+    await f.scheduler.tick()
+    assert.equal(git(f.project,'diff','--cached','--name-only'),'notes.txt')
+    assert.equal(git(f.project,'branch','--show-current'),card.gitBranch)
+    assert.equal(fs.readFileSync(path.join(folder,'effect.shader'),'utf8'),'submitted')
+    if (conflict) {
+      assert.match(card.blocked,/пересекающиеся изменения.*new.png/)
+      assert.equal(fs.readFileSync(path.join(f.project,'effect.shader'),'utf8'),'initial')
+      assert.equal(fs.readFileSync(path.join(f.project,'new.png'),'utf8'),'my overlapping edit')
+      assert.equal(f.calls.length,0)
+    } else {
+      assert.equal(card.status,'Review / Testing',card.blocked)
+      assert.equal(card.managedWorktreeId,null)
+      assert.equal(f.calls.length,1)
+    }
+  })
+}

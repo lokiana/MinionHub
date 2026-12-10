@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { promisify } = require('node:util');
 
 const { createHash } = require('node:crypto');
@@ -8,16 +9,19 @@ const execute = promisify(execFile);
 const worktreeQueues = new Map();
 const mutations = new Set();
 
-async function git(root, args, signal) {
+function gitEnv() {
   const env = { ...process.env, GIT_TERMINAL_PROMPT:'0', GIT_OPTIONAL_LOCKS:'0' };
   // Resolve the repository from the bound folder, including when Hub was launched from a Git hook.
   for (const key of Object.keys(env)) {
     if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG.*|NAMESPACE)$/i.test(key)) delete env[key];
   }
+  return env;
+}
+async function git(root, args, signal) {
   try {
     const { stdout } = await execute('git', ['--no-pager','-c','color.ui=false','-c','core.quotepath=false',
       '-c','core.fsmonitor=false','-c','core.hooksPath='+ (process.platform==='win32'?'NUL':'/dev/null'), ...args],
-    { cwd:root, env, signal, timeout:args[0]==='worktree' && args[1]==='add' ? 600000 : 30000, maxBuffer:4*1024*1024, windowsHide:true });
+    { cwd:root, env:gitEnv(), signal, timeout:args[0]==='worktree' && args[1]==='add' ? 600000 : 30000, maxBuffer:4*1024*1024, windowsHide:true });
     return stdout;
   } catch (error) {
     signal?.throwIfAborted();
@@ -79,6 +83,58 @@ function cardDirectory(root, localRoot, officeId, taskId, branch) {
   const key=createHash('sha256').update(identity).digest('hex').slice(0,32);
   return path.join(fs.realpathSync.native(localRoot),'worktrees',key);
 }
+// Keep the binding outside the checkout: the working files and index stay intact while HEAD is detached.
+function managedFolder(localRoot,folder) {
+  return !path.relative(path.join(fs.realpathSync.native(localRoot),'worktrees'),path.dirname(folder)) && /^[0-9a-f]{32}$/.test(path.basename(folder));
+}
+function parkedBranch(localRoot,folder) {
+  if (!managedFolder(localRoot,folder)) return '';
+  try { return fs.readFileSync(folder+'.branch','utf8'); }
+  catch (error) { if (error.code==='ENOENT') return ''; throw error; }
+}
+async function releaseBranch(root,localRoot,folder,branch) {
+  if (!managedFolder(localRoot,folder) || !branch) return;
+  const trees=await registeredTrees(root);
+  if (!trees.some(tree=>!path.relative(tree.folder,folder) && tree.branch===branch)) return;
+  await checkTree(root,folder,branch,trees);
+  const admin=(await git(folder,['rev-parse','--absolute-git-dir'])).trim();
+  if (['locked','index.lock','MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','BISECT_START','rebase-apply','rebase-merge','sequencer'].some(name=>fs.existsSync(path.join(admin,name)))) return;
+  // An unborn branch has no commit that HEAD could point at yet.
+  if (!(await branches(root)).includes(branch)) return;
+  const head=(await git(folder,['rev-parse','HEAD'])).trim();
+  fs.writeFileSync(folder+'.branch',branch);
+  // Change HEAD only. Even partially staged files, ignored Unity caches and local edits stay untouched.
+  await git(folder,['update-ref','--no-deref','HEAD',head,head]);
+}
+async function releaseIdleWorktrees(root,localRoot) {
+  if (!root || !fs.existsSync(path.join(root,'.git'))) return;
+  for (const tree of await registeredTrees(root)) {
+    if (tree.branch && managedFolder(localRoot,tree.folder)) {
+      try { await releaseBranch(root,localRoot,tree.folder,tree.branch); }
+      catch (error) { console.warn('Не удалось освободить ветку '+tree.branch+':',error.message); }
+    }
+  }
+}
+async function attachBranch(root,localRoot,folder,branch,signal) {
+  if (!managedFolder(localRoot,folder) || !branch) return;
+  const active=await current(folder,signal);
+  if (active===branch) return;
+  const trees=await registeredTrees(root,signal);
+  await checkTree(root,folder,branch,trees,signal,localRoot);
+  const holder=trees.find(tree=>tree.branch===branch);
+  if (holder) throw new Error('Ветка '+branch+' открыта в '+holder.folder+'. Переключите эту папку на другую ветку, чтобы продолжить работу с файлами карточки.');
+  if (!(await branches(root,signal)).includes(branch)) throw new Error('Локальная ветка больше не существует: '+branch);
+  const head=(await git(folder,['rev-parse','HEAD'],signal)).trim();
+  const tip=(await git(root,['rev-parse','refs/heads/'+branch],signal)).trim();
+  if (head!==tip && (await changes(folder,[],signal)).length) {
+    throw new Error('Ветка '+branch+' изменилась, пока в папке карточки оставались незакоммиченные правки. Сверьте изменения в '+folder+'.');
+  }
+  if (head!==tip && (await git(folder,['merge-base',head,tip],signal)).trim()!==head) {
+    throw new Error('История рабочей папки разошлась с веткой '+branch+'. Сверьте коммиты в '+folder+'.');
+  }
+  await git(folder,['switch','--no-overwrite-ignore','--no-guess',branch],signal);
+  fs.rmSync(folder+'.branch',{force:true});
+}
 async function registeredTrees(root,signal) {
   const list=await git(root,['worktree','list','--porcelain','-z'],signal);
   return list.split('\0\0').filter(Boolean).map(block=>{
@@ -86,9 +142,10 @@ async function registeredTrees(root,signal) {
     return {folder:lines[0].slice('worktree '.length),branch:lines.find(s=>s.startsWith('branch refs/heads/'))?.slice('branch refs/heads/'.length)};
   });
 }
-async function checkTree(root,folder,branch,trees,signal) {
+async function checkTree(root,folder,branch,trees,signal,localRoot) {
   const record=trees.find(t=>!path.relative(folder,t.folder));
-  if (record?.branch!==branch || !fs.existsSync(folder) || path.relative(folder,fs.realpathSync.native(folder)) ||
+  const matches=record && (record.branch===branch || (!record.branch && localRoot && parkedBranch(localRoot,folder)===branch));
+  if (!matches || !fs.existsSync(folder) || path.relative(folder,fs.realpathSync.native(folder)) ||
       !fs.lstatSync(path.join(folder,'.git'),{throwIfNoEntry:false})?.isFile()) {
     throw new Error('Рабочее дерево карточки перемещено, удалено или использует другую ветку. Проверьте git worktree list.');
   }
@@ -112,7 +169,7 @@ async function branchFolder(root,branch,signal,trees) {
   }
   return folder;
 }
-async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,existing,useBranch=!!name && !existing,signal}) {
+async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,existing,useBranch=!!name && !existing,managedId,parkNew=false,transferDelivery,signal}) {
   repository(root);
   const automatic='task/'+taskId;
   checkName(name || automatic);
@@ -131,8 +188,33 @@ async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,exi
     fs.mkdirSync(parent,{recursive:true});
     if (path.relative(parent,fs.realpathSync.native(parent))) throw new Error('Недопустимая папка рабочих деревьев.');
     const trees=await registeredTrees(root,signal);
-    if (useBranch && !create && (existing || trees.some(t=>t.branch===branch))) {
+    // null records an external checkout; older cards have no recorded folder.
+    if (existing && useBranch && managedId===null) {
       return {folder:await branchFolder(root,branch,signal,trees),branch};
+    }
+    const ownedFolder=directory(branch);
+    const remembered=existing && managedId && /^[a-f0-9]{32}$/.test(managedId) ? path.join(parent,managedId) : ownedFolder;
+    if (existing && (managedId || trees.some(t=>!path.relative(t.folder,remembered)))) {
+      const folder=await checkTree(root,remembered,branch,trees,signal,localRoot);
+      const holder=trees.find(tree=>tree.branch===branch);
+      if (holder && branch!==automatic && !managedFolder(localRoot,holder.folder)) {
+        const contains=(await git(folder,['branch','--list',branch,'--contains','HEAD','--format=%(refname)'],signal)).trim();
+        if (contains==='refs/heads/'+branch) {
+          const destination=await branchFolder(root,branch,signal,trees);
+          if (!(await changes(folder,[],signal)).length) return {folder:destination,branch};
+          if (transferDelivery) {
+            await transferDelivery(folder,destination);
+            return {folder:destination,branch};
+          }
+        }
+      }
+      return {folder,branch};
+    }
+    if (useBranch && !create) {
+      if (trees.some(t=>t.branch===branch)) return {folder:await branchFolder(root,branch,signal,trees),branch};
+      const parked=trees.find(t=>!t.branch && parkedBranch(localRoot,t.folder)===branch);
+      if (parked) return {folder:await checkTree(root,parked.folder,branch,trees,signal,localRoot),branch};
+      if (existing) throw new Error('Ветка '+branch+' больше не открыта в рабочей папке.');
     }
     const owned=b=>trees.some(t=>!path.relative(directory(b),t.folder)) || fs.existsSync(directory(b));
     const start=base?'refs/heads/'+base:'HEAD';
@@ -148,9 +230,11 @@ async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,exi
         else add.push('--no-track','-b',branch,folder,start);
       } else add.push(folder,branch);
       await git(root,add,signal);
-      return {folder:await checkTree(root,folder,branch,await registeredTrees(root,signal),signal),branch,base};
+      await checkTree(root,folder,branch,await registeredTrees(root));
+      if (parkNew) await releaseBranch(root,localRoot,folder,branch);
+      return {folder,branch,base};
     }
-    return {folder:await checkTree(root,folder,branch,trees,signal),branch,base};
+    return {folder:await checkTree(root,folder,branch,trees,signal,localRoot),branch,base};
   };
   const pending=(worktreeQueues.get(common) || Promise.resolve()).catch(()=>{}).then(provision);
   worktreeQueues.set(common,pending);
@@ -203,6 +287,26 @@ function deliveryFiles(before,after,previous=[]) {
     carried.set(file,{file,stamp,...(mixed && {mixed:true})});
   }
   return [...carried.values()].filter(entry=>after.has(entry.file));
+}
+async function matchesCommittedFile(root,tip,{file,stamp},snapshot) {
+  if (!tip) return false;
+  const row=await git(root,['--literal-pathspecs','ls-tree','-z',tip,'--',file]);
+  if (!row) return stamp==='absent';
+  const [mode,,oid]=row.slice(0,row.indexOf('\t')).split(' ');
+  const [kind,expected]=stamp.split(':');
+  if (kind==='gitlink') return mode==='160000' && oid===expected;
+  if (mode!==({file:'100644',executable:'100755',link:'120000'})[kind]) return false;
+  if (snapshot && kind!=='link') {
+    // Hash the archived delivery using the repository's filters and line-ending rules.
+    return oid===(await git(root,['hash-object','--path='+file,'--',snapshot])).trim();
+  }
+  // Generated files and symlinks need not have an archived copy. Hash binary blobs without buffering them.
+  const hash=createHash('sha256');
+  const child=spawn('git',['cat-file','blob',oid],{cwd:root,env:gitEnv(),windowsHide:true,timeout:30000,stdio:['ignore','pipe','ignore']});
+  child.stdout.on('data',chunk=>hash.update(chunk));
+  const [code]=await once(child,'close');
+  if (code!==0) throw new Error('Не удалось прочитать файл из коммита: '+file);
+  return hash.digest('hex')===expected;
 }
 async function acceptedCommit(root,versionId) {
   // On an unborn branch there is no log yet.
@@ -258,4 +362,4 @@ async function read(root,op,paths=[],signal) {
   if (op==='diff' || op==='staged') return (await git(root,['diff','--no-ext-diff','--no-textconv',...(op==='staged'?['--cached']:[]),'--',...paths],signal)).slice(0,32000);
   throw new Error('Неизвестная операция Git.');
 }
-module.exports={branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
+module.exports={releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,matchesCommittedFile,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};

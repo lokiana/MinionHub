@@ -352,6 +352,45 @@ function applyCode(project, cwd, scopes, baseline, materials, excluded) {
   return changes
 }
 
+// A parked checkout can contain unsaved work. Copy only a verified delivery,
+// using its original HEAD as the base for checking the user's checkout.
+async function transferBranchDelivery(source,destination,branch,delivery,signal) {
+  const submitted=new Map(delivery.gitFiles.map(entry=>[entry.file,entry]))
+  const destChanges=new Map((await ProjectGit.changes(destination,[],signal)).map(row=>[row.file,row.code]))
+  const baseline=new Map(), scopes=[]
+  const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'minion-transfer-'))
+  try {
+    for (const {file,code} of await ProjectGit.changes(source,[],signal)) {
+      const entry=submitted.get(file)
+      const stamp=await ProjectGit.fileStamp(source,file)
+      if (!entry || entry.mixed || entry.stamp!==stamp || ![' M','??',' D'].includes(code) ||
+          !(stamp==='absent' || stamp.startsWith('file:') || stamp.startsWith('executable:'))) {
+        throw new Error('В рабочей копии карточки есть отдельные изменения. Сверьте файл перед переносом: '+file)
+      }
+      const target=projectPath(destination,path.join(destination,file))
+      const before=await ProjectGit.fileStamp(destination,file)
+      if (before===stamp) continue
+      if (destChanges.has(file) || !await ProjectGit.matchesCommittedFile(source,'HEAD',{file,stamp:before},target)) {
+        throw new Error('В открытой ветке есть пересекающиеся изменения. Сверьте файл предыдущей сдачи: '+file)
+      }
+      if (before!=='absent') {
+        if (stamp!=='absent' && before.split(':')[0]!==stamp.split(':')[0]) {
+          throw new Error('У файла изменился режим доступа. Сверьте его перед переносом: '+file)
+        }
+        baseline.set(path.normalize(file),before.split(':')[1])
+      }
+      if (stamp!=='absent') {
+        copyFile(projectPath(source,path.join(source,file)),path.join(scratch,file))
+        if (await ProjectGit.fileStamp(scratch,file)!==stamp) throw new Error('Файл изменился при переносе: '+file)
+      }
+      scopes.push({rel:path.normalize(file)})
+    }
+    signal.throwIfAborted()
+    if (await ProjectGit.current(destination,signal)!==branch) throw new Error('Ветка рабочей папки изменилась перед переносом результата.')
+    applyCode(destination,scratch,scopes,baseline,path.join(scratch,'.git'),[])
+  } finally { await removeScratch(os.tmpdir(),scratch) }
+}
+
 function parseReport(text) {
   const cleaned = String(text || '').trim().replace(/^```(?:json)?\s*|\s*```$/gi, '')
   let report
@@ -764,14 +803,15 @@ class Scheduler {
       return this.store.acceptResult(task,version.id)
     }
     const root=task.branchWorkspace || task.worktreeBranch ? await this.taskWorkspace(office,task) : boundRoot
-    return this.inWorkspace(root,()=>this.commitResult(office,task,version,delivery,root))
+    return this.inCardWorkspace(office,task,root,()=>this.commitResult(office,task,version,delivery,root))
   }
 
   async taskWorkspace(office,task) {
     const root=this.store.materialProject(office.id)
-    if (task.branchWorkspace && task.gitBranch===task.branchWorkspace) return ProjectGit.branchFolder(root,task.gitBranch)
-    if (!task.gitBranch || task.worktreeBranch!==task.gitBranch) throw new Error('Рабочая папка карточки ещё не подготовлена.')
-    return (await ProjectGit.cardWorktree({root,localRoot:this.store.localRoot,officeId:office.id,taskId:task.id,name:task.gitBranch,existing:true})).folder
+    const useBranch=!!task.gitBranch && task.branchWorkspace===task.gitBranch
+    if (!useBranch && (!task.gitBranch || task.worktreeBranch!==task.gitBranch)) throw new Error('Рабочая папка карточки ещё не подготовлена.')
+    return (await ProjectGit.cardWorktree({root,localRoot:this.store.localRoot,officeId:office.id,taskId:task.id,
+      name:task.gitBranch,existing:true,useBranch,managedId:task.managedWorktreeId})).folder
   }
 
   async adviceContext(office,task,agent,signal) {
@@ -781,7 +821,7 @@ class Scheduler {
     const loaded=saved?.agentId===agent.id && saved.boundRoot===boundRoot && saved.branch===branch ? saved : null
     let project=boundRoot, workspaceIssue=''
     if (branch) {
-      try { project=await ProjectGit.branchFolder(boundRoot,branch,signal) }
+      try { project=task.worktreeBranch || task.branchWorkspace ? await this.taskWorkspace(office,task) : await ProjectGit.branchFolder(boundRoot,branch,signal) }
       catch (error) { signal.throwIfAborted(); project=null; workspaceIssue=error.message }
     }
     const protectedRoots=[this.store.dataRoot,this.store.localRoot,this.runtimeRoot,process.env.CODEX_HOME,path.join(os.homedir(),'.codex')]
@@ -1113,8 +1153,13 @@ class Scheduler {
         restore.push({rel,source:this.store.file(job.office.id,task.id,file.id,'output')})
       }
     }
+    const delivery=task.comments.findLast(comment=>comment.result)?.result
+    const transferDelivery=agent.writable && !job.review && delivery?.gitFiles?.length && delivery.gitBranch===name
+      ? (from,to)=>this.inWorkspace(to,()=>transferBranchDelivery(from,to,name,delivery,signal),signal) : undefined
     const tree=await ProjectGit.cardWorktree({root:project,localRoot:this.store.localRoot,officeId:job.office.id,taskId:task.id,
-      name,create,base,existing,useBranch,signal})
+      name,create,base,existing,useBranch,managedId:task.managedWorktreeId,parkNew:true,transferDelivery,signal})
+    const external=!ProjectGit.managedFolder(this.store.localRoot,tree.folder)
+    task.managedWorktreeId=external ? null : path.basename(tree.folder)
     if (restore.length) {
       const dirty=new Set((await ProjectGit.changes(tree.folder,[],signal)).map(r=>path.normalize(r.file)))
       for (const {rel,source} of restore) {
@@ -1126,9 +1171,10 @@ class Scheduler {
         copyFile(source,file)
       }
     }
-    if (!existing || (useBranch && task.branchWorkspace!==name)) {
+    const selectedBranch=useBranch || external
+    if (!existing || (selectedBranch && task.branchWorkspace!==name)) {
       task.gitBranch=tree.branch
-      if (useBranch) {
+      if (selectedBranch) {
         task.branchWorkspace=tree.branch
         delete task.worktreeBranch
       } else {
@@ -1137,8 +1183,8 @@ class Scheduler {
       }
       task.gitCreate=false
       if (tree.base) task.gitBase=tree.base
-      else if (useBranch) delete task.gitBase
-      this.log(task,'Git',(useBranch?'Рабочая папка выбранной ветки: ':'Рабочее дерево карточки: ')+tree.branch+(tree.base?' (от '+tree.base+')':'')+'.')
+      else if (selectedBranch) delete task.gitBase
+      this.log(task,'Git',(selectedBranch?'Рабочая папка выбранной ветки: ':'Рабочее дерево карточки: ')+tree.branch+(tree.base?' (от '+tree.base+')':'')+'.')
       this.changed()
     }
     return tree.folder
@@ -1423,7 +1469,7 @@ class Scheduler {
           signal:controller.signal, images, dynamicTools:[], outputSchema:discussionSchema, readMessages:[message.id]
         },true)
       }
-      const result = checkout ? await this.inWorkspace(checkout,run,controller.signal) : await run()
+      const result = checkout ? await this.inCardWorkspace(office,task,checkout,run,controller.signal) : await run()
       controller.signal.throwIfAborted()
       const {reply,drafts,attachmentUrls:requestedUrls,createDrafts} = JSON.parse(result.text)
       if (typeof reply!=='string' || !Array.isArray(drafts) || !reply.trim()) throw new Error('Пустой ответ агента.')
@@ -1516,6 +1562,17 @@ class Scheduler {
     finally { this.workspaceRuns.delete(key); release() }
   }
 
+  async inCardWorkspace(office,task,folder,run,signal) {
+    return this.inWorkspace(folder,async()=>{
+      const branch=task.gitBranch, localRoot=this.store.localRoot
+      if (!branch || !ProjectGit.managedFolder(localRoot,folder)) return run()
+      const root=this.store.materialProject(office.id)
+      await ProjectGit.attachBranch(root,localRoot,folder,branch,signal)
+      try { return await run() }
+      finally { await ProjectGit.releaseBranch(root,localRoot,folder,branch) }
+    },signal)
+  }
+
   async execute(job) {
     const {office,task,controller:{signal}}=job
     const boundRoot=this.store.materialProject(office.id)
@@ -1524,7 +1581,7 @@ class Scheduler {
     if (!job.isolated && !branchRequested(task)) return this.executeInProject(job,boundRoot,boundRoot,workRoot)
     const project=await this.prepareWorktree(job,boundRoot)
     job.workspace=project
-    return this.inWorkspace(project,async()=>{
+    return this.inCardWorkspace(office,task,project,async()=>{
       if (job.isolated && await ProjectGit.current(project,signal)!==task.gitBranch) throw new Error('Ветка изменилась перед запуском карточки.')
       return this.executeInProject(job,boundRoot,project,workRoot)
     },signal)
