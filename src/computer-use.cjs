@@ -1,11 +1,13 @@
 const { EventEmitter, once } = require('node:events');
 
-const actions = ['screenshot', 'focus_app', 'click', 'double_click', 'right_click', 'move', 'drag', 'scroll', 'type', 'key'];
+const actions = ['screenshot', 'focus_app', 'click', 'double_click', 'right_click', 'move', 'drag', 'scroll', 'type', 'key', 'release'];
 const computerTool = {
   name:'office_computer',
-  description:'Use the Mac desktop for this card. Start with screenshot. Use focus_app with the name or bundle ID of a running app to switch to it. Coordinates are pixels of the last primary-display screenshot from its top left. Drag from x,y to endX,endY. Scroll at x,y by deltaY (positive down) and optional deltaX. Type Unicode with text, or send a key shortcut such as Command+Tab, Command+L or Return. Capture again to verify changes. Only interact with applications relevant to the card.',
+  description:'Last resort for a UI-only step on the shared Mac. First use the shell to check the relevant noninteractive route. To begin, call screenshot with backgroundCheck and fallbackReason. Use focus_app for a running app. Coordinates are pixels of the last screenshot from its top left. Drag to endX,endY. Scroll by deltaY (positive down) and optional deltaX. Type Unicode or send shortcuts with key. Verify the step and call release immediately.',
   inputSchema:{ type:'object', additionalProperties:false, required:['action'], properties:{
     action:{type:'string',enum:actions},
+    backgroundCheck:{type:'string',description:'On the first screenshot, quote a distinctive literal fragment of the relevant completed shell command, e.g. command -v gws. Omit credentials.',maxLength:200},
+    fallbackReason:{type:'string',description:'On the first screenshot, explain in Russian what the check showed and which specific step still requires the live desktop. Omit credentials.',maxLength:500},
     app:{type:'string',maxLength:120}, x:{type:'integer'}, y:{type:'integer'}, endX:{type:'integer'}, endY:{type:'integer'},
     deltaY:{type:'integer',minimum:-2000,maximum:2000}, deltaX:{type:'integer',minimum:-2000,maximum:2000},
     text:{type:'string',maxLength:2048}, key:{type:'string',maxLength:80}
@@ -61,6 +63,10 @@ function createComputerUse(host) {
           active.throwIfAborted();
           if (!actions.includes(args.action)) throw new Error('Неизвестное действие с компьютером.');
           if (pending) throw new Error('Дождитесь результата предыдущего действия с компьютером.');
+          if (args.action === 'release') {
+            release();
+            return 'Управление экраном освобождено.';
+          }
           pending = true;
           try {
             checkPermissions(args.action);

@@ -329,7 +329,7 @@ test('follow-up creation rolls back all cards and numbering when an approved fil
   assert.deepEqual(store.createFollowUps(office.id, parent, { ...data, includeFiles: false }), { count: 1 });
 });
 
-test('existing offices preserve worker assignments and convert image profiles into isolated workers', t => {
+test('existing offices preserve worker assignments and convert image profiles into workers with configurable context', t => {
   const { store, office } = setup(t);
   const [base, review] = office.agents;
   const broad = { ...base, name: 'Исполнитель', tags: ['Код', 'Текст', 'FX', '3D'] };
@@ -339,11 +339,10 @@ test('existing offices preserve worker assignments and convert image profiles in
   store.save();
   const migrated = new Store(store.dataRoot, store.localRoot);
   const agents = migrated.office(office.id).agents;
-  assert.deepEqual(agents, [broad, review, { ...image, role: 'worker', forceFreshContext: true, shared: false }, coder]);
+  assert.deepEqual(agents, [broad, review, { ...image, role: 'worker', shared: false }, coder]);
   migrated.saveAgent(office.id, { ...agents[2], shared: true, forceFreshContext: false });
   const reopened = new Store(store.dataRoot, store.localRoot).office(office.id);
-  assert.equal(reopened.agents[2].shared, false);
-  assert.equal(reopened.agents[2].forceFreshContext, true);
+  assert.equal(reopened.agents[2].shared, true);
   assert.deepEqual(reopened.agents.map(a => a.id), office.agents.map(a => a.id));
 });
 test('copying a portable office preserves its board and excludes machine paths', t => {

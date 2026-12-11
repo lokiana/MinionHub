@@ -1241,7 +1241,23 @@ dialog.task-window { width: min(1280px,94vw); height: min(960px,84vh) }
   background: var(--task-wait-surface);
   border-color: color-mix(in srgb,var(--task-wait-ink) 28%,var(--task-wait-surface));
 }
-.task-result { display: grid; gap: 11px }
+.task-result { display: grid; grid-template-columns: minmax(0,1fr); align-content: start; gap: 11px }
+@media (min-width:751px) {
+  dialog.task-window:has(.task-result) {
+    height: fit-content; min-height: min(26rem,84vh); max-height: min(960px,84vh);
+    margin-block-start: max(8vh,calc((100vh - 960px) / 2));
+  }
+  .task-body:has(.task-result) > .task-discussion { contain: size }
+}
+.result-files { list-style: none; margin: 0; padding: 0; min-width: 0; border: 1px solid var(--line); border-radius: 8px; overflow: clip }
+.result-files > li + li { border-top: 1px solid var(--line) }
+.result-file-toggle { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; text-align: start; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; background: var(--task-panel) }
+.result-file-toggle > svg { flex: none; width: 14px; height: 14px; color: var(--muted) }
+.result-file-toggle:hover, .result-file-toggle[aria-expanded="true"] { background: var(--task-selection) }
+.result-file-toggle:focus-visible { outline-offset: -3px }
+.result-file-toggle[aria-expanded="true"] > svg { transform: rotate(90deg) }
+.result-files .asset-view-tools { flex-wrap: wrap }
+.result-files .code-lines { max-height: min(52vh,38rem) }
 .result-heading { align-items: start; gap: 10px; margin-bottom: 2px }
 .result-heading .subtle { margin: 0 }
 .result-heading-actions { display: flex; align-items: center; justify-content: end; flex-wrap: wrap; gap: 6px }

@@ -7,7 +7,7 @@ const readline = require('node:readline');
 const { createHash } = require('node:crypto');
 const { attachChatFile, getChatFile, chatFileContext } = require('./chat-files.cjs');
 const { startTaskAdvice } = require('./task-advice.cjs');
-const { chatProjectTools } = require('./chat-project-tools.cjs');
+const { chatProjectTools, readMaterial } = require('./chat-project-tools.cjs');
 const { downloadDroppedImage, imageExtensions, maxBytes } = require('./dropped-image.cjs');
 const { pathToFileURL } = require('node:url');
 const { Store, required, CLARIFICATION, materialCategories, isProtectedTag, agentInstructionLimit } = require('./store.cjs');
@@ -669,7 +669,7 @@ async function action(win, referenceEditor, name, data = {}) {
       changed,referenceEditor,referenceLibrary,nativeImage},data).catch(error=>console.error('Task consultation:',error.message));
     return;
   }
-  if (name!=='task.accept' && scheduler.accepting.has(task)) throw new Error('Дождитесь сохранения принятого результата.');
+  if (!['task.accept','task.retryGitHandoff'].includes(name) && scheduler.accepting.has(task)) throw new Error('Дождитесь сохранения принятого результата.');
   if (name === 'task.openWorktree') {
     const folder=await scheduler.taskWorkspace(office,task);
     const error=await shell.openPath(folder);
@@ -688,6 +688,7 @@ async function action(win, referenceEditor, name, data = {}) {
   if (name === 'task.sendMarkup') return store.sendMarkupFeedback(office.id,task,data.text,data.images);
   if (name === 'task.sendDiscussionFiles') return store.sendDiscussionFiles(office.id,task,{ ...data, discuss: true });
   if (name === 'task.accept') return scheduler.acceptResult(office, task, data.versionId);
+  if (name === 'task.retryGitHandoff') return scheduler.retryGitHandoff(office,task);
   if (name === 'task.reviseImage') return store.requestImageRevision(office.id,task,data);
   if (name === 'task.previewModel') {
     const record = task.outputs.find(item => item.id === data.id);
@@ -794,6 +795,7 @@ async function boot() {
   scheduler = new Scheduler({ store, getBridge:office => accounts.runner(office),
     getModels:office => accounts.forOffice(office)?.models || [], onChange: changed,
     computerUse: macDesktop && createComputerUse(macDesktop),
+    readResultFile: (file,name,args,signal) => readMaterial(file,name,args,nativeImage,signal),
     runtimeRoot: app.isPackaged ? portableRoot : undefined,
     referenceTools: (...args) => projectWindows.values().next().value.editor.agentTool(...args) });
   scheduler.recover();

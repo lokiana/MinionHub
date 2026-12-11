@@ -1695,7 +1695,7 @@ function versionExport(task,files,pictures) {
   return button(pictures.length===files.length?'Скачать серию':'Скачать комплект…','export','download','small',{id:files[0].id,task:task.id});
 }
 function canReviseResult(task) {
-  return Boolean(task?.versions?.length && [approvalStage,'Done'].includes(task.status) && !task.activeAgentId && !task.pendingFeedback);
+  return Boolean(task?.versions?.length && ([approvalStage,'Done'].includes(task.status) || task.gitHandoff) && !task.activeAgentId && !task.pendingFeedback);
 }
 function viewingOlderResult(task) {
   return mode.taskTab==='versions' && mode.versionId && mode.versionId!==task.versions?.at(-1)?.id;
@@ -1713,6 +1713,33 @@ function previousFile(previous,file) {
 function versionSummary(t,v) {
   return t.comments.find(comment=>comment.id===v.commentId)?.text||v.body?.split(/\r?\n/,1)[0]||'';
 }
+function resultFileRows(task,files,prior) {
+  // Preserve the immediate preview for document and model deliverables.
+  const initial=task.kind==='code'?null:(task.kind==='3d' && files.find(file=>modelPattern.test(fileName(file)))) ||
+    files.find(file=>documentPattern.test(fileName(file)));
+  const selected=mode.assetId??initial?.id;
+  return `<ul class="result-files">${files.map((file,index)=>{
+    const name=fileName(file);
+    const open=file.id===selected;
+    const panelId='result-file-panel-'+index;
+    const row=`<button type="button" class="result-file-toggle" ${attrs({action:'result-asset',id:file.id})}
+      aria-expanded="${open}" aria-controls="${panelId}">${icon('arrow')}<span>${esc(name)}</span></button>`;
+    if(!open) return `<li>${row}<div id="${panelId}" hidden></div></li>`;
+    const kind=file.project?'project':'output';
+    const model=modelPattern.test(name);
+    const code=codeFilePattern.test(name);
+    const previous=code && !file.project && previousFile(prior,file);
+    const diff=previous && mode.codeDiff!==false;
+    const controls=`<div class="asset-view-tools actions">
+      ${previous?button('Исходник','code-view','code',diff?'small':'small selected-control',{id:'source'})+
+        button('Изменения','code-view','history',diff?'small selected-control':'small',{id:'diff'}):''}
+      ${!file.project?iconButton('Скачать '+name,'download-result','download','icon-btn',{id:file.id,task:task.id}):''}
+      ${button('Развернуть',model?'model-expand':'read-result','expand','small',{id:file.id,task:task.id,kid:kind})}</div>`;
+    const content=model?`<div class="model-preview" ${attrs({model:file.id,name})}></div>`:
+      `<div class="asset-content" ${attrs({preview:file.id,kind,task:task.id,format:code?'code':'text',previous:diff?previous.id:''})}><p class="subtle preview-message">Загрузка предпросмотра…</p></div>`;
+    return `<li>${row}<div id="${panelId}">${controls}${content}</div></li>`;
+  }).join('')}</ul>`;
+}
 function resultSections(t) {
   const versions=t.versions||[];
   const archive=mode.taskTab==='versions';
@@ -1723,20 +1750,10 @@ function resultSections(t) {
   const saved=version?.files||[];
   const live=archive?[]:(t.codeFiles||[]).filter(name=>!saved.some(f=>fileName(f)===name));
   const pictures=saved.filter(isImageFile);
-  const code=saved.filter(file=>codeFilePattern.test(fileName(file)));
-  const models=saved.filter(file=>modelPattern.test(fileName(file)));
-  const docs=saved.filter(file=>documentPattern.test(fileName(file)));
-  const pick=(files,pattern)=>files.find(file=>file.id===mode.assetId)||files[0]||live.filter(name=>pattern?.test(name))
-    .map(name=>({id:name,name,project:true}))[0];
-  const codeRef=pick(code,codeFilePattern);
-  const modelRef=pick(models);
-  const documentRef=pick(docs,documentPattern);
+  const projectFiles=live.map(name=>({id:name,name,project:true}));
+  const previewFiles=[...saved,...projectFiles].filter(file=>codeFilePattern.test(fileName(file)) ||
+    documentPattern.test(fileName(file)) || (t.kind==='3d' && !file.project && modelPattern.test(fileName(file))));
   const reportBody=version?.body && !version.summaryOnly && (!version.legacy || /^#{1,6}\s+\S/m.test(version.body)) ? version.body:'';
-  const primary=t.kind==='code' && codeRef?codeRef:t.kind==='3d' && modelRef?modelRef:documentRef;
-  const isModel=Boolean(primary && primary===modelRef);
-  const isCode=Boolean(primary && primary===codeRef);
-  const primaryKind=primary?.project?'project':'output';
-  const from=primary && !primary.project?previousFile(prior,primary):null;
   const matches=prior && pictures.length?mode.imageMatches?.get(version.id):null;
   const gallery=pictures.length?`${archive && prior?`<div class="actions version-filters">
       ${button('Вся серия · '+pictures.length,'version-images','image',mode.changedOnly?'small':'small selected-control',{id:'all'})}
@@ -1749,22 +1766,12 @@ function resultSections(t) {
           continueImage:t.kind==='image' && [approvalStage,'Done'].includes(t.status) && !t.activeAgentId && !t.pendingFeedback
         });
       }).join('')}</div>${archive && mode.changedOnly && !matches?'<p class="subtle">Сравниваем изображения…</p>':''}${archive && mode.changedOnly && matches && !matches.some(result=>result===true)?`<p class="subtle">${matches.includes(null)?'Часть изображений недоступна для сравнения.':'Изменений в изображениях не найдено.'}</p>`:''}`:'';
-  const sourceToggle=isCode && from?`<div class="asset-view-tools actions">
-    ${button('Исходник','code-view','code',mode.codeDiff?'small':'small selected-control',{id:'source'})}
-    ${button('Изменения','code-view','history',mode.codeDiff?'small selected-control':'small',{id:'diff'})}</div>`:'';
-  const filesToChoose=isModel?models:isCode?code:docs;
-  const assetTabs=filesToChoose.length>1?`<div class="asset-view-tools actions">${filesToChoose.map(file=>
-    button(fileName(file),'result-asset','file',file.id===primary.id?'small selected-control':'small',{id:file.id})).join('')}</div>`:'';
-  const preview=primary||reportBody?`<section class="asset-preview${isCode?' code-preview':''}">
-    <header class="asset-bar"><strong>${icon(isCode?'code':isModel?'cube':'file')}${esc(primary?fileName(primary):'Текст результата')}</strong><div class="actions">
-    ${primary?`<span class="subtle">${esc(fileFormat(primary))}</span>`:''}
-    ${primary && !primary.project?iconButton('Скачать '+fileName(primary),'download-result','download','icon-btn',{id:primary.id,task:t.id}):''}
-    ${button('Развернуть',isModel?'model-expand':'read-result','expand','small',{id:primary?.id||version.id,task:t.id,kid:primary?primaryKind:'report'})}</div></header>
-    ${assetTabs}${sourceToggle}${isModel?`<div class="model-preview" ${attrs({model:primary.id,name:fileName(primary)})}></div>`:
-      primary?`<div class="asset-content" ${attrs({preview:primary.id,kind:primaryKind,task:t.id,format:isCode?'code':'text',previous:mode.codeDiff && from?.id||''})}><p class="subtle">Загрузка предпросмотра…</p></div>`:
-        `<div class="asset-content markdown-preview">${renderMarkdown(reportBody)}</div>`}
-    </section>`:'';
-  const others=saved.filter(file=>file!==primary && !isImageFile(file) && !filesToChoose.includes(file));
+  const preview=previewFiles.length?resultFileRows(t,previewFiles,prior):'';
+  const report=reportBody && !previewFiles.some(file=>t.kind==='code' || documentPattern.test(fileName(file)) || modelPattern.test(fileName(file)))
+    ? `<section class="asset-preview"><header class="asset-bar"><strong>${icon('file')}Текст результата</strong>
+        ${button('Развернуть','read-result','expand','small',{id:version.id,task:t.id,kid:'report'})}</header>
+        <div class="asset-content markdown-preview">${renderMarkdown(reportBody)}</div></section>`:'';
+  const others=saved.filter(file=>!isImageFile(file) && !previewFiles.includes(file));
   const pendingId=!archive && (t.pendingFeedback||t.revisionRequest);
   const pending=t.comments.find(comment=>comment.id===pendingId && comment.author==='Вы');
   const back=archive?`<div class="actions version-back">${button('К списку версий','version-back','back','small')}</div>`:'';
@@ -1783,8 +1790,8 @@ function resultSections(t) {
       ${version?.imageBase?`<p class="subtle">${esc(imageBaseLabel(version.imageBase))}</p>`:''}</div>
       ${exportButton?`<div class="result-heading-actions">${exportButton}</div>`:''}</header>
     ${pending?`<div class="result-pending"><strong>Запрошена доработка</strong>${pending.imageBase?`<p>${esc(imageBaseLabel(pending.imageBase))}</p>`:''}<div class="formatted-text">${renderMarkdown(pending.text)}</div></div>`:''}
-    ${gallery}${preview}${resultList(others,'output',t.id)}
-    ${live.filter(name=>name!==primary?.id).map(name=>button(name,'read-result','file','file',{id:name,task:t.id,kid:'project'})).join('')}
+    ${gallery}${preview}${report}${resultList(others,'output',t.id)}
+    ${projectFiles.filter(file=>!previewFiles.includes(file)).map(file=>button(file.name,'read-result','file','file',{id:file.id,task:t.id,kid:'project'})).join('')}
     ${!version && !live.length?'<p class="subtle">Результат появится после работы агента.</p>':''}
     ${checks?.length?`<div class="result-check">${esc(checks[0].text)}</div>`:''}
     ${galleryNote || summaryNote?`<footer class="result-note"><strong>${galleryNote || version.request?'Что изменилось':'Итог работы'}</strong>
@@ -2364,7 +2371,7 @@ function taskDialog(o,t) {
   const canRevise=canReviseResult(t) && !viewingOlderResult(t);
   const canAccept=t.status===approvalStage && canRevise;
   const approved=t.humanDecision?.versionId && t.humanDecision.versionId===latestVersion?.id;
-  const status=approved && t.status==='Done'?'Принято':t.status===clarificationStage?'Нужно уточнение':stageLabel(t.status);
+  const status=t.gitHandoff?'Ожидает коммита':approved && t.status==='Done'?'Принято':t.status===clarificationStage?'Нужно уточнение':stageLabel(t.status);
   const executor=taskExecutorName(t);
   return `<header class="dialog-head task-card-head">
     <div class="task-card-identity"><span class="task-kind-icon" data-kind="${esc(t.kind)}">${icon(kindIcons[t.kind]||'file')}</span>
@@ -2374,6 +2381,7 @@ function taskDialog(o,t) {
     </div><div class="task-header-actions">
       ${t.status==='Created'?`<button type="button" class="btn small primary task-draft-queue" data-action="to-do" data-close-on-queue="yes" title="Поставить в очередь" aria-label="Поставить в очередь">${icon('send')}<span>Поставить в очередь</span></button>`:''}
       ${canRevise?`<button type="button" class="btn small chat-revise" data-action="chat-revise" aria-pressed="${Boolean(mode.reviseDiscussion && !mode.replyToId)}" title="На доработку" aria-label="На доработку">${icon('reply')}<span>На доработку</span></button>`:''}
+      ${t.gitHandoff && !t.activeAgentId?button('Повторить сохранение','retry-git-handoff','reload','small primary'):''}
       ${canAccept?`<button type="button" class="btn small primary task-result-accept" data-action="result-accept" data-version="${esc(latestVersion.id)}" title="${(t.kind==='code' || t.branchWorkspace) && t.gitBranch?'Принять результат и сохранить изменения карточки коммитом':'Принять текущий результат'}" aria-label="Принять результат">${icon('check')}<span>Принять результат</span></button>`:''}
       <button type="button" class="btn task-create-related" data-action="task-new-related" title="Создать связанную задачу на основе этой карточки" aria-label="Создать связанную задачу на основе этой карточки">${icon('clip')}<span>Создать задачу</span></button>
       ${t.status==='Created'?iconButton('Изменить карточку','task-edit','edit'):''}
@@ -2397,12 +2405,6 @@ function effortEntries(model,current) {
   if(current && !values.includes(current)) values.push(current);
   return [['','По умолчанию в Codex'],...values.map(s=>[s,s])];
 }
-function requiresFreshContext(role,tags,forceFreshContext) {
-  return role==='worker' && (forceFreshContext===true || (tags || []).some(t=>/^(изображения|генерация изображений|image[- ]?generation|images)$/i.test(t.trim())));
-}
-function contextHint(isolated) {
-  return isolated?'Для этого профиля генерации изображений каждая задача начинается с чистого диалога.':'При выключенном общем контексте агент начинает задачу в чистом диалоге. История других карточек и переписка коллег ему недоступны.';
-}
 function skillForm(skill) {
   const offices=skill?state.offices.filter(o=>o.enabledSkillIds.includes(skill.id)):[];
   return formDialog(skill?'Редактировать навык':'Новый навык','skill',`
@@ -2417,7 +2419,6 @@ function agentForm(o,a) {
   const id=a?.model||'';
   const role=a?.role||'worker';
   const shared=a?.shared??false;
-  const isolated=requiresFreshContext(role,a?.tags,a?.forceFreshContext);
   const savedSubagentModel=a?.subagentModel||'';
   const submodels=(projectAccount().models||[]).map(m=>[m.id,m.name||m.id]);
   if(savedSubagentModel && !submodels.some(([value])=>value===savedSubagentModel)) submodels.push([savedSubagentModel,savedSubagentModel+' · сохранённая модель']);
@@ -2453,7 +2454,7 @@ function agentForm(o,a) {
     ${state.computerUseAvailable ? `<section data-computer-section ${role==='admin'?'hidden':''}>
       ${checkField('computerUse','Разрешить управление компьютером (Computer Use)',a?.computerUse===true)}
       <div data-computer-permissions ${a?.computerUse?'':'hidden'}>
-        <p class="help">Агент сможет видеть основной экран Mac и управлять мышью и клавиатурой при работе по карточке. В режиме «Запрашивать разрешение» первый вызов требует подтверждения в карточке.</p>
+        <p class="help">Агент сначала проверяет, можно ли выполнить задачу в фоне через команды или API. Если для отдельного шага нужен экран, агент указывает причину в карточке и на время этого шага получает управление. В режиме «Запрашивать разрешение» первое обращение к экрану требует подтверждения.</p>
         <p class="help" data-computer-status aria-live="polite"></p>
         <div class="actions">
           ${button('Проверить снимок','computer-test-capture','','small')}
@@ -2461,8 +2462,8 @@ function agentForm(o,a) {
           ${button('Универсальный доступ','computer-settings','','small',{kind:'accessibility'})}
         </div>
       </div></section>` : ''}
-    ${checkField('shared','Общий контекст — читать итоги и задавать вопросы коллегам',isolated?false:shared,isolated)}
-    <p class="help" id="ctx-help">${contextHint(isolated)}</p>
+    ${checkField('shared','Общий контекст',shared)}
+    <p class="help" id="ctx-help">При включённом общем контексте агент может искать любые карточки этого офиса и обращаться к коллегам. При выключенном доступны текущая карточка и явно связанные с ней задачи, включая их обсуждения, вложения и все версии результатов.</p>
     <div class="context-option">
       ${checkField('allowSubagents','Разрешить запуск субагентов',!!a?.allowSubagents,!submodels.length&&!a?.allowSubagents)}
       <div id="subagent-settings" ${a?.allowSubagents?'':'hidden'}><label class="field">Модель субагентов<select name="subagentModel" ${a?.allowSubagents?'required':'disabled'}>
@@ -2842,20 +2843,25 @@ async function doAction(node) {
     if(action==='task-tab') mode.taskTab=id;
     if(action==='assignment-tab') mode.assignmentTab=id;
     if(action==='version-open' || action==='version-back') {
-      Object.assign(mode,{versionId:id||'',changedOnly:false,assetId:'',codeDiff:false});
+      Object.assign(mode,{versionId:id||'',changedOnly:false,assetId:undefined,codeDiff:undefined});
     }
     if(action==='version-images') mode.changedOnly=id==='changed';
-    if(action==='result-asset') mode.assetId=id;
+    if(action==='result-asset') {
+      mode.assetId=node.getAttribute('aria-expanded')==='true'?'':id;
+      mode.codeDiff=undefined;
+    }
     if(action==='code-view') mode.codeDiff=id==='diff';
     renderDialog();
-    if(!['version-images','result-asset','code-view'].includes(action)) $('.task-brief',dialog).scrollTop=0;
+    if(action==='result-asset') {
+      $(`[data-action="result-asset"][data-id="${CSS.escape(id)}"]`,dialog)?.scrollIntoView({block:'nearest'});
+    } else if(!['version-images','code-view'].includes(action)) $('.task-brief',dialog).scrollTop=0;
     return;
   }
-  if(action==='result-accept' && mode?.type==='task') {
+  if(['result-accept','retry-git-handoff'].includes(action) && mode?.type==='task') {
     if (node.disabled) return;
     node.disabled=true;
     try {
-      await invoke('task.accept',{...common,taskId:mode.id,versionId:node.dataset.version});
+      await invoke(action==='result-accept'?'task.accept':'task.retryGitHandoff',{...common,taskId:mode.id,versionId:node.dataset.version});
       await refresh();
     } finally { node.disabled=false; }
     return;
@@ -3741,24 +3747,11 @@ dialog.addEventListener('change',event=>{
     const sel=$('select[name="effort"]',dialog);
     sel.innerHTML=choices('effort',effortEntries(event.target.value,''),'');
   } else if(['role','tags'].includes(event.target.name) && $('[data-form="agent"]',dialog)) {
-    const agent=selectedOffice()?.agents.find(a=>a.id===mode.id);
     const role=$('[name="role"]',dialog).value;
     $('#reviewer-rework',dialog).hidden=role!=='reviewer';
     const desktop=$('[data-computer-section]',dialog);
     if(desktop) desktop.hidden=role==='admin';
-    const tags=$$('[name="tags"]:checked',dialog).map(box=>box.value);
-    const isolated=requiresFreshContext(role,tags,agent?.forceFreshContext);
-    const toggle=$('[name="shared"]',dialog);
-    if(isolated!==toggle.disabled) {
-      if(isolated) {
-        toggle.dataset.previousChoice=String(toggle.checked);
-        toggle.checked=false;
-      } else {
-        toggle.checked=toggle.dataset.previousChoice==='true';
-      }
-      toggle.disabled=isolated;
-    }
-    $('#ctx-help',dialog).textContent=contextHint(isolated);
+
   }
   if(event.target.form?.dataset.form==='agent') scheduleAgentProfile(event.target.form);
 });

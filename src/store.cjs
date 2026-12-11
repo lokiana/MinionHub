@@ -304,7 +304,6 @@ class Store {
     for (const office of this.state.offices) for (const agent of office.agents) {
       if (agent.role === 'image') {
         agent.role = 'worker';
-        agent.forceFreshContext = true;
         agent.shared = false;
         convertedImageProfiles = true;
       }
@@ -920,6 +919,7 @@ class Store {
     this.addComment(task, 'Офис', 'Отправлено на доработку.');
     Object.assign(task, { status: 'To Do', queuedAt: stamp(), attempts: 0, blocked: '', progress: '' });
     delete task.needsDecision;
+    delete task.gitHandoff;
     delete task.reworkPending;
     delete task.projectLock;
     delete task.resumeProject;
@@ -934,7 +934,7 @@ class Store {
   sendFeedback(officeId, task, text, markupIds = [], attachmentIds = []) {
     const feedback = required(text, 'Что нужно изменить?');
     if (task.status === CLARIFICATION) throw new Error('Сначала ответьте на текущий вопрос.');
-    if (['Done', AWAITING_APPROVAL].includes(task.status) && !task.activeAgentId) {
+    if ((['Done', AWAITING_APPROVAL].includes(task.status) || task.gitHandoff) && !task.activeAgentId) {
       return this.requestRevision(officeId, task, feedback, markupIds, attachmentIds);
     }
     this.updateTaskMessages(task, () => {
@@ -1055,7 +1055,7 @@ class Store {
       { versionId, fileId, number: index + 1, variant: variant + 1 });
   }
   requestRevision(officeId, task, text, markupIds = [], attachmentIds = [], imageBase, sourceId) {
-    if (!['Done', AWAITING_APPROVAL].includes(task.status) || task.activeAgentId) {
+    if ((!['Done', AWAITING_APPROVAL].includes(task.status) && !task.gitHandoff) || task.activeAgentId) {
       throw new Error('Дождитесь результата, чтобы отправить его на доработку.');
     }
     const last = task.comments.at(-1);
@@ -1217,7 +1217,6 @@ class Store {
     const allowSubagents = (input.allowSubagents ?? existing?.allowSubagents) === true;
     const subagentModel = clean(input.subagentModel ?? existing?.subagentModel);
     if (allowSubagents && !subagentModel) throw new Error('Выберите модель субагентов.');
-    const forceFreshContext = existing?.forceFreshContext === true && input.role === 'worker';
     const requestedSkills = selection(input.skillIds ?? existing?.skillIds, this.state.skills.map(s => s.id));
     const skillIds = this.state.skills.filter(skill => office.enabledSkillIds.includes(skill.id)
       ? requestedSkills.includes(skill.id) : existing?.skillIds?.includes(skill.id)).map(skill => skill.id);
@@ -1230,9 +1229,8 @@ class Store {
       computerUse: input.role !== 'admin' && (input.computerUse ?? existing?.computerUse) === true,
       approvalMode: input.approvalMode === 'ask' ? 'ask' : 'auto',
       autoRework: (input.autoRework ?? existing?.autoRework) !== false,
-      ...(existing?.forceFreshContext && { forceFreshContext }),
       ...(Object.hasOwn(input, 'avatar') && { avatar: avatarValue(input.avatar) }),
-      shared: !forceFreshContext && input.shared === true, enabled: input.enabled !== false };
+      shared: input.shared === true, enabled: input.enabled !== false };
     if (existing) this.saveFields(existing, agent);
     else this.saveFields(office, { agents: [...office.agents, agent] });
     return { id: agent.id, skillIds: agent.skillIds };
@@ -1284,6 +1282,7 @@ class Store {
     Object.assign(task, { status: 'To Do', queuedAt: stamp(), blocked: '', attempts: 0 });
     delete task.humanDecision;
     delete task.needsDecision;
+    delete task.gitHandoff;
     delete task.reworkPending;
     delete task.projectLock;
     this.addComment(task, author, 'Отправлено в To Do.');
@@ -1342,6 +1341,7 @@ class Store {
     if (existing?.gitBase && gitBranch!==existing.gitBranch) values.gitBase='';
     if (existing?.worktreeBranch && (gitBranch!==existing.gitBranch || values.gitCreate)) values.worktreeBranch='';
     if (existing?.branchWorkspace && (gitBranch!==existing.gitBranch || values.gitCreate)) values.branchWorkspace='';
+    if (existing?.managedWorktreeId && (gitBranch!==existing.gitBranch || values.gitCreate)) values.managedWorktreeId='';
     const task = existing || { id: newId(), status: 'Created', createdAt: stamp(),
       attempts: 0, attachments: [], outputs: [], comments: [] };
     if (context.contextTarget) {
@@ -1397,7 +1397,7 @@ class Store {
   acceptResult(task, versionId, gitCommit) {
     this.currentResult(task, versionId, [AWAITING_APPROVAL, 'Done']);
     if (task.status === 'Done' && task.humanDecision?.versionId === versionId) return;
-    this.saveFields(task, { status: 'Done', progress: 'Результат принят', humanDecision: { versionId, acceptedAt: stamp(), ...(gitCommit && {gitCommit}) } });
+    this.saveFields(task, { status: 'Done', blocked: '', progress: 'Результат принят', humanDecision: { versionId, acceptedAt: stamp(), ...(gitCommit && {gitCommit}) } });
   }
   async compareResultFiles(officeId, task, pairs) {
     if (!Array.isArray(pairs) || pairs.length > 120) throw new Error('Слишком много файлов для сравнения.');

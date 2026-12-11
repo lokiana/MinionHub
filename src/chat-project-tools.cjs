@@ -223,7 +223,10 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
       }
       if (name===listProject.name || name===readProjectFile.name) {
         if (!project || store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта изменилась или недоступна.');
-        if (consultation?.branch && await ProjectGit.current(project,signal)!==consultation.branch) throw new Error('Ветка карточки изменилась.');
+        if (consultation?.branch) {
+          const branch=await ProjectGit.current(project,signal) || ProjectGit.parkedBranch(store.localRoot,project);
+          if (branch!==consultation.branch) throw new Error('Ветка карточки изменилась.');
+        }
         const allowed=consultation?.allowedRoots;
         if (name===listProject.name) return readProject(name,args,project,protectedRoots,undefined,undefined,allowed);
         const source=resolveProjectPath(args,project,protectedRoots,allowed);
@@ -259,4 +262,4 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
   };
 }
 
-module.exports = { chatProjectTools };
+module.exports = { chatProjectTools, readMaterial };

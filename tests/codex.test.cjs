@@ -126,6 +126,52 @@ test('exact argv waits for one-time user approval before command/exec', async t 
   await run;
 });
 
+test('a desktop step needs evidence from the same run and a reason before capture', async t => {
+  const { computerTool } = require('../src/computer-use.cjs');
+  for (const approvalMode of ['auto','ask']) {
+    const mock = harness();
+    t.after(() => mock.bridge.shutdown());
+    const captures = [];
+    let allow = false;
+    const started = once(mock.events, 'turn/start');
+    const run = mock.bridge.run({ ...input, fullAccess:true, approvalMode, dynamicTools:[computerTool],
+      onApproval:() => allow, onTool:(_, args) => { captures.push(args.action); return 'ok'; } });
+    const [{ threadId }] = await started;
+    let id = 100;
+    async function call(tool, args) {
+      mock.send({ id:++id, method:'item/tool/call', params:{ threadId, tool, arguments:args } });
+      return (await mock.reply(id)).result.success;
+    }
+    const probe = 'command -v gws';
+    const shot = { action:'screenshot', backgroundCheck:probe, fallbackReason:'Клиент недоступен. Для этого шага нужен экран.' };
+    assert.equal(await call(computerTool.name, shot), false);
+    if (approvalMode === 'auto') {
+      const item = { type:'commandExecution', command:probe, status:'completed', exitCode:1 };
+      mock.send({method:'item/completed', params:{threadId:'other', item}});
+      mock.send({method:'item/started', params:{threadId, item}});
+      assert.equal(await call(computerTool.name, shot), false);
+      mock.send({method:'item/completed', params:{threadId, item}});
+    } else {
+      const args = {command:['/bin/sh','-c',probe]};
+      assert.equal(await call('office_command', args), false);
+      assert.equal(await call(computerTool.name, shot), false);
+      allow = true;
+      assert.equal(await call('office_command', args), true);
+    }
+    assert.equal(await call(computerTool.name, {...shot, backgroundCheck:'firebase --version'}), false);
+    assert.equal(await call(computerTool.name, {...shot, fallbackReason:''}), false);
+    assert.equal(await call(computerTool.name, {...shot, action:'click'}), false);
+    assert.deepEqual(captures, []);
+    assert.equal(await call(computerTool.name, shot), true);
+    assert.equal(await call(computerTool.name, {action:'click'}), true);
+    assert.equal(await call(computerTool.name, {action:'release'}), true);
+    assert.equal(await call(computerTool.name, shot), false);
+    assert.deepEqual(captures, ['screenshot','click','release']);
+    finish(mock,threadId,[]);
+    await run;
+  }
+});
+
 test('full access uses the host profile for native and approved commands', async t => {
   for (const approvalMode of ['ask', 'auto']) {
     const mock = harness();

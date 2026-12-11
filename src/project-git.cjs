@@ -10,7 +10,7 @@ const worktreeQueues = new Map();
 const mutations = new Set();
 
 function gitEnv() {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT:'0', GIT_OPTIONAL_LOCKS:'0' };
+  const env = { ...process.env, GIT_TERMINAL_PROMPT:'0', GIT_OPTIONAL_LOCKS:'0', LC_ALL:'C' };
   // Resolve the repository from the bound folder, including when Hub was launched from a Git hook.
   for (const key of Object.keys(env)) {
     if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG.*|NAMESPACE)$/i.test(key)) delete env[key];
@@ -115,25 +115,57 @@ async function releaseIdleWorktrees(root,localRoot) {
     }
   }
 }
-async function attachBranch(root,localRoot,folder,branch,signal) {
-  if (!managedFolder(localRoot,folder) || !branch) return;
+async function commonDirectory(root,signal) {
+  return fs.realpathSync.native((await git(root,['rev-parse','--path-format=absolute','--git-common-dir'],signal)).trim());
+}
+async function headCommit(root,signal) {
+  return (await git(root,['rev-parse','HEAD'],signal)).trim();
+}
+async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=false}={}) {
   const active=await current(folder,signal);
-  if (active===branch) return;
+  if (active===branch) return active;
   const trees=await registeredTrees(root,signal);
   await checkTree(root,folder,branch,trees,signal,localRoot);
   const holder=trees.find(tree=>tree.branch===branch);
-  if (holder) throw new Error('Ветка '+branch+' открыта в '+holder.folder+'. Переключите эту папку на другую ветку, чтобы продолжить работу с файлами карточки.');
-  if (!(await branches(root,signal)).includes(branch)) throw new Error('Локальная ветка больше не существует: '+branch);
-  const head=(await git(folder,['rev-parse','HEAD'],signal)).trim();
-  const tip=(await git(root,['rev-parse','refs/heads/'+branch],signal)).trim();
-  if (head!==tip && (await changes(folder,[],signal)).length) {
-    throw new Error('Ветка '+branch+' изменилась, пока в папке карточки оставались незакоммиченные правки. Сверьте изменения в '+folder+'.');
+  if (holder && !allowDetached) {
+    throw new Error('Ветка '+branch+' открыта в '+holder.folder+'. Переключите эту папку на другую ветку, чтобы записать коммит результата в выбранную ветку.');
   }
-  if (head!==tip && (await git(folder,['merge-base',head,tip],signal)).trim()!==head) {
+  const tip=await branchTip(root,branch,signal);
+  if (!tip) throw new Error('Локальная ветка больше не существует: '+branch);
+  const head=await headCommit(folder,signal);
+  const common=head===tip ? head : (await git(folder,['merge-base',head,tip],signal).catch(error=>{
+    signal?.throwIfAborted();
+    return '';
+  })).trim();
+  if (common!==head && common!==tip) {
     throw new Error('История рабочей папки разошлась с веткой '+branch+'. Сверьте коммиты в '+folder+'.');
   }
-  await git(folder,['switch','--no-overwrite-ignore','--no-guess',branch],signal);
+  const ahead=head!==tip && common===tip;
+  if ((holder && head===tip) || (allowDetached && ahead)) return '';
+  if (ahead && (await changes(folder,[],signal)).length) {
+    throw new Error('В рабочей папке карточки есть отдельные коммиты и незакоммиченные правки. Сохраните правки перед переносом коммитов в '+branch+': '+folder+'.');
+  }
+  try {
+    await git(folder,['switch','--no-overwrite-ignore',...(holder ? ['--detach',tip] : ['--no-guess',branch])],signal);
+  } catch (error) {
+    if (head!==tip && /would be overwritten by checkout/i.test(error.message)) {
+      throw new Error('Ветка '+branch+' обновилась с '+head.slice(0,9)+' до '+tip.slice(0,9)+
+        '. Незакоммиченные правки в изолированной папке карточки пересекаются с обновлением ветки. Git сохранил обе версии. '+
+        'Нажмите «Открыть папку ветки», чтобы сверить правки перед повторным запуском.');
+    }
+    throw error;
+  }
+  if (holder) return '';
+  if (ahead) {
+    // Keep detached commits reachable even if publishing the fast-forward fails.
+    try { await git(folder,['merge','--ff-only',head],signal); }
+    catch (error) {
+      await git(folder,['switch','--detach','--no-overwrite-ignore',head]);
+      throw error;
+    }
+  }
   fs.rmSync(folder+'.branch',{force:true});
+  return branch;
 }
 async function registeredTrees(root,signal) {
   const list=await git(root,['worktree','list','--porcelain','-z'],signal);
@@ -169,12 +201,12 @@ async function branchFolder(root,branch,signal,trees) {
   }
   return folder;
 }
-async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,existing,useBranch=!!name && !existing,managedId,parkNew=false,transferDelivery,signal}) {
+async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,existing,managedId,parkNew=false,signal}) {
   repository(root);
   const automatic='task/'+taskId;
   checkName(name || automatic);
   if (base) checkName(base);
-  const common=fs.realpathSync.native((await git(root,['rev-parse','--path-format=absolute','--git-common-dir'],signal)).trim());
+  const common=await commonDirectory(root,signal);
   // Only worktree registration is serialized. Agents run concurrently once Git has reserved their branches.
   const provision=async()=>{
     signal?.throwIfAborted();
@@ -188,53 +220,29 @@ async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,exi
     fs.mkdirSync(parent,{recursive:true});
     if (path.relative(parent,fs.realpathSync.native(parent))) throw new Error('Недопустимая папка рабочих деревьев.');
     const trees=await registeredTrees(root,signal);
-    // null records an external checkout; older cards have no recorded folder.
-    if (existing && useBranch && managedId===null) {
-      return {folder:await branchFolder(root,branch,signal,trees),branch};
-    }
     const ownedFolder=directory(branch);
     const remembered=existing && managedId && /^[a-f0-9]{32}$/.test(managedId) ? path.join(parent,managedId) : ownedFolder;
-    if (existing && (managedId || trees.some(t=>!path.relative(t.folder,remembered)))) {
-      const folder=await checkTree(root,remembered,branch,trees,signal,localRoot);
-      const holder=trees.find(tree=>tree.branch===branch);
-      if (holder && branch!==automatic && !managedFolder(localRoot,holder.folder)) {
-        const contains=(await git(folder,['branch','--list',branch,'--contains','HEAD','--format=%(refname)'],signal)).trim();
-        if (contains==='refs/heads/'+branch) {
-          const destination=await branchFolder(root,branch,signal,trees);
-          if (!(await changes(folder,[],signal)).length) return {folder:destination,branch};
-          if (transferDelivery) {
-            await transferDelivery(folder,destination);
-            return {folder:destination,branch};
-          }
-        }
-      }
-      return {folder,branch};
+    if (existing || trees.some(t=>!path.relative(t.folder,remembered)) || fs.existsSync(remembered)) {
+      return {folder:await checkTree(root,remembered,branch,trees,signal,localRoot),branch,base};
     }
-    if (useBranch && !create) {
-      if (trees.some(t=>t.branch===branch)) return {folder:await branchFolder(root,branch,signal,trees),branch};
-      const parked=trees.find(t=>!t.branch && parkedBranch(localRoot,t.folder)===branch);
-      if (parked) return {folder:await checkTree(root,parked.folder,branch,trees,signal,localRoot),branch};
-      if (existing) throw new Error('Ветка '+branch+' больше не открыта в рабочей папке.');
-    }
-    const owned=b=>trees.some(t=>!path.relative(directory(b),t.folder)) || fs.existsSync(directory(b));
     const start=base?'refs/heads/'+base:'HEAD';
     const newBranch=create || !name;
-    const folder=directory(branch);
-    if (!existing && !owned(branch)) {
-      if (!newBranch && !(await branches(root,signal)).includes(branch)) throw new Error('Локальная ветка не найдена: '+branch);
-      const add=['worktree','add','--no-guess-remote'];
-      if (newBranch) {
-        const head=trees.find(t=>!path.relative(t.folder,root));
-        const unborn=head?.branch && !(await branches(root,signal)).includes(head.branch);
-        if (unborn && (!base || base===head.branch)) add.push('--orphan','-b',branch,folder);
-        else add.push('--no-track','-b',branch,folder,start);
-      } else add.push(folder,branch);
-      await git(root,add,signal);
-      await checkTree(root,folder,branch,await registeredTrees(root));
-      if (parkNew) await releaseBranch(root,localRoot,folder,branch);
-      return {folder,branch,base};
+    const folder=ownedFolder;
+    const add=['worktree','add','--no-guess-remote'];
+    if (newBranch) {
+      const head=trees.find(t=>!path.relative(t.folder,root));
+      const unborn=head?.branch && !(await branches(root,signal)).includes(head.branch);
+      if (unborn && (!base || base===head.branch)) add.push('--orphan','-b',branch,folder);
+      else add.push('--no-track','-b',branch,folder,start);
+    } else {
+      if (!await branchTip(root,branch,signal)) throw new Error('Локальная ветка не найдена: '+branch);
+      add.push('--detach',folder,'refs/heads/'+branch);
     }
-    return {folder:await checkTree(root,folder,branch,trees,signal,localRoot),branch,base};
+    await git(root,add,signal);
+    if (!newBranch) fs.writeFileSync(folder+'.branch',branch);
+    await checkTree(root,folder,branch,await registeredTrees(root),signal,localRoot);
+    if (newBranch && parkNew) await releaseBranch(root,localRoot,folder,branch);
+    return {folder,branch,base};
   };
   const pending=(worktreeQueues.get(common) || Promise.resolve()).catch(()=>{}).then(provision);
   worktreeQueues.set(common,pending);
@@ -265,7 +273,7 @@ async function workChanges(root,paths=[],signal) {
   const rows=await changes(root,paths,signal);
   if (!rows.length) return rows;
   const branch=await current(root,signal);
-  if (!branch || !(await branches(root,signal)).includes(branch)) return rows;
+  if (branch && !(await branches(root,signal)).includes(branch)) return rows;
   const raw=await git(root,['diff','--no-ext-diff','--no-renames','--name-only','-z','--ignore-submodules=dirty','HEAD','--',...paths],signal);
   const changed=new Set(raw.split('\0').filter(Boolean));
   return rows.filter(row=>row.code==='??' || changed.has(row.file));
@@ -286,7 +294,17 @@ function deliveryFiles(before,after,previous=[]) {
     const mixed=before.has(file) && (prior?.mixed || prior?.stamp!==before.get(file));
     carried.set(file,{file,stamp,...(mixed && {mixed:true})});
   }
-  return [...carried.values()].filter(entry=>after.has(entry.file));
+  return [...carried.values()].filter(entry=>after.get(entry.file)===entry.stamp);
+}
+async function branchTip(root,branch,signal) {
+  return (await git(root,['branch','--list',checkName(branch),'--format=%(objectname)'],signal)).trim();
+}
+async function reachableCommit(root,hash,tip) {
+  if (!tip || !/^[a-f0-9]{4,64}$/i.test(hash || '')) return '';
+  const found=(await git(root,['rev-parse','--verify',hash+'^{commit}']).catch(()=>'')).trim();
+  if (!found || found===tip) return found;
+  const base=(await git(root,['merge-base',found,tip]).catch(()=>'')).trim();
+  return base===found ? found : '';
 }
 async function matchesCommittedFile(root,tip,{file,stamp},snapshot) {
   if (!tip) return false;
@@ -308,11 +326,9 @@ async function matchesCommittedFile(root,tip,{file,stamp},snapshot) {
   if (code!==0) throw new Error('Не удалось прочитать файл из коммита: '+file);
   return hash.digest('hex')===expected;
 }
-async function acceptedCommit(root,versionId) {
-  // On an unborn branch there is no log yet.
-  const refs=await branches(root);
-  if (!refs.includes(await current(root))) return '';
-  const out=await git(root,['log','-1','--format=%H','--fixed-strings','--grep=MinionHub-Result: '+versionId,'HEAD','--']);
+async function acceptedCommit(root,versionId,tip) {
+  if (!tip) return '';
+  const out=await git(root,['log','-1','--format=%H','--fixed-strings','--grep=MinionHub-Result: '+versionId,tip,'--']);
   return out.trim();
 }
 function message(text) {
@@ -362,4 +378,4 @@ async function read(root,op,paths=[],signal) {
   if (op==='diff' || op==='staged') return (await git(root,['diff','--no-ext-diff','--no-textconv',...(op==='staged'?['--cached']:[]),'--',...paths],signal)).slice(0,32000);
   throw new Error('Неизвестная операция Git.');
 }
-module.exports={releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,matchesCommittedFile,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
+module.exports={commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
