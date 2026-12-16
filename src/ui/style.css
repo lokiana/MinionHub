@@ -255,11 +255,35 @@ html:has(.quick-chat-workspace), body:has(.quick-chat-workspace) { overflow: hid
 .quick-chat-message-actions svg { width: 14px; height: 14px }
 .quick-chat-composer {
   position: relative;
+  container-type: inline-size;
+  grid-template-columns: minmax(0, 1fr);
   margin: 10px auto 14px; width: min(calc(100% - 24px), var(--chat-reading-width)); padding: 7px 8px;
   border: 0; border-radius: 11px;
   background: color-mix(in srgb,var(--paper) 36%,transparent);
 }
 .quick-chat-compose-row, .quick-chat-draft { display: flex; align-items: center; gap: 6px }
+.quick-chat-recipient {
+  display: flex; align-items: center; gap: 3px; max-width: 38%; min-width: 0;
+  padding-inline: 6px; border-radius: 6px; color: var(--muted); cursor: pointer;
+}
+.quick-chat-recipient svg { flex: none; width: 15px; height: 15px }
+.quick-chat-recipient:has(option:checked:not([value=""])) { color: var(--ink); background: var(--selected) }
+.quick-chat-recipient:hover { background: var(--hover) }
+.quick-chat-compose-row .quick-chat-recipient select {
+  field-sizing: content; width: auto; min-width: 0; padding: 4px 2px; font-size: 12px;
+  background: transparent; border: 0; color: inherit; cursor: pointer; text-overflow: ellipsis;
+}
+.quick-chat-recipient option { color: var(--ink); background: var(--paper) }
+.quick-chat-compose-row .quick-chat-model { flex: 0 1 auto; min-width: 0 }
+.quick-chat-model > summary { max-width: 100%; overflow: hidden }
+@container (max-width: 440px) {
+  .quick-chat-compose-row { flex-wrap: wrap }
+  .quick-chat-recipient { order: -1; flex-basis: 100%; max-width: 100% }
+  .quick-chat-compose-row .quick-chat-recipient select { flex: 1 }
+}
+@container (max-width: 310px) {
+  .quick-chat-model > summary .subtle { display: none }
+}
 .quick-chat-composer, .quick-chat-conversation > header { flex-shrink: 0 }
 .quick-chat-draft { padding: 4px; margin-bottom: 5px }
 .quick-chat-quote-preview { display: flex; align-items: flex-start; gap: 4px; min-width: 0; margin: 3px 4px 6px }
@@ -528,6 +552,7 @@ button.folder-btn:hover { color: var(--accent) }
 .tag-preview .tag { font-size: 13px; padding: 5px 8px }
 .micro { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow-wrap: anywhere }
 .alert-text { display: block; border-radius: 3px; font-size: 11px; color: #89472f; margin-top: 8px; font-weight: 600; overflow-wrap: anywhere }
+.card-progress { display: block; font-size: 12px; line-height: 1.35; color: var(--muted); overflow-wrap: anywhere }
 .card .alert-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: 0 }
 .lane-empty { text-align: center; padding: 18px 12px 20px; margin: 0 7px 7px; border: 1px dashed #cfd4cb; border-radius: 6px; color: #68756f; font-size: 12px; line-height: 1.5 }
 .lane-empty svg { display: block; margin: 0 auto 7px; width: 19px; height: 19px; color: var(--lane) }

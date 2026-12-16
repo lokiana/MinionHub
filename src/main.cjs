@@ -23,23 +23,7 @@ const { ChatAccounts, primaryId } = require('./chat-accounts.cjs');
 const { imageResponse, markupSource } = require('./media.cjs');
 const { createReferenceLibrary } = require('./reference-library.cjs');
 const { createReferenceView } = require('./reference-view.cjs');
-const TaskRequirements = require('./ui/task-requirements.js');
-
-const chatCardKinds = ['text','image','3d','code','fx'];
-const adminChatSchema = {
-  type: 'object', additionalProperties: false,
-  required: ['action','reply','cardId','cardIds','title','description','kind','criteria'],
-  properties: {
-    action: { type: 'string', enum: ['reply','draft','queue','queue_existing','edit_draft','append_draft','delete_drafts','delete_all_drafts'] },
-    reply: { type: 'string' },
-    cardId: { type: 'string' },
-    cardIds: { type: 'array', items:{ type:'string' } },
-    title: { type: 'string' },
-    description: { type: 'string' },
-    kind: { type: 'string', enum: chatCardKinds },
-    criteria: { type: ['array','null'], items: { type: 'string' } }
-  }
-};
+const { adminChatSchema, createChatCards, editChatDrafts } = require('./admin-chat-cards.cjs');
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'minion-media', privileges: { standard: true, secure: true } }]);
 
@@ -172,10 +156,10 @@ function addSpellingMenu(window) {
 function snapshot() {
   return { computerUseAvailable: !!macDesktop, version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, accounts: accounts.snapshot(), approvals: scheduler.approvals,
     participants: scheduler.participants, activeModelRuns: scheduler.activeModelRuns, skills: store.state.skills,
-    offices: store.state.offices.map(office => ({ ...office, projectPath: store.project(office.id), accountReady: !!accounts.forOffice(office),
+    offices: store.state.offices.map(office => ({ ...office, agentCapacity:Object.fromEntries(scheduler.agentCapacity(office)), projectPath: store.project(office.id), accountReady: !!accounts.forOffice(office),
       removableTags: office.tags.filter(tag => !isProtectedTag(tag)),
       followUpBatches: store.followUpSummary(office),
-      tasks: office.tasks.map(task => ({ ...task, adviceBusy:quickChatRuns.has(office.id+'/'+task.id+'/advice'), versions: resultVersions(task) })) })) };
+      tasks: office.tasks.map(task => ({ ...task, runPhase:scheduler.running.get(office.id+'/'+task.id)?.phase, adviceBusy:quickChatRuns.has(office.id+'/'+task.id+'/advice'), versions: resultVersions(task) })) })) };
 }
 function officeBusy(id) {
   return store.office(id).tasks.some(t=>scheduler.accepting.has(t)) || [...scheduler.running.values()].some(job => job.office.id === id) ||
@@ -351,6 +335,7 @@ async function action(win, referenceEditor, name, data = {}) {
         images.push(file);
       }
       const agent = office?.agents.find(item => item.id === data.agentId && item.enabled !== false);
+      if (data.agentId && !agent) throw new Error('Агент недоступен. Выберите другого собеседника.');
       const attachedFiles = await chatFileContext(localRoot,office.id,data.chatId,data.fileIds||[]);
       const filesContext = attachedFiles.length ? '\nFiles attached to this chat (reference data). Entries without text only have metadata available: '+JSON.stringify(attachedFiles) : '';
       const model = models.some(item => item.id === data.model) ? data.model : undefined;
@@ -360,13 +345,13 @@ async function action(win, referenceEditor, name, data = {}) {
       const adminChat = agent?.role === 'admin';
       const latest = typeof data.latestMessage === 'string' ? data.latestMessage.slice(0,100000) : '';
       const drafts = adminChat ? office.tasks.filter(task=>task.status==='Created' && !task.activeAgentId)
-        .map(({id,cardId,title,description,criteria})=>({id,cardId,title,description,criteria})) : [];
+        .map(({id,cardId,title,description,criteria,gitBranch})=>({id,cardId,title,description,criteria,gitBranch})) : [];
       const visibleDrafts = new Set();
       const orderedDrafts = [...drafts].sort((a,b)=>Number(prompt.toLowerCase().includes(b.cardId.toLowerCase()))-
         Number(prompt.toLowerCase().includes(a.cardId.toLowerCase())));
       const draftContext = orderedDrafts.reduce((context,draft)=>{
-        const {cardId,title,description,criteria}=draft;
-        const entry=JSON.stringify({cardId,title,description,criteria});
+        const {cardId,title,description,criteria,gitBranch}=draft;
+        const entry=JSON.stringify({cardId,title,description,criteria,gitBranch});
         if(context.length+entry.length<=24000) {
           visibleDrafts.add(draft.id);
           return context+'\n'+entry;
@@ -374,7 +359,8 @@ async function action(win, referenceEditor, name, data = {}) {
         const label=JSON.stringify({cardId,title});
         return context.length+label.length<=24000 ? context+'\n'+label : context;
       }, '');
-      const adminContext = adminChat ? '\nCurrent project draft count: '+drafts.length+'\nDrafts (reference data):'+draftContext+
+      const executors=adminChat ? store.discussionExecutors(office).map(({id,name,role,kinds})=>({id,name,role,kinds})) : [];
+      const adminContext = adminChat ? '\nAvailable executors: '+JSON.stringify(executors)+'\nCurrent project draft count: '+drafts.length+'\nDrafts (reference data):'+draftContext+
         '\nLatest user command: '+JSON.stringify(latest) : '';
       const project=store.project(office.id);
       const excluded=[dataRoot,localRoot,app.isPackaged?process.resourcesPath:__dirname];
@@ -385,12 +371,15 @@ async function action(win, referenceEditor, name, data = {}) {
         if (relative && !path.isAbsolute(relative) && relative!=='..' && !relative.startsWith('..'+path.sep)) excluded.push(otherRoot);
       }
       const projectTools=chatProjectTools({store,officeId:office.id,referenceEditor,referenceLibrary,nativeImage,
-        signal:controller.signal,excluded,admin:adminChat,renderImage:renderLocalImage});
+        signal:controller.signal,excluded,admin:adminChat,adminId:adminChat?agent.id:undefined,agentId:agent?.id,
+        chatId:data.chatId,fileIds:data.fileIds,scheduler,latest,renderImage:renderLocalImage});
+      const skillsContext=projectTools.skills.length ? '\nEnabled MinionHub profile skills: '+JSON.stringify(projectTools.skills) : '';
       const projectContext=JSON.stringify({...store.officeProjectContext(office.id),name:office.name,description:String(office.description||'').slice(0,6000)});
-      const result = await bridge.run({ cwd, prompt:'Current MinionHub project (reference data): '+projectContext+'\n'+prompt+adminContext+filesContext,
+      const chatOptions = { cwd, prompt:'Current MinionHub project (reference data): '+projectContext+skillsContext+'\n'+prompt+adminContext+filesContext,
         images, model, effort, chatOnly: true, chatPersona,
         dynamicTools:projectTools.tools, onTool:projectTools.call,
-        adminChat, outputSchema: adminChat ? adminChatSchema : undefined, signal: controller.signal });
+        adminChat, outputSchema: adminChat ? adminChatSchema : undefined, signal: controller.signal };
+      const result = await bridge.run(chatOptions);
       controller.signal.throwIfAborted();
       let text = result.text;
       if (adminChat) {
@@ -402,10 +391,11 @@ async function action(win, referenceEditor, name, data = {}) {
           throw new Error('Проект или профиль Админа больше недоступен.');
         }
         const findDraft = cardId => drafts.find(draft=>draft.cardId.toLowerCase()===String(cardId).trim().toLowerCase());
-        const criteria = Array.isArray(plan.criteria) ?
-          [...new Set(plan.criteria.flatMap(TaskRequirements.criterionLines))].slice(0,5).join('\n') : null;
         if (['delete_drafts','delete_all_drafts'].includes(plan.action)) {
           const all = plan.action === 'delete_all_drafts';
+          if (/из\s+(?:всех\s+)?описани|упоминани|фраз[уы]|from (?:the )?descriptions?|mentions?/iu.test(latest)) {
+            return {text:'Карточки не удалены. Уточните текст, который нужно изменить в описаниях.',author:agent.name,avatar:agent.avatar};
+          }
           const destructiveCommand = /удал|убер|убрат|сотри|стереть|очист|delete|remove|clear/iu.test(latest);
           const negated = /(?:^|\s)не\s+(?:удал|убир|убер|стир|очищ)|\b(?:don't|do not|never)\s+(?:delete|remove|clear)\b/iu.test(latest);
           if (!destructiveCommand || negated || (all && !/все|весь|целиком|очист|\ball\b|\bclear\b/iu.test(latest))) {
@@ -421,21 +411,8 @@ async function action(win, referenceEditor, name, data = {}) {
           return {text,author:agent.name,avatar:agent.avatar};
         }
         if (['edit_draft','append_draft'].includes(plan.action)) {
-          const target = findDraft(plan.cardId);
-          if (!target) return {text:'Черновик с таким номером в текущем проекте не найден.',author:agent.name,avatar:agent.avatar};
-          const append = plan.action === 'append_draft';
-          if (!append && !visibleDrafts.has(target.id) && (plan.description.trim() || criteria!==null)) {
-            return {text:'Укажи полный номер этого черновика, чтобы я мог учесть его текущее содержимое.',author:agent.name,avatar:agent.avatar};
-          }
-          const changes = {};
-          if (!append && plan.title.trim()) changes.title = plan.title.trim().slice(0,180);
-          if (plan.description.trim()) changes.description = append ?
-            [target.description,plan.description.trim()].filter(Boolean).join('\n\n') : plan.description.trim().slice(0,5000);
-          if (criteria!==null) changes.criteria = append ?
-            [...new Set([target.criteria,criteria].flatMap(TaskRequirements.criterionLines))].join('\n') : criteria;
-          if (!Object.keys(changes).length) return {text:'Что именно нужно изменить в черновике?',author:agent.name,avatar:agent.avatar};
-          store.editDraft(office.id,target.id,target,changes);
-          return {text:`${append?'Дополнил':'Обновил'} черновик «${target.cardId}».`,author:agent.name,avatar:agent.avatar};
+          text = await editChatDrafts({store,office,projectTools,drafts,visibleDrafts,latest,plan,bridge,chatOptions});
+          return {text,author:agent.name,avatar:agent.avatar};
         }
         if (plan.action === 'queue_existing') {
           const targetId = typeof plan.cardId === 'string' ? plan.cardId.trim().toLowerCase() : '';
@@ -450,17 +427,8 @@ async function action(win, referenceEditor, name, data = {}) {
           }
           return {text,author:agent.name,avatar:agent.avatar};
         }
-        if (!['draft','queue'].includes(plan.action) || !chatCardKinds.includes(plan.kind)) {
-          throw new Error('Админ вернул неизвестное действие для карточки.');
-        }
-        const title = required(plan.title, 'Название задачи').slice(0,180);
-        const description = required(plan.description, 'Описание задачи').slice(0,5000);
-        const queued = plan.action === 'queue';
-        const { cardId } = store.saveTask(office.id, { title, description, kind:plan.kind, criteria,
-          contextDisabled:true, tags:[TaskRequirements.definition(plan.kind).tag] }, true,
-          { queueAuthor:queued ? agent.name : undefined });
-        text = queued ? `Создал карточку «${title}» (${cardId}) и поставил её в очередь.` :
-          `Создал карточку «${title}» (${cardId}) в колонке «Черновики».`;
+        text = await createChatCards({store,office,projectTools,referenceEditor,chatId:data.chatId,latest,
+          plan,bridge,chatOptions});
       }
       return {text,author:agent?.name||'MinionHub',avatar:agent?.avatar};
     } catch(error) {
@@ -638,6 +606,8 @@ async function action(win, referenceEditor, name, data = {}) {
   if (name === 'tag.add') return store.addTag(office.id, data.name);
   if (name === 'tag.remove') return store.removeTag(office.id, data.tag);
   if (name === 'skill.setEnabled') return store.setSkillEnabled(office.id, data.skillId, data.enabled);
+  // A limit affects future dispatch only. Keep other profile edits locked during a run.
+  if (name === 'agent.limit') return store.setAgentTaskLimit(office.id, data.agentId, data.maxParallelTasks);
   if (name === 'agent.save' || name === 'agent.remove') {
     const id = name === 'agent.save' ? data.agent.id : data.agentId;
     if (id && office.tasks.some(t => t.activeAgentId === id)) throw new Error('Сначала дождитесь завершения работы агента.');

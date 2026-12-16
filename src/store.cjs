@@ -42,6 +42,10 @@ function fileRecord(source, name) {
   const ext = path.extname(name);
   return { id: newId() + (/^\.[a-z0-9_-]{1,20}$/i.test(ext) ? ext : ''), name: path.basename(name), size: info.size };
 }
+function checkedTaskLimit(value) {
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error('Укажите целое число параллельных задач от 1.');
+  return value;
+}
 function agent(title, role, selected, writable) {
   return { id: newId(), name: title, role, tags: selected, model: '', effort: '',
     writable, fullAccess: false, computerUse: false, approvalMode: 'auto', shared: false, enabled: true, skillIds: [], allowSubagents: false, subagentModel: '' };
@@ -296,9 +300,21 @@ class Store {
     if (![1, 2].includes(this.state.version) || !Array.isArray(this.state.offices)) throw new Error('Неизвестный формат базы офиса.');
     const legacy = this.state.version === 1;
     if (legacy) migrateOffices(this.state);
+    let migratedBranches=false;
     for (const office of this.state.offices) for (const task of office.tasks) {
       if (task.fxBranchWorkspace) task.branchWorkspace ??= task.fxBranchWorkspace;
       delete task.fxBranchWorkspace;
+      if (task.status==='Created' && task.contextDisabled && !task.contextTarget && !task.activeAgentId &&
+          !Object.hasOwn(task,'gitBranch') && !task.managedWorktreeId && !task.comments?.some(c=>c.result)) {
+        let fields;
+        try { fields=ProjectGit.draftFields(task.description||''); }
+        catch { continue; } // Invalid legacy text must never prevent opening an office.
+        if (fields.gitBranch) {
+          Object.assign(task,fields,{gitCreate:false});
+          if (task.blocked==='Локальная ветка не найдена: '+task.gitBranch) task.blocked='';
+          migratedBranches=true;
+        }
+      }
     }
     let convertedImageProfiles = false;
     for (const office of this.state.offices) for (const agent of office.agents) {
@@ -315,7 +331,7 @@ class Store {
     const migratedSkills = this.migrateOfficeSkills();
     const migratedReviews = this.migrateReviewStatus();
     const migratedAdmin = this.migrateDiscussionAdmin();
-    if (legacy || convertedImageProfiles || migratedSkills || migratedReviews || migratedAdmin || !fs.existsSync(this.stateFile)) this.save();
+    if (legacy || migratedBranches || convertedImageProfiles || migratedSkills || migratedReviews || migratedAdmin || !fs.existsSync(this.stateFile)) this.save();
     for (const entry of [...(this.state.pendingDeletes || [])]) this.finishDeletion(entry);
   }
   migrateDiscussionAdmin() {
@@ -661,6 +677,17 @@ class Store {
     task.comments.push(comment);
     return comment;
   }
+  addInstruction(task, text, {agent, operation, changes} = {}, markupIds = [], attachmentIds = []) {
+    const comment = this.addComment(task, agent?.name || 'Вы', text, markupIds, attachmentIds);
+    if (agent) {
+      Object.assign(comment, {agentId:agent.id, source:'admin-chat', operation});
+      if (changes) {
+        Object.assign(task, changes);
+        comment.changedFields = Object.keys(changes);
+      }
+    }
+    return comment;
+  }
   updateTaskMessages(task, update) {
     const before = { ...task };
     task.comments = task.comments.slice();
@@ -750,7 +777,7 @@ class Store {
     }
     return materials;
   }
-  adminDraftInput(task, item, executors) {
+  adminDraftInput(task, item, executors, instruction=task.description) {
     if (!kinds.includes(item?.kind)) throw new Error('Неизвестный тип черновика.');
     const compatible = executors.filter(executor=>executor.kinds.includes(item.kind));
     const workers = compatible.filter(executor=>executor.role==='worker');
@@ -758,7 +785,7 @@ class Store {
     const criteria = Array.isArray(item.criteria) ? [...new Set(item.criteria.flatMap(TaskRequirements.criterionLines))].slice(0,5) : [];
     if (!criteria.length) throw new Error('Укажите критерии приёмки для каждого черновика.');
     return { title: required(item.title, 'Название задачи').slice(0,180),
-      description: required(item.description, 'Задание').slice(0,5000), kind: item.kind,
+      ...ProjectGit.draftFields(required(item.description, 'Задание').slice(0,5000),item.gitBranch,instruction), kind: item.kind,
       assignedAgentId: selected?.id || '', criteria:criteria.join('\n'),
       refs:(Array.isArray(item.referenceUrls)?item.referenceUrls:[]).filter(value=>{
         const url=typeof value==='string' && URL.parse(value);
@@ -810,7 +837,7 @@ class Store {
     if (drafts.length > 25) throw new Error('Можно создать до 25 черновиков за сообщение.');
     const executors = drafts.length ? this.discussionExecutors(office) : [];
     const materials = drafts.length ? this.discussionDraftMaterials(office,task) : [];
-    const inputs = drafts.map(item => ({...this.adminDraftInput(task,item,executors), referenceFiles:item.referenceFiles || []}));
+    const inputs = drafts.map(item => ({...this.adminDraftInput(task,item,executors,message.text), referenceFiles:item.referenceFiles || []}));
     const length = office.tasks.length;
     const number = office.nextTaskNumber;
     const prefixes = office.cardIdPrefixes.slice();
@@ -883,7 +910,7 @@ class Store {
     delete task.projectLock;
     Object.assign(task, { status: CLARIFICATION, attempts, blocked: '', progress: '' });
   }
-  answerClarification(task, questionId, text, attachmentIds = [], markupIds = []) {
+  answerClarification(task, questionId, text, attachmentIds = [], markupIds = [], directive) {
     if (task.status !== CLARIFICATION || !task.clarification || task.activeAgentId) {
       throw new Error('Сейчас карточка не ожидает ответа.');
     }
@@ -894,7 +921,7 @@ class Store {
     if (!current || current.id !== questionId) throw new Error('Вопрос уже изменился. Проверьте обсуждение.');
     const answerText = attachmentIds.length || markupIds.length ? clean(text) : required(text, 'Ответ');
     this.updateTaskMessages(task, () => {
-      const answer = this.addComment(task, 'Вы', answerText, markupIds, attachmentIds);
+      const answer = this.addInstruction(task, answerText, directive, markupIds, attachmentIds);
       answer.questionId = questionId;
       const questions = comment.questions.map(q => q === current ? { ...q, answerId: answer.id } : q);
       task.comments[index] = { ...comment, questions };
@@ -919,6 +946,7 @@ class Store {
     this.addComment(task, 'Офис', 'Отправлено на доработку.');
     Object.assign(task, { status: 'To Do', queuedAt: stamp(), attempts: 0, blocked: '', progress: '' });
     delete task.needsDecision;
+    delete task.requestedReviewerId;
     delete task.gitHandoff;
     delete task.reworkPending;
     delete task.projectLock;
@@ -931,14 +959,14 @@ class Store {
     delete task.pendingFeedback;
     this.queueRevision(task, requestId);
   }
-  sendFeedback(officeId, task, text, markupIds = [], attachmentIds = []) {
+  sendFeedback(officeId, task, text, markupIds = [], attachmentIds = [], directive) {
     const feedback = required(text, 'Что нужно изменить?');
     if (task.status === CLARIFICATION) throw new Error('Сначала ответьте на текущий вопрос.');
     if ((['Done', AWAITING_APPROVAL].includes(task.status) || task.gitHandoff) && !task.activeAgentId) {
-      return this.requestRevision(officeId, task, feedback, markupIds, attachmentIds);
+      return this.requestRevision(officeId, task, feedback, markupIds, attachmentIds, undefined, undefined, directive);
     }
     this.updateTaskMessages(task, () => {
-      const comment = this.addComment(task, 'Вы', feedback, markupIds, attachmentIds);
+      const comment = this.addInstruction(task, feedback, directive, markupIds, attachmentIds);
       task.pendingFeedback = comment.id;
       if (!task.activeAgentId) this.applyPendingFeedback(task);
     });
@@ -1054,7 +1082,7 @@ class Store {
     return this.requestRevision(officeId, task, required(text, 'Что нужно изменить?'), [], [],
       { versionId, fileId, number: index + 1, variant: variant + 1 });
   }
-  requestRevision(officeId, task, text, markupIds = [], attachmentIds = [], imageBase, sourceId) {
+  requestRevision(officeId, task, text, markupIds = [], attachmentIds = [], imageBase, sourceId, directive) {
     if ((!['Done', AWAITING_APPROVAL].includes(task.status) && !task.gitHandoff) || task.activeAgentId) {
       throw new Error('Дождитесь результата, чтобы отправить его на доработку.');
     }
@@ -1092,7 +1120,7 @@ class Store {
         if (copies.length) task.latestBatch = batchId;
       }
       if (clean(text)) {
-        const comment = this.addComment(task, 'Вы', text, markupIds, attachmentIds);
+        const comment = this.addInstruction(task, text, directive, markupIds, attachmentIds);
         if (imageBase) comment.imageBase = imageBase;
       }
       this.queueRevision(task, clean(text) ? task.comments.at(-1).id : source.id);
@@ -1154,6 +1182,45 @@ class Store {
     this.saveFields(this.state, { skills: [...this.state.skills, skill] });
     return { id: skill.id };
   }
+  installChatSkill(officeId, adminId, targetId, definition) {
+    const office = this.office(officeId);
+    const admin = office.agents.find(a=>a.id===adminId && a.enabled!==false && a.role==='admin');
+    if (!admin) throw new Error('Для установки нужен включённый Админ этого офиса.');
+    const agent = office.agents.find(a=>a.id===targetId && a.enabled!==false);
+    if (!agent) throw new Error('Выберите включённого агента текущего офиса.');
+    const library = this.state.skills;
+    let skill;
+    if (definition.id) {
+      skill = library.find(item=>item.id===definition.id);
+      if (!skill) throw new Error('Навык не найден в библиотеке.');
+    } else {
+      const name = required(definition.name,'Название навыка');
+      const body = required(definition.body,'Инструкции навыка');
+      const matches = library.filter(item=>normalized(item.name)===normalized(name));
+      if (matches.length>1 || (matches.length && matches[0].body!==body)) {
+        throw new Error('В библиотеке уже есть другой навык с этим именем. Выберите его по ID или задайте новое имя.');
+      }
+      skill = matches[0] || {id:newId(),source:'inline',name,description:clean(definition.description),body};
+    }
+    const enabled = office.enabledSkillIds;
+    const assigned = agent.skillIds || [];
+    const created = !library.includes(skill);
+    const active = enabled.includes(skill.id) && assigned.includes(skill.id);
+    // Publish the definition and both switches in one board write.
+    if (!active) {
+      if (created) this.state.skills = [...library, skill];
+      if (!enabled.includes(skill.id)) office.enabledSkillIds = [...enabled, skill.id];
+      if (!assigned.includes(skill.id)) agent.skillIds = [...assigned, skill.id];
+      try { this.save(); }
+      catch (error) {
+        this.state.skills = library;
+        office.enabledSkillIds = enabled;
+        agent.skillIds = assigned;
+        throw error;
+      }
+    }
+    return {skillId:skill.id,name:skill.name,created,alreadyActive:active,office:office.name,agentId:agent.id,agent:agent.name};
+  }
   importSkill(file) {
     const skill = { id: newId(), source: 'folder', ...readDefinition(file) };
     const destination = this.skillRoot(skill);
@@ -1193,21 +1260,29 @@ class Store {
     if (ids.includes(id) === enabled) return;
     this.saveFields(office, { enabledSkillIds: enabled ? [...ids, id] : ids.filter(value => value !== id) });
   }
-  stageSkills(officeId, agentId, targetDirectory) {
+  activeSkills(officeId, agentId) {
     const office = this.office(officeId);
     const agent = office.agents.find(a => a.id === agentId);
     if (!agent) throw new Error('Агент не найден.');
-    const active = (agent.skillIds || []).filter(id => office.enabledSkillIds.includes(id)).map(id => {
+    return (agent.skillIds || []).filter(id => office.enabledSkillIds.includes(id)).map(id => {
       const skill = this.state.skills.find(s => s.id === id);
       if (!skill) throw new Error('Назначенный навык не найден.');
       return skill;
     });
-    return active.map((skill, index) => {
+  }
+  stageSkills(officeId, agentId, targetDirectory) {
+    return this.activeSkills(officeId, agentId).map((skill, index) => {
       const dir = path.join(targetDirectory, 'skill-' + (index + 1));
       if (skill.source === 'folder') copyTree(this.skillRoot(skill), dir);
       writeDefinition(dir, skill);
       return { name: skill.name, description: skill.description, instructions: skill.body, path: dir };
     });
+  }
+  setAgentTaskLimit(officeId, id, maxParallelTasks) {
+    const agent = this.office(officeId).agents.find(a => a.id === id);
+    if (!agent) throw new Error('Агент не найден.');
+    this.saveFields(agent, { maxParallelTasks: checkedTaskLimit(maxParallelTasks) });
+    return { id, maxParallelTasks };
   }
   saveAgent(officeId, input) {
     const office = this.office(officeId);
@@ -1225,6 +1300,7 @@ class Store {
     const agent = { id: existing?.id || newId(), name: required(input.name, 'Имя агента'), instructions,
       role: input.role, tags: selection(input.tags, office.tags), skillIds, model: clean(input.model),
       effort: clean(input.effort), writable: input.writable === true, allowSubagents, subagentModel,
+      ...(input.maxParallelTasks !== undefined && { maxParallelTasks: checkedTaskLimit(input.maxParallelTasks) }),
       fullAccess: input.writable === true && (input.fullAccess ?? existing?.fullAccess) === true,
       computerUse: input.role !== 'admin' && (input.computerUse ?? existing?.computerUse) === true,
       approvalMode: input.approvalMode === 'ask' ? 'ask' : 'auto',
@@ -1258,13 +1334,30 @@ class Store {
     this.saveFields(office,{acceptanceTemplates:{...office.acceptanceTemplates,[kind]:updated}});
     return updated;
   }
-  editDraft(officeId, taskId, before, changes) {
-    const task = this.task(officeId, taskId);
-    if (task.status !== 'Created' || task.activeAgentId) throw new Error('Карточка больше не в черновиках.');
-    if (['title','description','criteria'].some(field => task[field] !== before[field])) {
-      throw new Error('Черновик изменился. Повторите команду, чтобы Админ увидел новую версию.');
+  editDrafts(officeId, edits) {
+    const records=edits.map(({before,changes})=>{
+      const task=this.task(officeId,before.id);
+      if (task.status!=='Created' || task.activeAgentId ||
+          ['cardId','title','description','criteria','gitBranch'].some(field=>task[field]!==before[field])) {
+        throw new Error('Карточка «'+before.cardId+'» изменилась. Правки серии не сохранены. Повторите запрос.');
+      }
+      if (changes.gitBranch && (task.contextTarget || task.managedWorktreeId || task.branchWorkspace ||
+          task.worktreeBranch || task.comments.some(c=>c.result))) {
+        throw new Error('Нельзя менять ветку карточки «'+task.cardId+'» с подготовленной рабочей папкой, результатом или привязкой к другой задаче.');
+      }
+      return {task,changes,original:{...task}};
+    }).filter(({changes})=>Object.keys(changes).length);
+    if (!records.length) return;
+    try {
+      for (const {task,changes} of records) Object.assign(task,changes);
+      this.save();
+    } catch (error) {
+      for (const {task,changes,original} of records) {
+        for (const field of Object.keys(changes)) if (!Object.hasOwn(original,field)) delete task[field];
+        Object.assign(task,original);
+      }
+      throw error;
     }
-    this.saveFields(task, changes);
   }
   assignAdmin(office, task, agentId) {
     const admin = office.agents.find(a=>a.id===agentId && a.role==='admin' && a.enabled!==false);
@@ -1282,10 +1375,49 @@ class Store {
     Object.assign(task, { status: 'To Do', queuedAt: stamp(), blocked: '', attempts: 0 });
     delete task.humanDecision;
     delete task.needsDecision;
+    delete task.requestedReviewerId;
     delete task.gitHandoff;
     delete task.reworkPending;
     delete task.projectLock;
     this.addComment(task, author, 'Отправлено в To Do.');
+  }
+  createChatCards(office, inputs, {chatId,queueAuthor}) {
+    const length=office.tasks.length;
+    const previous=office.tasks.slice();
+    const number=office.nextTaskNumber;
+    const prefixes=office.cardIdPrefixes.slice();
+    const results=[];
+    try {
+      for (const input of inputs) {
+        const existing=previous.find(task=>task.kind===input.kind &&
+          (!input.gitBranch || !task.gitBranch || task.gitBranch===input.gitBranch) &&
+          ((chatId && task.originChatId===chatId) || (inputs.length>1 && task.status==='Created')) &&
+          (normalized(task.title)===normalized(input.title) ||
+            (input.referenceKey && (task.attachments?.some(file=>normalized(file.name)===input.referenceKey) ||
+              normalized(task.description).includes(input.referenceKey)))));
+        if (existing) {
+          if (results.some(row=>row.task===existing)) throw new Error('Несколько заданий совпали с карточкой '+existing.cardId+'. Уточните названия.');
+          results.push({task:existing,created:false});
+          continue;
+        }
+        const {id}=this.saveTask(office.id,input,false);
+        const task=this.task(office.id,id);
+        if (task.kind!==input.kind) throw new Error('Тип работы исполнителя изменился. Повторите запрос.');
+        if (chatId) task.originChatId=chatId;
+        if (task.gitCreate) task.gitCreateIfMissing=true;
+        for (const file of input.attachments) this.addFile(office.id,id,file.source,file.name,false,false);
+        if (queueAuthor) this.queueTask(task,queueAuthor);
+        results.push({task,created:true});
+      }
+      if (office.tasks.length!==length) this.save();
+      return results;
+    } catch (error) {
+      const removed=office.tasks.splice(length);
+      office.nextTaskNumber=number;
+      office.cardIdPrefixes=prefixes;
+      for (const task of removed) removeOwnedDirectory(this.dataRoot,'files',office.id,task.id);
+      throw error;
+    }
   }
   saveTask(officeId, input, persist = true, { queueAuthor } = {}) {
     const office = this.office(officeId);
@@ -1338,6 +1470,7 @@ class Store {
       tags: selection(assignedAgentId ? [context.contextTarget ? contextTag : TaskRequirements.definition(effectiveKind).tag] : input.tags, office.tags),
       refs: [...new Set((input.refs || []).filter(clean).map(ref => normalizeRef(ref, this.project(officeId))))],
       relatedIds: selection(input.relatedIds, office.tasks.filter(t => t !== existing).map(t => t.id)) };
+    if (existing?.gitCreateIfMissing && (gitBranch!==existing.gitBranch || !values.gitCreate)) values.gitCreateIfMissing=false;
     if (existing?.gitBase && gitBranch!==existing.gitBranch) values.gitBase='';
     if (existing?.worktreeBranch && (gitBranch!==existing.gitBranch || values.gitCreate)) values.worktreeBranch='';
     if (existing?.branchWorkspace && (gitBranch!==existing.gitBranch || values.gitCreate)) values.branchWorkspace='';

@@ -10,7 +10,10 @@ function unquote(value = '') {
 }
 function readDefinition(file) {
   if (path.basename(file).toLowerCase() !== 'skill.md') throw new Error('Выберите файл SKILL.md.');
-  const content = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  return parseDefinition(fs.readFileSync(file, 'utf8'), path.basename(path.dirname(file)));
+}
+function parseDefinition(markdown, defaultName) {
+  const content = markdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   const header = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(content);
   const getField = key => {
     const match = new RegExp('^' + key + ':[ \\t]*(.*)((?:\\n[ \\t]+[^\\n]*)*)', 'm').exec(header?.[1] || '');
@@ -20,7 +23,7 @@ function readDefinition(file) {
   };
   const body = content.slice(header?.[0].length || 0).trim();
   if (!body) throw new Error('SKILL.md не содержит инструкций для агента.');
-  return { name: getField('name') || path.basename(path.dirname(file)), description: getField('description'), body };
+  return { name: getField('name') || defaultName, description: getField('description'), body };
 }
 function copyTree(source, destination) {
   const sourcePath = fs.realpathSync.native(source);
@@ -48,4 +51,4 @@ function writeDefinition(target, skill) {
     '---', '', skill.body, ''].join('\n');
   fs.writeFileSync(path.join(target, 'SKILL.md'), info, 'utf8');
 }
-module.exports = { readDefinition, copyTree, writeDefinition };
+module.exports = { readDefinition, parseDefinition, copyTree, writeDefinition };

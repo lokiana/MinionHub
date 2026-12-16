@@ -29,6 +29,7 @@ function harness({ commandGate } = {}) {
         'config/read': { config: { mcp_servers: { unrelated: {} } } },
         'thread/start': { thread: { id: 'thread-' + (++sequence) } },
         'turn/start': { turn: { id: 'turn-' + params.threadId } }, 'thread/unsubscribe': { status: 'unsubscribed' },
+        'turn/steer': {turnId:params.expectedTurnId},
         'turn/interrupt': {}, 'command/exec/terminate': {}, 'command/exec': { stdout: 'ok', stderr: '', exitCode: 0 }
       }[method];
       assert.ok(result, method);
@@ -58,6 +59,22 @@ const input = { cwd: process.cwd(), prompt: 'Task', model: 'test', writable: tru
 function finish(mock, threadId, items) {
   mock.send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-' + threadId, status: 'completed', items } } });
 }
+
+test('live guidance targets only the active turn and expires on completion',async t=>{
+  const mock=harness();
+  t.after(()=>mock.bridge.shutdown());
+  const ready=Promise.withResolvers();
+  const work=mock.bridge.run({...input,onSteerReady:ready.resolve});
+  const steer=await ready.promise;
+  await steer('Используй PNG');
+  const threadId=mock.calls.find(call=>call.method==='turn/start').params.threadId;
+  assert.deepEqual(mock.calls.find(call=>call.method==='turn/steer').params,{
+    threadId,expectedTurnId:'turn-'+threadId,input:[{type:'text',text:'Используй PNG'}]
+  });
+  finish(mock,threadId,[{type:'agentMessage',text:'Done'}]);
+  await work;
+  await assert.rejects(steer('another'),/завершён/);
+});
 
 test('plain diagnostics and malformed frames do not interrupt an active Codex turn', async t => {
   const mock = harness();

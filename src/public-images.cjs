@@ -16,7 +16,7 @@ function publicIPv4(address) {
     !(a === 203 && b === 0 && c === 113);
 }
 
-async function readPublic(address, signal, redirects = 0) {
+async function readPublic(address, signal, redirects = 0, markdown = false) {
   const url = URL.parse(address);
   if (!url || url.protocol !== 'https:' || url.port || url.username || url.password || redirects > 3) return null;
   const addresses = await dns.lookup(url.hostname, { family: 4, all: true });
@@ -25,7 +25,7 @@ async function readPublic(address, signal, redirects = 0) {
   const ip = addresses[0].address;
   const response = await new Promise((resolve,reject)=>{
     const request = https.get(url, {
-      family:4, agent:false, signal, headers:{Accept:'image/*, text/html;q=0.8'},
+      family:4, agent:false, signal, headers:{Accept:markdown?'text/markdown, text/plain':'image/*, text/html;q=0.8'},
       lookup(_host,options,callback) {
         if (options.all) callback(null,[{address:ip,family:4}]);
         else callback(null,ip,4);
@@ -35,15 +35,17 @@ async function readPublic(address, signal, redirects = 0) {
   });
   if ([301,302,303,307,308].includes(response.statusCode) && response.headers.location) {
     response.destroy();
-    return readPublic(new URL(response.headers.location,url).href,signal,redirects+1);
+    return readPublic(new URL(response.headers.location,url).href,signal,redirects+1,markdown);
   }
   const type = String(response.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
   const html = type==='text/html' || type==='application/xhtml+xml';
-  if (response.statusCode!==200 || (!html && !/^image\/(?:png|jpeg|gif|webp)$/.test(type))) {
+  const supported = markdown ? ['text/plain','text/markdown','text/x-markdown'].includes(type) :
+    html || /^image\/(?:png|jpeg|gif|webp)$/.test(type);
+  if (response.statusCode!==200 || !supported) {
     response.destroy();
     return null;
   }
-  const limit=html?htmlLimit:imageLimit;
+  const limit=markdown?128*1024:html?htmlLimit:imageLimit;
   if (!html && Number(response.headers['content-length'])>limit) {
     response.destroy();
     return null;
@@ -98,4 +100,11 @@ async function fetchReferencePreview(url, signal) {
   return { name:'Референс — '+(caption||file.url.hostname)+extension, bytes:file.bytes };
 }
 
-module.exports={fetchReferencePreview};
+async function fetchMarkdown(url,signal) {
+  const deadline=AbortSignal.timeout(15000);
+  const result=await readPublic(url,signal?AbortSignal.any([signal,deadline]):deadline,0,true);
+  if (!result) throw new Error('Нужна публичная HTTPS-ссылка на Markdown до 128 КБ.');
+  return new TextDecoder('utf-8',{fatal:true}).decode(result.bytes);
+}
+
+module.exports={fetchReferencePreview,fetchMarkdown};

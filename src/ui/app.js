@@ -841,6 +841,21 @@ function markDiscussionSeen() {
   renderProjects();
   requestAnimationFrame(render);
 }
+function cardActivity(t) {
+  if (t.gitHandoff) return 'Ожидает сохранения в Git';
+  if (t.needsDecision) return 'Нужно ваше решение';
+  if (taskApprovals(t).length) return 'Требуется разрешение';
+  if (t.runPhase) {
+    if (t.runPhase==='desktop_wait') return 'Ожидает доступа к экрану';
+    if (participantsFor(t.id).some(p=>p.agentId===t.activeAgentId && !p.parentId && p.status==='running' && !p.endedAt && p.action==='wait')) return 'Ожидание';
+    return ({worker:'Выполняет задачу',review:'Проверяет результат',clarification:'Проверяет ответы',
+      git_wait:'Ожидает записи в Git',git_write:'Сохранение в Git',processing:'Обработка результата',
+      preparing:t.status===internalReviewStage?'Подготовка к проверке':'Подготовка к запуску'})[t.runPhase];
+  }
+  if (t.status===internalReviewStage) return 'Ожидает ревьюера';
+  if (t.reworkPending) return 'Ожидает доработки';
+  return '';
+}
 function renderCard(office,t) {
   const team=participantTeam(t);
   const waiting=taskQuestions(t).some(question=>!question.answerId);
@@ -850,19 +865,22 @@ function renderCard(office,t) {
   const unreadLabel=unread?`${unread} ${unreadCountFormat.select(unread)==='one'?'новое':'новых'}`:'';
   const image=t.latestBatch?t.outputs?.find(f=>f.batchId===t.latestBatch && isImageFile(f)):t.outputs?.findLast(isImageFile);
   const tags=taskDisplayTags(t);
-  const agent=office.agents.find(item=>item.id===(t.assignedAgentId||t.workerId));
-  const agentName=taskExecutorName(t)||agent?.name||'';
+  const onReview=t.status===internalReviewStage;
+  const agent=office.agents.find(item=>item.id===(t.runPhase?t.activeAgentId:onReview?t.requestedReviewerId:t.assignedAgentId||t.workerId));
+  const agentName=t.runPhase || onReview ? agent?.name||'' : taskExecutorName(t)||agent?.name||'';
+  const activity=note?'':cardActivity(t);
   const initials=agentName.trim().split(/\s+/).slice(0,2).map(word=>word[0]).join('').toUpperCase();
   const kindTag=t.contextTarget?'Контекст':TaskRequirements.definition(t.kind).tag||t.kind;
   const kindLabel=t.contextTarget?'Дополнить карточку':t.kind==='3d'?'3D':kinds[t.kind]||t.kind;
   const tone=tagColor(kindTag);
-  const priorities=[cardLabel(t),agentName,waiting?'Нужен ответ':'',unread?'Непрочитанных сообщений: '+unread:'',note];
+  const priorities=[cardLabel(t),agentName,activity,waiting?'Нужен ответ':'',unread?'Непрочитанных сообщений: '+unread:'',note];
   const card=`<button class="card${waiting?' card-waiting':unread?' card-unread':''}" type="button" ${attrs({action:'task',id:t.id,color:tone})} draggable="${t.status==='Created'}" aria-label="${esc(priorities.filter(Boolean).join(' · '))}">
     <span class="card-top">
       <span class="card-content"><strong>${esc(t.title)}</strong>${cardCode(t)}</span>
       ${image?`<span class="card-cover">${previewImage(image,'output',t.id)}</span>`:''}
     </span>
     ${note?`<span class="alert-text">${esc(note)}</span>`:''}
+    ${activity?`<span class="card-progress">${esc(activity)}</span>`:''}
     <span class="card-meta"><span class="card-labels">
       <span class="tag" data-color="${tone}">${esc(kindLabel)}</span>
       ${waiting?'<span class="card-signal card-question"><span aria-hidden="true">?</span>Нужен ответ</span>':''}
@@ -882,7 +900,7 @@ function participantsFor(taskId) {
   return participantsByTask.get(officeId+'\0'+taskId)||[];
 }
 function poseName(p) { return Object.hasOwn(activityNames,p.action)?p.action:'work'; }
-function statusName(p) { return Object.hasOwn(participantStatuses,p.status)?participantStatuses[p.status]:'Статус недоступен'; }
+function statusName(p) { if (p.status==='running' && p.action==='wait') return 'Ожидает'; return Object.hasOwn(participantStatuses,p.status)?participantStatuses[p.status]:'Статус недоступен'; }
 function sprite(p) {
   const active=p.status==='running' && p.action!=='wait';
   const waiting=p.status==='running' && p.action==='wait';
@@ -892,7 +910,7 @@ function sprite(p) {
 function participantButton(p) {
   const child=p.kind==='subagent';
   const label=(child?'Субагент':'Агент')+' '+p.name+' · '+statusName(p);
-  const activity=p.activity||activityNames[poseName(p)];
+  const activity=p.action==='wait' ? (p.activity?.startsWith('Ожид')?p.activity:'Ожидание') : p.activity||activityNames[poseName(p)];
   return `<button type="button" class="crew-person ${child?'crew-child':'crew-lead'}" ${attrs({action:'participant',id:p.id,task:p.taskId,status:p.status})} aria-label="${esc(label)}" title="${esc(label+' · '+activity)}">
     ${sprite(p)}<span class="crew-person-text"><b>${esc(p.name)}</b><small>${esc(p.status==='running'?activity:statusName(p))}</small></span></button>`;
 }
@@ -936,10 +954,12 @@ function renderAgents(o) {
     ${!o.agents.length?'<p class="subtle">Добавьте исполнителя и отдельного ревьюера для первого запуска.</p>':''}
     <div class="agent-grid">${o.agents.map(a=>{
     const skillNames=state.skills.filter(s=>o.enabledSkillIds.includes(s.id)&&a.skillIds?.includes(s.id)).map(s=>s.name);
+    const capacity=o.agentCapacity[a.id];
     return `<button class="surface agent-card" data-action="agent" data-id="${esc(a.id)}">
     <span class="spread">${a.avatar?messageAvatar(a.avatar,roleIcons[a.role],'agent-card-avatar'):`<span class="role-icon">${icon(roleIcons[a.role])}</span>`}${pill(a.enabled===false?'Выключен':'Включён',a.enabled===false)}</span>
     <span class="subtle">${esc(roles[a.role]||a.role)}</span><h3>${esc(a.name)}</h3>
     <span class="subtle">${esc(a.model||'Модель по умолчанию')} · ${esc(a.effort||'Авто')}</span>
+    <span class="subtle">Задач в работе · ${capacity.runningTasks} из ${capacity.maxParallelTasks}</span>
     ${a.computerUse && state.computerUseAvailable?'<span class="subtle">Управление компьютером</span>':''}
     ${a.allowSubagents?`<span class="subtle">Субагенты · ${esc(a.subagentModel||'Модель не выбрана')}</span>`:''}
     ${tagsView(a.tags)}${skillNames.length?`<span class="agent-skills">${icon('book')}${esc(skillNames.join(' · '))}</span>`:''}</button>`;
@@ -1410,8 +1430,9 @@ function taskForm(o,t) {
     <div data-task-git ${selected==='context'?'hidden':''}>
       <label class="field">Ветка Git<input name="gitBranch" list="task-git-branches" value="${esc(t?.gitBranch||'')}" placeholder="Автоматическая ветка карточки" autocomplete="off"></label>
       <datalist id="task-git-branches"></datalist>
+      <p class="help">Если указанной ветки нет, при первом запуске MinionHub создаст её от текущего коммита и переключит на неё основную папку проекта.</p>
       <p class="help" data-fx-branch-hint ${selected==='fx'?'':'hidden'}>Если указать ветку, FX-агент будет редактировать файлы прямо в её рабочей папке. Ему будут видны и незакоммиченные изменения.</p>
-      <label><input type="checkbox" name="gitCreate" ${t?.gitCreate?'checked':''}> Создать новую ветку</label>
+      <label><input type="checkbox" name="gitCreate" ${t?.gitCreate?'checked':''}> ${t?.gitCreateIfMissing?'Создать ветку, если её ещё нет':'Создать новую ветку только в рабочей папке карточки'}</label>
     </div>
     ${areaField('description','Описание',t?.description||'','Что должен сделать агент?')}
     <div class="description-conflict" hidden></div>
@@ -1773,7 +1794,7 @@ function resultSections(t) {
         <div class="asset-content markdown-preview">${renderMarkdown(reportBody)}</div></section>`:'';
   const others=saved.filter(file=>!isImageFile(file) && !previewFiles.includes(file));
   const pendingId=!archive && (t.pendingFeedback||t.revisionRequest);
-  const pending=t.comments.find(comment=>comment.id===pendingId && comment.author==='Вы');
+  const pending=t.comments.find(comment=>comment.id===pendingId && (comment.author==='Вы' || comment.source==='admin-chat'));
   const back=archive?`<div class="actions version-back">${button('К списку версий','version-back','back','small')}</div>`:'';
   const title=archive?'Версия '+number:'Результат';
   const summary=version && versionSummary(t,version);
@@ -2212,11 +2233,6 @@ function taskDiscussion(office,task,comments,activity) {
       <div class="chat-mentions" id="chat-mentions" role="group" aria-label="Позвать агента" hidden></div>
     </form></section>`;
 }
-function chatMentionPattern(agents) {
-  const names=agents.map(agent=>agent.name).sort((a,b)=>b.length-a.length);
-  if(!names.length) return null;
-  return new RegExp(`(^|[\\s([{,;])(@(?:${names.map(name=>RegExp.escape(name)).join('|')}))(?![\\p{L}\\p{N}_-])`,'giu');
-}
 function renderChatMentions(text,pattern) {
   if(!pattern) return esc(text);
   let html='', end=0;
@@ -2371,8 +2387,8 @@ function taskDialog(o,t) {
   const canRevise=canReviseResult(t) && !viewingOlderResult(t);
   const canAccept=t.status===approvalStage && canRevise;
   const approved=t.humanDecision?.versionId && t.humanDecision.versionId===latestVersion?.id;
-  const status=t.gitHandoff?'Ожидает коммита':approved && t.status==='Done'?'Принято':t.status===clarificationStage?'Нужно уточнение':stageLabel(t.status);
-  const executor=taskExecutorName(t);
+  const status=cardActivity(t) || (approved && t.status==='Done'?'Принято':t.status===clarificationStage?'Нужно уточнение':stageLabel(t.status));
+  const executor=t.runPhase ? o.agents.find(a=>a.id===t.activeAgentId)?.name : taskExecutorName(t);
   return `<header class="dialog-head task-card-head">
     <div class="task-card-identity"><span class="task-kind-icon" data-kind="${esc(t.kind)}">${icon(kindIcons[t.kind]||'file')}</span>
       <div><h2 id="dialog-title">${esc(t.title)}</h2>
@@ -2429,7 +2445,14 @@ function agentForm(o,a) {
   return formDialog(a?'Профиль агента':'Добавить агента','agent',`
     <div class="profile-avatar-picker">${avatarPicker(mode.agentAvatar??a?.avatar,'agent',roleIcons[role])}</div>
     ${textField('name','Имя',a?.name||'',true,'Имя агента')}
-    ${selectField('role','Роль',Object.entries(roles),role)}
+    <div class="form-row">
+      ${selectField('role','Роль',Object.entries(roles),role)}
+      <label class="field">Параллельных задач
+        <input type="number" name="maxParallelTasks" min="1" step="1" required
+          value="${a?o.agentCapacity[a.id].maxParallelTasks:1}" aria-describedby="agent-limit-help">
+      </label>
+    </div>
+    <p class="help" id="agent-limit-help">Сколько карточек агент может вести одновременно. Снижение лимита не прерывает начатые задачи.</p>
     <div id="reviewer-rework" ${role==='reviewer'?'':'hidden'}>
       <label class="skill-switch reviewer-rework-switch">
         <input type="checkbox" role="switch" name="autoRework" ${a?.autoRework!==false?'checked':''} aria-describedby="reviewer-rework-help">
@@ -2474,6 +2497,11 @@ function agentForm(o,a) {
     ${a?`<div>${button('Удалить профиль','agent-remove','','small danger')}</div>`:''}
     `,a?'<output class="subtle" data-agent-save-status aria-live="polite"></output>':submitButton('Создать'),a?'Готово':'Отмена');
 }
+function agentTaskLimit(form) {
+  const limit=form.elements.maxParallelTasks.valueAsNumber;
+  if(!Number.isSafeInteger(limit) || limit<1) throw new Error('Укажите целое число параллельных задач от 1.');
+  return limit;
+}
 function agentProfileValues(form,session) {
   const data=new FormData(form);
   const str=key=>String(data.get(key)??'').trim();
@@ -2490,7 +2518,7 @@ function agentProfileValues(form,session) {
     ...(session.agentAvatar!==undefined && {avatar:session.agentAvatar}),
     ...(role==='reviewer' && {autoRework:data.has('autoRework')}),
     ...(state.computerUseAvailable && {computerUse:data.has('computerUse')}),
-    name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),
+    name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),maxParallelTasks:agentTaskLimit(form),
     skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),
     writable:['yes','full'].includes(str('writable')),fullAccess:str('writable')==='full',
     approvalMode:str('approvalMode'),shared:data.has('shared'),
@@ -2498,8 +2526,9 @@ function agentProfileValues(form,session) {
   };
 }
 const agentProfileSaves=new Map();
-function scheduleAgentProfile(form,delay=0) {
+function scheduleAgentProfile(form,delay=0,limitOnly=false) {
   if(mode?.type!=='agent' || !mode.id || !form) return;
+  mode.limitOnly=limitOnly && (!mode.agentSaveTimer || mode.limitOnly);
   clearTimeout(mode.agentSaveTimer);
   mode.agentSaveTimer=setTimeout(flushAgentProfile,delay);
 }
@@ -2510,17 +2539,32 @@ function flushAgentProfile() {
   delete session.agentSaveTimer;
   const form=$('[data-form="agent"]',dialog);
   const status=$('[data-agent-save-status]',form);
+  const limitOnly=session.limitOnly;
   let agent;
-  try { agent=agentProfileValues(form,session); }
-  catch(error) { status.textContent=error.message; return; }
+  try {
+    agent=limitOnly ? {id:session.id,maxParallelTasks:agentTaskLimit(form)} : agentProfileValues(form,session);
+  } catch(error) {
+    status.textContent=error.message;
+    if(!form.elements.maxParallelTasks.validity.valid) form.elements.maxParallelTasks.reportValidity();
+    return;
+  }
   const key=session.officeId+'/'+session.id;
   status.textContent='Сохраняется…';
   const previous=agentProfileSaves.get(key) || Promise.resolve();
   const save=previous.then(async()=>{
-    const saved=await invoke('agent.save',{officeId:session.officeId,agent});
-    if(agent.skillIds.some(id=>!saved.skillIds.includes(id))) throw new Error('Не все выбранные навыки сохранились.');
-    const current=state.offices.find(office=>office.id===session.officeId)?.agents.find(item=>item.id===agent.id);
-    if(current) Object.assign(current,agent,{skillIds:saved.skillIds});
+    if(limitOnly) {
+      await invoke('agent.limit',{officeId:session.officeId,agentId:agent.id,maxParallelTasks:agent.maxParallelTasks});
+    } else {
+      const saved=await invoke('agent.save',{officeId:session.officeId,agent});
+      if(agent.skillIds.some(id=>!saved.skillIds.includes(id))) throw new Error('Не все выбранные навыки сохранились.');
+      agent.skillIds=saved.skillIds;
+    }
+    const office=state.offices.find(o=>o.id===session.officeId);
+    const current=office?.agents.find(item=>item.id===agent.id);
+    if(current) {
+      Object.assign(current,agent);
+      office.agentCapacity[agent.id].maxParallelTasks=agent.maxParallelTasks;
+    }
     if(agentProfileSaves.get(key)===save && status.isConnected) status.textContent='Сохранено';
   }).catch(error=>{
     if(agentProfileSaves.get(key)!==save) return;
@@ -3312,7 +3356,7 @@ async function submitForm(form) {
   }
   if(form.dataset.form==='quick-chat') return sendQuickChat(form);
   if(form.dataset.form==='agent' && mode?.type==='agent' && mode.id) {
-    scheduleAgentProfile(form);
+    scheduleAgentProfile(form,0,document.activeElement===form.elements.maxParallelTasks);
     return;
   }
   if(form.dataset.form==='profile-name' && mode?.type==='account') {
@@ -3753,7 +3797,7 @@ dialog.addEventListener('change',event=>{
     if(desktop) desktop.hidden=role==='admin';
 
   }
-  if(event.target.form?.dataset.form==='agent') scheduleAgentProfile(event.target.form);
+  if(event.target.form?.dataset.form==='agent') scheduleAgentProfile(event.target.form,0,event.target.name==='maxParallelTasks');
 });
 function droppedImages(transfer) {
   return ImageDrop.files(transfer,url=>invoke('image.downloadDrop',{url}));

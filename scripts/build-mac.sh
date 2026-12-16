@@ -62,4 +62,10 @@ if os.path.exists(target):
 else:
     os.rename(source, target)
 PYINSTALL
-echo "$root/dist/$name/MinionHub.app"
+bundle="$root/dist/$name/MinionHub.app"
+install_path=$(git config --local --get minionhub.installPath || true)
+if [[ -n "$install_path" ]]; then
+  python3 scripts/install-mac.py "$bundle" "$install_path"
+else
+  echo "$bundle"
+fi

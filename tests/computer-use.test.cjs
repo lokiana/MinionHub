@@ -59,11 +59,14 @@ test('desktop ownership ends on cancellation and denied sessions cannot capture'
 test('release hands the screen to the waiting card before the first run finishes', async () => {
   const {desktop,host} = fixture();
   const first = desktop.session(new AbortController().signal);
-  const second = desktop.session(new AbortController().signal);
+  const states=[];
+  const second = desktop.session(new AbortController().signal, null, value=>states.push(value));
   await first.call({action:'screenshot'});
   const waiting = second.call({action:'screenshot'});
+  assert.deepEqual(states,[true]);
   await first.call({action:'release'});
   await waiting;
+  assert.deepEqual(states,[true,false]);
   host.status = () => ({screen:false,accessibility:false});
   await second.call({action:'release'});
   first.close();

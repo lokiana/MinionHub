@@ -20,7 +20,7 @@ function resultVersions(task) {
         time: candidate.time, body: candidate.text, files: [], legacy: true })
     }
     if (comment.author !== 'Офис' || !comment.text.startsWith('Изменены файлы проекта:')) {
-      candidate = comment.agentId && !comment.outcome && !comment.result ? comment : null
+      candidate = comment.agentId && comment.source!=='admin-chat' && !comment.outcome && !comment.result ? comment : null
     }
   }
   // Old file batches have no reliable link to a particular comment or date.

@@ -41,9 +41,9 @@ async function chatFileContext(root, officeId, chatId, ids) {
     const { size } = await fs.stat(filename);
     if (remaining && size <= 256*1024 && textExtension.test(name)) {
       const text = (await fs.readFile(filename,'utf8')).slice(0,remaining);
-      result.push({name,text});
+      result.push({id,name,text});
       remaining -= text.length;
-    } else result.push({name,size});
+    } else result.push({id,name,size});
   }
   return result;
 }

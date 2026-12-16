@@ -48,7 +48,7 @@ function createComputerUse(host) {
     if (action !== 'screenshot' && !status.accessibility) throw new Error('В настройках macOS разрешите универсальный доступ для управления мышью и клавиатурой.');
   }
   return {
-    session(signal, approve) {
+    session(signal, approve, onWait) {
       const lifetime = new AbortController();
       const active = AbortSignal.any([signal, lifetime.signal]);
       let frame, approval, pending = false;
@@ -72,7 +72,11 @@ function createComputerUse(host) {
             checkPermissions(args.action);
             if (approve && !(await (approval ??= approve()))) throw new Error('Пользователь отклонил управление компьютером для этой карточки.');
             active.throwIfAborted();
-            while (owner && owner !== lifetime) await once(events,'available',{signal:active});
+            if (owner && owner !== lifetime) {
+              onWait?.(true);
+              try { while (owner && owner !== lifetime) await once(events,'available',{signal:active}); }
+              finally { if (!active.aborted) onWait?.(false); }
+            }
             active.throwIfAborted();
             checkPermissions(args.action);
             owner = lifetime;

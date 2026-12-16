@@ -9,6 +9,8 @@ const { projectTools, referenceBoardTools, readProject, resolveProjectPath } = r
 const ProjectGit = require('./project-git.cjs');
 const { resultVersions } = require('./results.cjs');
 const { inspectBlend } = require('./blend-inspection.cjs');
+const { adminCardTools } = require('./admin-card-tools.cjs');
+const { chatSkills } = require('./chat-skills.cjs');
 
 const tool = (name, description, properties, required = []) => ({
   name, description, inputSchema: { type:'object', properties, required, additionalProperties:false }
@@ -104,7 +106,8 @@ async function readMaterial(filename, name, args, nativeImage, signal, readText)
   } finally { await handle.close(); }
 }
 
-function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, nativeImage, signal, excluded = [], admin=false, renderImage, consultation}) {
+function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, nativeImage, signal, excluded = [], admin=false,
+  adminId,agentId=adminId,chatId,fileIds=[],scheduler,latest,renderImage,consultation}) {
   store.office(officeId);
   const boundProject = store.project(officeId);
   const folder = consultation ? consultation.project : boundProject;
@@ -118,7 +121,16 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
     return !consultation || boardNames.has(item.name) || ['office_read_card','office_read_card_file'].includes(item.name);
   });
   const writableTools=admin && !consultation ? adminTools.filter(item=>project || item.name!=='office_copy_file_to_project') : [];
-  const enabledTools=[...available,...writableTools];
+  const controls=admin && adminId && scheduler && !consultation &&
+    adminCardTools({store,officeId,adminId,scheduler,latest,signal});
+  function resolvePath(relative) {
+    if (!project || store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта недоступна.');
+    return resolveProjectPath({path:relative},project,protectedRoots);
+  }
+  const skills=agentId && !consultation && chatSkills({store,officeId,agentId,chatId,fileIds,latest,signal,
+    admin:controls,resolvePath});
+  const enabledTools=[...available.map(item=>controls && item.name===controls.readTool.name?controls.readTool:item),
+    ...writableTools,...(controls?[controls.manageTool]:[]),...(skills?.tools||[])];
   const enabledNames=new Set(enabledTools.map(tool=>tool.name));
   function card(office, id) {
     const key = String(id || '').trim().toLowerCase();
@@ -128,10 +140,14 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
   }
   return {
     tools:enabledTools,
+    checkAdmin:controls?.check, hasReadCard:controls?.hasRead, resolvePath,
+    skills:skills?.context || [],
     async call(name,args={}) {
       signal?.throwIfAborted();
       if (!enabledNames.has(name)) throw new Error('Инструмент недоступен в чате.');
       const current = store.office(officeId);
+      if (controls) controls.check(current);
+      if (skills?.tools.some(tool=>tool.name===name)) return skills.call(current,name,args);
       if (consultation && !current.tasks.includes(consultation.task)) throw new Error('Карточка больше недоступна.');
       if(writableTools.some(tool=>tool.name===name)) {
         const folder=await fs.mkdtemp(path.join(os.tmpdir(),'minion-chat-file-'));
@@ -236,22 +252,31 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
       }
       if (name==='office_find_cards') {
         const terms = brief(args.query,200).toLowerCase().trim().split(/\s+/);
-        const matches = current.tasks.filter(task=>terms.every(term=>
-          [task.cardId,task.title,task.description].join(' ').toLowerCase().includes(term)));
+        const agents=controls && new Map(current.agents.map(agent=>[agent.id,agent.name]));
+        const matches = current.tasks.filter(task=>{
+          const fields=[task.cardId,task.title,task.description];
+          if (agents) fields.push(task.status,task.blocked,agents.get(task.activeAgentId),
+            agents.get(task.assignedAgentId),agents.get(task.workerId),agents.get(task.reviewerId));
+          const content=fields.join(' ').toLowerCase();
+          return terms.every(term=>content.includes(term));
+        });
         const start = Number.isSafeInteger(args.offset) && args.offset>=0 ? args.offset : 0;
-        return JSON.stringify({cards:matches.slice(start,start+40).map(({cardId,title,status,kind})=>({cardId,title,status,kind})),
+        return JSON.stringify({cards:matches.slice(start,start+40).map(task=>({cardId:task.cardId,title:task.title,status:task.status,kind:task.kind,
+          ...(controls && controls.summary(task,current))})),
           nextOffset:start+40<matches.length?start+40:null});
       }
       const task = card(current,args.cardId);
       if (consultation && consultation.task!==task) throw new Error('Откройте материалы текущей карточки.');
+      if (controls && name===controls.manageTool.name) return controls.manage(current,task,args);
       if (name==='office_read_card') {
         const latest=resultVersions(task).at(-1);
-        return JSON.stringify({cardId:task.cardId,title:task.title,status:task.status,kind:task.kind,
+        const overview={cardId:task.cardId,title:task.title,status:task.status,kind:task.kind,
           description:brief(task.description,12000),criteria:brief(task.criteria,4000),refs:task.refs,
           discussion:(task.comments||[]).slice(-16).map(({author,text})=>({author,text:brief(text,1000)})),
           files:[...(task.attachments||[]).map(file=>fileInfo(file,'input')),
             ...(latest?.files||[]).map(file=>fileInfo(file,'output'))].slice(0,120),
-          result:brief(latest?.body,8000)});
+          result:brief(latest?.body,8000)};
+        return controls?controls.read(current,task,args,overview):JSON.stringify(overview);
       }
       if (!['input','output'].includes(args.kind)) throw new Error('Укажите вид вложения.');
       const records=args.kind==='input'?task.attachments:task.outputs;

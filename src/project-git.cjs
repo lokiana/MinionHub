@@ -40,6 +40,26 @@ function checkName(branch) {
   }
   return branch;
 }
+// A separate branch label was the only way older chat drafts could express
+// their target. Do not infer a checkout from arbitrary prose or examples.
+function draftFields(description,explicit='',instruction='') {
+  const labels=[...description.matchAll(/^[ \t]*(?:рабочая[ \t]+)?(?:git[- ]ветка|ветка(?: git)?|(?:git )?branch)[ \t]*[:=—–-][ \t]*[\x60"«]?([\p{L}\p{N}_][\p{L}\p{N}_./-]*?)[\x60"»]?\.?[ \t]*\r?$/gimu)];
+  const common=[...instruction.matchAll(/(?:в рамках (?:одной|общей|единой) ветки|в (?:одной|общей|единой) ветке|(?:общая|единая) (?:git[- ])?ветка)\s*(?:[:—–-]\s*)?[\x60"«]?([\p{L}\p{N}_][\p{L}\p{N}_./-]*)(?=[\x60"»,;:!?]|\s*$)/gimu)];
+  const label=labels.length===1 ? labels[0] : null;
+  const shared=common.length===1 && !/(?:^|\s)не\s/iu.test(instruction) ? common[0][1].replace(/\.$/,'') : '';
+  const gitBranch=explicit.trim() || shared || label?.[1];
+  if (shared && shared!==gitBranch) throw new Error('В поле «Ветка Git» укажите общую ветку '+shared+'.');
+  if (label && gitBranch!==label[1]) throw new Error('Ветка в описании отличается от поля «Ветка Git».');
+  if (!gitBranch) return {description,gitBranch:''};
+  checkName(gitBranch);
+  if (label?.[1]===gitBranch) {
+    const start=label.index, end=start+label[0].length;
+    const text=description.slice(0,start)+description.slice(end).replace(/^\n/,'');
+    if (text.trim()) description=text.trim();
+  }
+  return {description,gitBranch};
+}
+
 async function current(root, signal) {
   repository(root);
   return (await git(root,['branch','--show-current'],signal)).trim();
@@ -75,7 +95,7 @@ async function checkout(root, name, create, signal, base='') {
       checkName(base);
       if (!create || !(await branches(root,signal)).includes(base)) throw new Error('Исходная локальная ветка не найдена: '+base);
     }
-    await git(root,['switch','--no-guess',...(create?['-c']:[]),name,...(base?['refs/heads/'+base]:[])],signal);
+    await git(root,['switch','--no-guess','--no-overwrite-ignore',...(create?['--no-track','-c']:[]),name,...(base?['refs/heads/'+base]:[])],signal);
   });
 }
 function cardDirectory(root, localRoot, officeId, taskId, branch) {
@@ -121,7 +141,8 @@ async function commonDirectory(root,signal) {
 async function headCommit(root,signal) {
   return (await git(root,['rev-parse','HEAD'],signal)).trim();
 }
-async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=false}={}) {
+async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=false,snapshot=false,reviewed}={}) {
+  if (snapshot && await current(folder,signal)===branch) await releaseBranch(root,localRoot,folder,branch);
   const active=await current(folder,signal);
   if (active===branch) return active;
   const trees=await registeredTrees(root,signal);
@@ -137,16 +158,20 @@ async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=f
     signal?.throwIfAborted();
     return '';
   })).trim();
-  if (common!==head && common!==tip) {
+  const diverged=common!==head && common!==tip;
+  if (diverged && (!reviewed || holder || allowDetached)) {
     throw new Error('История рабочей папки разошлась с веткой '+branch+'. Сверьте коммиты в '+folder+'.');
   }
-  const ahead=head!==tip && common===tip;
-  if ((holder && head===tip) || (allowDetached && ahead)) return '';
+  const ahead=head!==tip && (common===tip || diverged);
+  const detached=snapshot || !!holder;
+  if ((detached && head===tip) || (allowDetached && ahead)) return '';
   if (ahead && (await changes(folder,[],signal)).length) {
     throw new Error('В рабочей папке карточки есть отдельные коммиты и незакоммиченные правки. Сохраните правки перед переносом коммитов в '+branch+': '+folder+'.');
   }
+  const target=diverged ? await reviewedTarget(folder,tip,reviewed.versionId,reviewed.delivery) : head;
+  if (diverged) reviewed.validate();
   try {
-    await git(folder,['switch','--no-overwrite-ignore',...(holder ? ['--detach',tip] : ['--no-guess',branch])],signal);
+    await git(folder,['switch','--no-overwrite-ignore',...(detached ? ['--detach',tip] : ['--no-guess',branch])],signal);
   } catch (error) {
     if (head!==tip && /would be overwritten by checkout/i.test(error.message)) {
       throw new Error('Ветка '+branch+' обновилась с '+head.slice(0,9)+' до '+tip.slice(0,9)+
@@ -155,10 +180,13 @@ async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=f
     }
     throw error;
   }
-  if (holder) return '';
+  if (detached) return '';
   if (ahead) {
     // Keep detached commits reachable even if publishing the fast-forward fails.
-    try { await git(folder,['merge','--ff-only',head],signal); }
+    try {
+      if (diverged) reviewed.validate();
+      await git(folder,['merge','--ff-only','--no-autostash','--no-overwrite-ignore',target],signal);
+    }
     catch (error) {
       await git(folder,['switch','--detach','--no-overwrite-ignore',head]);
       throw error;
@@ -201,7 +229,7 @@ async function branchFolder(root,branch,signal,trees) {
   }
   return folder;
 }
-async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,existing,managedId,parkNew=false,signal}) {
+async function cardWorktree({root,localRoot,officeId,taskId,name,create,createIfMissing=false,base,existing,managedId,parkNew=false,signal}) {
   repository(root);
   const automatic='task/'+taskId;
   checkName(name || automatic);
@@ -226,7 +254,21 @@ async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,exi
       return {folder:await checkTree(root,remembered,branch,trees,signal,localRoot),branch,base};
     }
     const start=base?'refs/heads/'+base:'HEAD';
-    const newBranch=create || !name;
+    // Missing named targets belong to the main checkout. Reserve them once, inside
+    // the repository queue, then give each card its own detached checkout.
+    let newBranch=!name || (create && !createIfMissing);
+    let switched=false;
+    if (!newBranch && !await branchTip(root,branch,signal)) {
+      if (!createIfMissing) throw new Error('Локальная ветка не найдена: '+branch);
+      const head=trees.find(t=>!path.relative(t.folder,root));
+      if (head?.branch && !await branchTip(root,head.branch,signal)) {
+        // There is no commit to detach from in an empty repository.
+        newBranch=true;
+      } else {
+        await checkout(root,branch,true,signal,base);
+        switched=true;
+      }
+    }
     const folder=ownedFolder;
     const add=['worktree','add','--no-guess-remote'];
     if (newBranch) {
@@ -235,14 +277,13 @@ async function cardWorktree({root,localRoot,officeId,taskId,name,create,base,exi
       if (unborn && (!base || base===head.branch)) add.push('--orphan','-b',branch,folder);
       else add.push('--no-track','-b',branch,folder,start);
     } else {
-      if (!await branchTip(root,branch,signal)) throw new Error('Локальная ветка не найдена: '+branch);
       add.push('--detach',folder,'refs/heads/'+branch);
     }
     await git(root,add,signal);
     if (!newBranch) fs.writeFileSync(folder+'.branch',branch);
     await checkTree(root,folder,branch,await registeredTrees(root),signal,localRoot);
     if (newBranch && parkNew) await releaseBranch(root,localRoot,folder,branch);
-    return {folder,branch,base};
+    return {folder,branch,base,switched};
   };
   const pending=(worktreeQueues.get(common) || Promise.resolve()).catch(()=>{}).then(provision);
   worktreeQueues.set(common,pending);
@@ -331,6 +372,52 @@ async function acceptedCommit(root,versionId,tip) {
   const out=await git(root,['log','-1','--format=%H','--fixed-strings','--grep=MinionHub-Result: '+versionId,tip,'--']);
   return out.trim();
 }
+// Only a single verified delivery may follow advances made by sibling cards.
+// Build the combined tree without touching either checkout or leaving a merge in progress.
+async function reviewedTarget(folder,tip,versionId,delivery) {
+  const head=await headCommit(folder);
+  const parent=(await git(folder,['show','-s','--format=%P',head])).trim();
+  if (!tip || !/^[a-f0-9]{40,64}$/.test(parent) || !head.startsWith(delivery.gitCommit) ||
+      await acceptedCommit(folder,versionId,head)!==head || !(await reachableCommit(folder,parent,tip))) {
+    throw new Error('Коммит карточки не продолжает историю выбранной ветки. Сверьте историю.');
+  }
+  const diff=async (a,b)=>(await git(folder,['diff-tree','--no-commit-id','--no-renames','--name-only','-r','-z',a,b])).split('\0').filter(Boolean);
+  const files=await diff(parent,head);
+  const manifest=new Map(delivery.gitFiles.map(entry=>[entry.file,entry]));
+  for (const file of files) {
+    if (!manifest.has(file) || !await matchesCommittedFile(folder,head,manifest.get(file))) {
+      throw new Error('Состав коммита отличается от проверенной версии: '+file);
+    }
+  }
+  if (parent===tip) return head;
+  const changed=new Set(await diff(parent,tip));
+  const conflict=files.find(file=>changed.has(file));
+  if (conflict) throw new Error('В общей ветке изменён тот же файл: '+conflict+'. Сверьте обе версии перед приёмкой.');
+  const tree=(await git(folder,['merge-tree','--write-tree',tip,head])).trim();
+  const combined=await diff(tip,tree);
+  if (combined.length!==files.length || combined.some((file,i)=>file!==files[i])) {
+    throw new Error('Объединение затрагивает файлы вне проверенного результата.');
+  }
+  for (const file of files) {
+    if (!await matchesCommittedFile(folder,tree,manifest.get(file))) throw new Error('При объединении изменился файл: '+file);
+  }
+  return (await git(folder,['commit-tree',tree,'-p',tip,'-p',head,'-m','MinionHub-Result: '+versionId])).trim();
+}
+
+async function publishReviewed(root,folder,branch,versionId,delivery,validate) {
+  return mutate(root,async()=>{
+    const tip=await branchTip(root,branch);
+    const target=await reviewedTarget(folder,tip,versionId,delivery);
+    if ((await changes(root)).length || (await changes(folder)).length) {
+      throw new Error('В основной папке или рабочем дереве карточки остались незакоммиченные изменения.');
+    }
+    if (await current(root)!==branch || await headCommit(root)!==tip) throw new Error('Открытая ветка изменилась.');
+    validate();
+    await git(root,['merge','--ff-only','--no-autostash','--no-overwrite-ignore',target]);
+    if (await branchTip(root,branch)!==target) throw new Error('Git не подтвердил перенос коммита в ветку.');
+    return target;
+  });
+}
 function message(text) {
   if (typeof text!=='string' || !text.trim() || text.length>4000 || text.includes('\0')) throw new Error('Укажите сообщение коммита до 4000 символов.');
   return text.trim();
@@ -378,4 +465,4 @@ async function read(root,op,paths=[],signal) {
   if (op==='diff' || op==='staged') return (await git(root,['diff','--no-ext-diff','--no-textconv',...(op==='staged'?['--cached']:[]),'--',...paths],signal)).slice(0,32000);
   throw new Error('Неизвестная операция Git.');
 }
-module.exports={commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
+module.exports={draftFields,commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,publishReviewed,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};

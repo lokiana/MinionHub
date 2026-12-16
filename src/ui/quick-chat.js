@@ -43,15 +43,19 @@ function selectQuickChatProject(projectId) {
   }
 }
 
+function keepQuickChat(chat) {
+  return chat.messages.length || chat.defaultAgentId || chat.title || chat.draft || chat.quote || chat.files?.length || draftChatImages(chat).length;
+}
+
 function saveQuickChats(projectId=quickChatProjectId) {
   if(!projectId) return;
   const project=projectId===quickChatProjectId?{history:chatHistory,active:activeChatId}:quickChatProjects.get(projectId);
   if(!project) return;
   const {active}=project;
-  const history = project.history.filter(chat => chat.messages.length || chat.title || chat.draft || chat.quote || chat.files?.length || draftChatImages(chat).length)
+  const history = project.history.filter(keepQuickChat)
     .map(chat=> {
-      const {id,title,messages,model,effort,draft,quote}=chat;
-      return {id,title,messages,model,effort,draft,quote,files:chat.files,images:serializableChatImages(chat)};
+      const {id,title,messages,defaultAgentId,model,effort,draft,quote}=chat;
+      return {id,title,messages,defaultAgentId,model,effort,draft,quote,files:chat.files,images:serializableChatImages(chat)};
     });
   const key=chatStorageKey+projectId;
   try { localStorage.setItem(key,JSON.stringify({active,history})); }
@@ -124,6 +128,9 @@ function renderChatQuote(quote) {
 function renderQuickChatConversation(chat, side=false, floating=false) {
   const availableModels=projectAccount().models||[];
   const projectAgents=selectedOffice()?.agents||[];
+  const availableAgents=projectAgents.filter(agent=>agent.enabled!==false);
+  const admin=availableAgents.find(agent=>agent.role==='admin');
+  const recipient=availableAgents.find(agent=>agent.id===chat.defaultAgentId);
   const selectedModel=availableModels.find(model=>model.id===chat.model);
   const effectiveModel=selectedModel||availableModels.find(model=>model.isDefault);
   const effortLabels={minimal:'Минимальное',low:'Лёгкое',medium:'Среднее',high:'Высокое',xhigh:'Очень высокое'};
@@ -139,6 +146,8 @@ function renderQuickChatConversation(chat, side=false, floating=false) {
       ${side?iconButton('Закрыть боковой чат','quick-chat-close-side','close'):''}</header>
     <div class="quick-chat-messages" role="log" data-chat-scroll="${chat.id}">
       <div class="quick-chat-stream">
+      ${!chat.messages.length && availableAgents.length?`<p class="subtle">Выберите собеседника рядом с кнопкой @. Чтобы обратиться к другому агенту один раз, упомяните его через @.</p>`:''}
+      ${admin && !chat.messages.length?`<p class="subtle">@${esc(admin.name)} может передать указания агенту, снять блокировку карточки или установить навык по ссылке или из SKILL.md.</p>`:''}
       ${chat.messages.map((entry,index)=>`<article class="quick-chat-message ${entry.role==='user'?'own':''}" data-chat-message="${index}">
         ${entry.role==='assistant'?messageAvatar(entry.avatar,'chat','quick-chat-avatar'):''}
         <div class="quick-chat-message-content">
@@ -177,6 +186,14 @@ function renderQuickChatConversation(chat, side=false, floating=false) {
       <div class="quick-chat-compose-row">
         ${iconButton('Прикрепить файлы','quick-chat-attach','clip','icon-btn',{id:chat.id})}
         <button type="button" class="icon-btn mention-trigger" data-action="quick-chat-mention" data-id="${chat.id}" aria-label="Упомянуть агента" title="Упомянуть агента">@</button>
+        ${availableAgents.length || chat.defaultAgentId?`<label class="quick-chat-recipient" title="Собеседник по умолчанию — ${esc(recipient?.name || (chat.defaultAgentId?'недоступен':'MinionHub'))}. Упоминание через @ действует на одно сообщение.">
+          ${icon('user')}
+          <select aria-label="Собеседник по умолчанию" ${chat.pending?'disabled':''}>
+            <option value="">MinionHub</option>
+            ${chat.defaultAgentId && !recipient?'<option disabled selected>Недоступен</option>':''}
+            ${availableAgents.map(agent=>`<option value="${esc(agent.id)}" ${agent===recipient?'selected':''}>${esc(agent.name)}</option>`).join('')}
+          </select>
+        </label>`:''}
         <details class="quick-chat-agents quick-chat-model">
           <summary title="Модель и глубина рассуждения">${esc(selectedModel?.name||selectedModel?.id||effectiveModel?.name||'Авто')}
             ${effectiveModel && effortLabels[chat.effort||effectiveModel.defaultEffort]?`<span class="subtle">${effortLabels[chat.effort||effectiveModel.defaultEffort]}</span>`:''}
@@ -306,6 +323,12 @@ document.addEventListener('pointerdown',event=>{
 window.addEventListener('resize',positionFloatingChat);
 
 function chatById(id) { return sideChat?.id===id?sideChat:chatHistory.find(chat=>chat.id===id); }
+
+function chatMentionPattern(agents) {
+  const names=agents.map(agent=>agent.name).sort((a,b)=>b.length-a.length);
+  if(!names.length) return null;
+  return new RegExp(`(^|[\\s([{,;])(@(?:${names.map(name=>RegExp.escape(name)).join('|')}))(?![\\p{L}\\p{N}_-])`,'giu');
+}
 
 function restoreQuickChatChips() {
   const pattern=chatMentionPattern(selectedOffice()?.agents||[]);
@@ -485,7 +508,7 @@ async function handleQuickChat(node) {
   if (['quick-chat','quick-chat-new','quick-chat-select'].includes(action)) {
     if (action==='quick-chat-select' && chatById(id)) activeChatId=id;
     if (!activeQuickChat() || action==='quick-chat-new') {
-      chatHistory=chatHistory.filter(chat=>chat.messages.length || chat.title || chat.pending || chat.draft || chat.files?.length || draftChatImages(chat).length);
+      chatHistory=chatHistory.filter(chat=>chat.pending || keepQuickChat(chat));
       const chat=newQuickChat();
       chatHistory.unshift(chat);
       activeChatId=chat.id;
@@ -651,10 +674,15 @@ async function sendQuickChat(form) {
   const office=selectedOffice();
   const projectId=quickChatProjectId;
   if(!office || office.id!==projectId) return;
-  const agents=(office?.agents||[]).filter(item=>item.enabled!==false);
+  const agents=office.agents||[];
   const mention=chatMentionPattern(agents)?.exec(text);
-  const agent=mention && agents.find(item=>('@'+item.name).toLowerCase()===mention[2].toLowerCase());
-  const entry={role:'user',text,quote:chat.quote,images:images.map(image=>image.data),files,mentionedName:agent?.name};
+  const agent=mention ? agents.find(item=>('@'+item.name).toLowerCase()===mention[2].toLowerCase())
+    : agents.find(item=>item.id===chat.defaultAgentId);
+  if ((mention || chat.defaultAgentId) && (!agent || agent.enabled===false)) {
+    message('Этот агент недоступен. Выберите другого собеседника или измените @упоминание.',true);
+    return;
+  }
+  const entry={role:'user',text,quote:chat.quote,images:images.map(image=>image.data),files,mentionedName:mention?agent.name:undefined};
   const recent=[...chat.messages,entry].slice(-24);
   const context=recent.map(({role,text,quote,files})=>({role,text,quote,files:files?.map(file=>file.name)}));
   const fileIds=[...new Set(recent.reverse().flatMap(item=>(item.files||[]).map(file=>file.id)))].slice(0,10);
@@ -693,6 +721,16 @@ async function sendQuickChat(form) {
     if(quickChatProjectId===projectId) refreshQuickChat(chat.id);
   }
 }
+
+document.addEventListener('change',event=>{
+  const picker=event.target;
+  if (!picker.matches('.quick-chat-recipient select')) return;
+  const chat=chatById(picker.form.dataset.id);
+  if (!chat || chat.pending) return;
+  chat.defaultAgentId=picker.value;
+  saveQuickChats();
+  refreshQuickChat(chat.id,true);
+});
 
 document.addEventListener('input',event=>{
   const form=event.target.closest('.quick-chat-composer');

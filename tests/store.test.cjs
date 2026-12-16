@@ -640,3 +640,22 @@ test('empty projects are left without a guide and failed office creation rolls t
   assert.throws(()=>store.createOffice('Ошибка',other),/board unavailable/);
   assert.deepEqual(fs.readdirSync(other),['AGENTS.md']);
 });
+
+test('parallel card limits are validated and persist separately for each agent', t => {
+  const {store,office}=setup(t);
+  const first=office.agents[0];
+  const other=store.createOffice('Другой офис');
+  for (const value of [0,-1,1.5,NaN,Infinity,'3',null,Number.MAX_SAFE_INTEGER+1]) {
+    assert.throws(()=>store.setAgentTaskLimit(office.id,first.id,value),/целое число/);
+    assert.throws(()=>store.saveAgent(office.id,{...first,maxParallelTasks:value}),/целое число/);
+  }
+  assert.throws(()=>store.setAgentTaskLimit(other.id,first.id,3),/не найден/);
+  const {id}=store.saveAgent(office.id,{name:'Новый агент',role:'reviewer',tags:['3D'],maxParallelTasks:7});
+  const before={...first};
+  store.setAgentTaskLimit(office.id,first.id,4);
+  assert.deepEqual(first,{...before,maxParallelTasks:4});
+  store.saveAgent(office.id,{...before,name:'Другое имя'});
+  const saved=new Store(store.dataRoot,store.localRoot).office(office.id);
+  assert.equal(saved.agents.find(a=>a.id===first.id).maxParallelTasks,4);
+  assert.equal(saved.agents.find(a=>a.id===id).maxParallelTasks,7);
+});
