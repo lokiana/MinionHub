@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const { execFile, spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { promisify } = require('node:util');
@@ -17,16 +18,16 @@ function gitEnv() {
   }
   return env;
 }
-async function git(root, args, signal) {
+async function git(root, args, signal, timeout, indexFile) {
   try {
     const { stdout } = await execute('git', ['--no-pager','-c','color.ui=false','-c','core.quotepath=false',
       '-c','core.fsmonitor=false','-c','core.hooksPath='+ (process.platform==='win32'?'NUL':'/dev/null'), ...args],
-    { cwd:root, env:gitEnv(), signal, timeout:args[0]==='worktree' && args[1]==='add' ? 600000 : 30000, maxBuffer:4*1024*1024, windowsHide:true });
+    { cwd:root, env:indexFile ? {...gitEnv(),GIT_INDEX_FILE:indexFile} : gitEnv(), signal, timeout:timeout ?? (args[0]==='worktree' && args[1]==='add' ? 600000 : 30000), maxBuffer:4*1024*1024, windowsHide:true });
     return stdout;
   } catch (error) {
     signal?.throwIfAborted();
     if (error.code==='ENOENT') throw new Error('Для работы с ветками установите Git.');
-    throw new Error((error.stderr || error.message).trim().slice(0,2000));
+    throw new Error((error.stderr || error.message).trim().slice(0,2000),{cause:error});
   }
 }
 
@@ -84,12 +85,12 @@ async function mutate(root, callback) {
   mutations.add(root);
   try { return await callback(); } finally { mutations.delete(root); }
 }
-async function checkout(root, name, create, signal, base='') {
+async function checkout(root, name, create, signal, base='', {allowUntracked=false}={}) {
   checkName(name);
   return mutate(root,async()=>{
     const active=await current(root,signal);
     if (active===name && !create) return;
-    if ((!create || (base && base!==active)) && (await changes(root,[],signal)).length) throw new Error('Сначала сохраните изменения коммитом или отложите их в Git, затем переключите ветку.');
+    if ((!create || (base && base!==active)) && (await changes(root,[],signal)).some(row=>!allowUntracked || row.code!=='??')) throw new Error('Сначала сохраните изменения коммитом или отложите их в Git, затем переключите ветку.');
     if (!create && !(await branches(root,signal)).includes(name)) throw new Error('Локальная ветка не найдена: '+name);
     if (base) {
       checkName(base);
@@ -404,16 +405,78 @@ async function reviewedTarget(folder,tip,versionId,delivery) {
   return (await git(folder,['commit-tree',tree,'-p',tip,'-p',head,'-m','MinionHub-Result: '+versionId])).trim();
 }
 
+// Build a tree from the accepted archive without staging anything in the user's index.
+async function commitArtifacts(root,branch,versionId,title,base,artifacts,validate) {
+  return mutate(root,async()=>{
+    const tip=await branchTip(root,branch);
+    if (!tip) throw new Error('Локальная ветка не найдена: '+branch);
+    const tmp=await fs.promises.mkdtemp(path.join(os.tmpdir(),'minion-result-'));
+    const index=args=>git(root,args,undefined,undefined,path.join(tmp,'index'));
+    try {
+      await index(['read-tree',tip]);
+      const entries=new Map();
+      for (const {file,source,mode} of artifacts) {
+        const oid=(await git(root,['hash-object','-w','--path='+file,'--',source])).trim();
+        entries.set(file,mode+' '+oid);
+        await index(['update-index','--add','--cacheinfo',mode,oid,file]);
+      }
+      const tree=(await index(['write-tree'])).trim();
+      const diff=async(a,b)=>(await git(root,['diff-tree','--no-commit-id','--no-renames','--name-only','-r','-z',a,b])).split('\0').filter(Boolean);
+      const changed=await diff(tip,tree);
+      if (changed.some(file=>!entries.has(file))) throw new Error('Путь результата пересекается с другим файлом проекта.');
+      const rows=(await git(root,['--literal-pathspecs','ls-tree','-r','-z',tree,'--',...entries.keys()])).split('\0').filter(Boolean);
+      if (rows.length!==entries.size || rows.some(row=>{
+        const [info,file]=row.split('\t');
+        return entries.get(file)!==info.replace(' blob ',' ');
+      })) throw new Error('Состав коммита отличается от принятой версии.');
+      if (!changed.length) {
+        const prior=await acceptedCommit(root,versionId,tip);
+        validate();
+        if (await branchTip(root,branch)!==tip) throw new Error('Ветка изменилась. Повторите приёмку.');
+        return prior || tip;
+      }
+      // An old archive without a base may only add files. Never replace a sibling's work.
+      if (base!==tip) {
+        if (base && !await reachableCommit(root,base,tip)) throw new Error('История ветки изменилась после начала работы над карточкой.');
+        const touched=base ? new Set(await diff(base,tip)) : new Set((await git(root,
+          ['--literal-pathspecs','ls-tree','--name-only','-r','-z',tip,'--',...changed])).split('\0'));
+        const conflict=changed.find(file=>touched.has(file));
+        if (conflict) throw new Error('В общей ветке изменён тот же файл: '+conflict+'. Сверьте версии перед приёмкой.');
+      }
+      const target=(await git(root,['commit-tree',tree,'-p',tip,'-m',message(title),'-m','MinionHub-Result: '+versionId])).trim();
+      const holder=(await registeredTrees(root)).find(t=>t.branch===branch);
+      if (holder) {
+        if (path.relative(root,holder.folder)) throw new Error('Ветка открыта в другой рабочей папке: '+holder.folder);
+        await advanceCheckout(root,branch,tip,target,validate);
+      } else {
+        validate();
+        await git(root,['update-ref','refs/heads/'+branch,target,tip]);
+      }
+      if (await branchTip(root,branch)!==target) throw new Error('Git не подтвердил перенос результата в ветку.');
+      return target;
+    } finally { await fs.promises.rm(tmp,{recursive:true,force:true}); }
+  });
+}
+
+async function advanceCheckout(root,branch,tip,target,validate) {
+  if (await current(root)!==branch || await headCommit(root)!==tip) throw new Error('Открытая ветка изменилась.');
+  validate();
+  try {
+    await git(root,['merge','--ff-only','--no-autostash','--no-overwrite-ignore',target]);
+  } catch (error) {
+    if (/would be overwritten|would be removed/i.test(error.message)) {
+      throw new Error('Переносу мешают локальные изменения. Сохраните их и повторите приёмку. '+error.message);
+    }
+    throw error;
+  }
+}
+
 async function publishReviewed(root,folder,branch,versionId,delivery,validate) {
   return mutate(root,async()=>{
     const tip=await branchTip(root,branch);
     const target=await reviewedTarget(folder,tip,versionId,delivery);
-    if ((await changes(root)).length || (await changes(folder)).length) {
-      throw new Error('В основной папке или рабочем дереве карточки остались незакоммиченные изменения.');
-    }
-    if (await current(root)!==branch || await headCommit(root)!==tip) throw new Error('Открытая ветка изменилась.');
-    validate();
-    await git(root,['merge','--ff-only','--no-autostash','--no-overwrite-ignore',target]);
+    if ((await changes(folder)).length) throw new Error('В рабочем дереве карточки остались незакоммиченные изменения.');
+    await advanceCheckout(root,branch,tip,target,validate);
     if (await branchTip(root,branch)!==target) throw new Error('Git не подтвердил перенос коммита в ветку.');
     return target;
   });
@@ -465,4 +528,4 @@ async function read(root,op,paths=[],signal) {
   if (op==='diff' || op==='staged') return (await git(root,['diff','--no-ext-diff','--no-textconv',...(op==='staged'?['--cached']:[]),'--',...paths],signal)).slice(0,32000);
   throw new Error('Неизвестная операция Git.');
 }
-module.exports={draftFields,commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,publishReviewed,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
+module.exports={git,mutate,registeredTrees,draftFields,commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,commitArtifacts,publishReviewed,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};

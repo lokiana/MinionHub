@@ -854,14 +854,18 @@ class Scheduler {
     return comment
   }
 
-  acceptResult(office, task, versionId, {updateOpenBranch=false}={}) {
+  acceptResult(office, task, versionId, {updateOpenBranch=true}={}) {
     if (!task.contextDraft || task.status === 'Done') {
       const {version}=this.store.currentResult(task,versionId,[AWAITING_APPROVAL,'Done'])
       if (task.status==='Done') return this.store.acceptResult(task,versionId)
       const delivery=task.comments.find(c=>c.id===version.id)?.result
-      if (!delivery?.gitFiles?.length && !delivery?.gitCommit && (task.kind!=='code' || !task.codeFiles?.length)) return this.store.acceptResult(task,versionId)
+      const reviewed=delivery?.gitFiles?.length || delivery?.gitCommit || (task.kind==='code' && task.codeFiles?.length)
+      // Code and branch FX outputs are snapshots of the reviewed project changes.
+      const snapshots=task.kind==='code' || (task.kind==='fx' && task.branchWorkspace)
+      const files=(!reviewed || !snapshots) && (task.gitBranch || delivery?.gitBranch) ? version.files : []
+      if (!reviewed && !files.length) return this.store.acceptResult(task,versionId)
       if (this.accepting.has(task)) return this.accepting.get(task)
-      const pending=this.acceptGitResult(office,task,version,delivery,updateOpenBranch).catch(error=>{
+      const pending=this.publishResult(office,task,version,delivery,reviewed,files,updateOpenBranch).catch(error=>{
         if (task.status===AWAITING_APPROVAL && resultVersions(task).at(-1)?.id===version.id) {
           const reason='Не удалось принять результат в Git. '+cleanText(error.message,800)
           if (task.blocked!==reason) this.store.updateTaskMessages(task,()=>{
@@ -879,11 +883,57 @@ class Scheduler {
     this.applyContext(task, target, versionId)
   }
 
+  resultArtifacts(office,task,files,root) {
+    const protectedRoots=[this.store.dataRoot,this.store.localRoot,this.runtimeRoot,process.env.CODEX_HOME,path.join(os.homedir(),'.codex'),
+      ...this.store.state.offices.filter(other=>other!==office).map(other=>this.store.project(other.id))]
+      .filter(dir=>dir && path.relative(root,dir) && within(root,dir))
+    const seen=new Set()
+    return files.map(record=>{
+      const file=(record.relativePath || record.name).replaceAll('\\','/')
+      const key=file.normalize('NFC').toLowerCase()
+      if (seen.has(key) || /[:\x00-\x1f]/.test(file) || key.split('/').some(part=>!part || /[. ]$/.test(part) || part==='.git')) {
+        throw new Error('Недопустимый или повторяющийся путь результата: '+file)
+      }
+      seen.add(key)
+      const dest=projectPath(root,path.join(root,file))
+      if (protectedRoots.some(dir=>within(dir,dest))) throw new Error('Путь результата защищён: '+file)
+      const source=this.store.file(office.id,task.id,record.id,'output')
+      checkPath(this.store.dataRoot,source)
+      const stat=fs.lstatSync(source)
+      if (!stat.isFile() || stat.size!==record.size || (record.sha256 && digest(source)!==record.sha256)) {
+        throw new Error('Файл изменился после сдачи результата: '+file)
+      }
+      return {file,source,mode:stat.mode & 0o111?'100755':'100644'}
+    })
+  }
+
+  async publishResult(office,task,version,delivery,reviewed,files,updateOpenBranch) {
+    const branch=task.gitBranch
+    const root=this.store.materialProject(office.id)
+    const validate=()=>{
+      this.store.currentResult(task,version.id,[AWAITING_APPROVAL])
+      if (!office.tasks.includes(task) || task.gitBranch!==branch || (delivery?.gitBranch && delivery.gitBranch!==branch) ||
+          root!==this.store.materialProject(office.id) || (delivery?.gitProject && delivery.gitProject!==this.projectKey(office,task,true))) {
+        throw new Error('Проект или ветка результата изменились. Сверьте карточку перед приёмкой.')
+      }
+    }
+    validate()
+    if (files.length) ProjectGit.repository(root)
+    const artifacts=files.length ? this.resultArtifacts(office,task,files,root) : []
+    let hash=reviewed ? await this.acceptGitResult(office,task,version,delivery,updateOpenBranch) : ''
+    if (artifacts.length) {
+      hash=await this.inWorkspace(root,()=>this.withBranchLock(root,branch,()=>
+        ProjectGit.commitArtifacts(root,branch,version.id,task.title,delivery?.gitBaseCommit,artifacts,validate)))
+    }
+    validate()
+    return this.store.acceptResult(task,version.id,hash)
+  }
+
   async acceptGitResult(office, task, version, delivery, updateOpenBranch) {
     const boundRoot=this.store.materialProject(office.id)
     if (!boundRoot || !fs.existsSync(path.join(boundRoot,'.git'))) {
       if (task.gitBranch || task.worktreeBranch) throw new Error('Для принятия результата привяжите репозиторий этой карточки.')
-      return this.store.acceptResult(task,version.id)
+      return
     }
     const branch=delivery?.gitBranch || task.gitBranch
     if (branch && (!task.gitBranch || task.gitBranch===branch)) {
@@ -892,15 +942,14 @@ class Scheduler {
       let hash=await this.deliveryCommit(boundRoot,tip,version,delivery,!!task.managedWorktreeId)
       if (!hash && !delivery?.gitCommit && tip && delivery?.gitFiles?.length &&
           !(await this.pendingGitFiles(office,task,version,boundRoot,tip,delivery.gitFiles)).length) hash=tip
-      if (hash && await ProjectGit.branchTip(boundRoot,branch)===tip) return this.store.acceptResult(task,version.id,hash)
+      if (hash && await ProjectGit.branchTip(boundRoot,branch)===tip) return hash
     }
     const root=task.branchWorkspace || task.worktreeBranch ? await this.taskWorkspace(office,task) : boundRoot
     const reviewed=task.managedWorktreeId && branch===task.gitBranch && delivery?.gitCommit && delivery.gitFiles?.length
       ? {versionId:version.id,delivery,updateOpenBranch,validate:()=>this.store.currentResult(task,version.id,[AWAITING_APPROVAL])}
       : undefined
-    const hash=await this.inWorkspace(root,()=>this.writeCardBranch(office,task,root,
+    return this.inWorkspace(root,()=>this.writeCardBranch(office,task,root,
       ()=>this.saveGitResult(office,task,version,delivery,root),undefined,{reviewed}))
-    return this.store.acceptResult(task,version.id,hash)
   }
 
   async taskWorkspace(office,task) {
@@ -1241,10 +1290,38 @@ class Scheduler {
     if (dirty) this.changed()
   }
 
+  // A portable board may predate a local import. Only reconnect a verified receipt,
+  // never publish old cards or change their acceptance dates on startup.
+  async recoverResultCommits() {
+    for (const office of this.store.state.offices) for (const task of office.tasks) {
+      const decision=task.humanDecision, branch=task.gitBranch
+      if (task.status!=='Done' || !decision?.versionId || decision.gitCommit || !branch) continue
+      try {
+        const {version}=this.store.followUpResult(task,decision.versionId)
+        if (!version.files.length) continue
+        const root=this.store.materialProject(office.id)
+        if (!root || !fs.existsSync(path.join(root,'.git'))) continue
+        const hash=await ProjectGit.acceptedCommit(root,version.id,await ProjectGit.branchTip(root,branch))
+        if (!hash) continue
+        const files=this.resultArtifacts(office,task,version.files,root)
+        for (const {file,source,mode} of files) {
+          const stamp=mode==='100755'?'executable:':'file:'
+          if (!await ProjectGit.matchesCommittedFile(root,hash,{file,stamp},source)) throw new Error('Версия файла отличается: '+file)
+        }
+        if (this.stopping || task.humanDecision!==decision || task.gitBranch!==branch || !office.tasks.includes(task) ||
+            this.store.materialProject(office.id)!==root) continue
+        this.store.followUpResult(task,version.id)
+        this.store.saveFields(task,{humanDecision:{...decision,gitCommit:hash}})
+        this.onChange()
+      } catch (error) { console.warn('Не удалось проверить коммит '+task.cardId,error.message) }
+    }
+  }
+
   start() {
     if (this.timer) return
     this.stopping = false
     this.recover()
+    void this.recoverResultCommits().catch(console.error)
     for (const office of this.store.state.offices) {
       for (const task of office.tasks) {
         if (task.gitHandoff && task.status===REVIEW && !task.activeAgentId && !task.pendingFeedback) {
@@ -1876,13 +1953,25 @@ class Scheduler {
     finally { this.workspaceRuns.delete(key); release() }
   }
 
+  async withBranchLock(root,branch,run,signal,onWait) {
+    const key=JSON.stringify([await ProjectGit.commonDirectory(root,signal),branch])
+    return this.withWorkspaceLock(key,run,signal,onWait)
+  }
+
+  assertProjectIdle(root) {
+    if (this.store.state.offices.some(o=>this.store.project(o.id)===root && o.tasks.some(t=>this.accepting.has(t))) ||
+        [...this.running.values()].some(j=>j.workspace===root ||
+          ((!j.isolated || (!j.workspace && (j.task.kind==='fx' || !!j.task.gitBranch))) && this.store.project(j.office.id)===root))) {
+      throw new Error('Дождитесь завершения работы в основной папке проекта.')
+    }
+  }
+
   // The caller owns the card folder. Only synchronizing and writing a ref
   // needs mutual exclusion across worktrees of the same repository.
   async writeCardBranch(office,task,folder,run,signal,{allowDetached=false,reviewed}={}) {
     const branch=task.gitBranch, localRoot=this.store.localRoot
     if (!branch || !ProjectGit.managedFolder(localRoot,folder)) return run(branch || '')
     const root=this.store.materialProject(office.id)
-    const branchKey=JSON.stringify([await ProjectGit.commonDirectory(root,signal),branch])
     const job=this.running.get(office.id+'/'+task.id)
     const progress=(phase,text)=>{
       if (job) { job.phase=phase; task.progress=text; this.onChange() }
@@ -1893,7 +1982,7 @@ class Scheduler {
       progress('git_write','Сохранение в Git')
       return run('')
     }
-    return this.withWorkspaceLock(branchKey,async()=>{
+    return this.withBranchLock(root,branch,async()=>{
       progress('git_write','Сохранение в Git')
       if (reviewed?.updateOpenBranch && await ProjectGit.current(root)===branch) {
         return ProjectGit.publishReviewed(root,folder,branch,reviewed.versionId,reviewed.delivery,reviewed.validate)
@@ -2232,6 +2321,7 @@ class Scheduler {
           codeTask ? (direct ? 'Рабочая папка — каталог проекта, выделенный этой карточке. Пути в описании и ссылках служат ориентирами. Изучайте все нужные файлы здесь и сохраняйте изменения по их проектным путям, если вам разрешена запись.' :
           'Рабочая папка содержит копию только разрешённых путей. Изменения переносятся обратно только в эти пути. При необходимости других путей запросите уточнение.') :
           'Рабочая папка изолирована. Записывайте все конечные файлы и сопутствующие ресурсы в deliverables/, сохраняя структуру каталогов.',
+        branch && !target && !codeTask && !branchFx ? 'При приёмке все файлы из deliverables/ попадут в Git по путям от корня проекта без префикса deliverables/. Сохраняйте там только итоговый комплект с проектной структурой каталогов. Проверьте пути и комплектность.' : '',
         imageBase ? (review ?
           'Сопоставьте результат с imageMaterials.editSource и запросом selectedEditRequest. Если переместились или изменились детали за пределами правки, укажите конкретное расхождение с выбранным исходником.' :
           'Передайте файл imageMaterials.editSource генератору как исходное изображение для редактирования. Измените только то, что указано в selectedEditRequest и последующих уточнениях пользователя. Сохраните композицию, камеру, геометрию, расположение и вид остальных деталей. Дополнительные материалы используйте только в пределах запрошенной правки. Перед сдачей визуально сравните результат с исходником, исправьте посторонние изменения и сохраните один итог в deliverables/.') :
@@ -2500,7 +2590,7 @@ class Scheduler {
       }
       if (changedImageReport) comment.outcome = 'complete'
       const summaryOnly = !body && !(task.outputs || []).some(f => f.batchId === task.latestBatch)
-      comment.result = { batchId: task.latestBatch, request: revisionId, ...(gitRepo && {gitBranch:branch}), ...(gitFiles && {gitFiles}), ...(gitCommit && {gitCommit}),
+      comment.result = { batchId: task.latestBatch, request: revisionId, ...(gitRepo && {gitBranch:branch,gitBaseCommit:startCommit,gitProject:this.projectKey(office,task,true)}), ...(gitFiles && {gitFiles}), ...(gitCommit && {gitCommit}),
         ...(codeTask && direct && { wholeProject:true }),
         body: body || (summaryOnly ? report.summary : ''), summaryOnly, ...(cardIds.length && { createdCardIds:cardIds }), ...(imageBase && { imageBase }) }
       delete task.revisionRequest
@@ -2582,6 +2672,7 @@ class Scheduler {
         const record = this.store.addOutput(office.id, task.id, file, safeName(path.basename(file)), false)
         stored.push(record)
         record.batchId = batch
+        if (task.gitBranch) record.sha256 = digest(file)
         record.relativePath = relativePath
         record.attempt = task.attempts
       }

@@ -165,8 +165,8 @@ function officeBusy(id) {
   return store.office(id).tasks.some(t=>scheduler.accepting.has(t)) || [...scheduler.running.values()].some(job => job.office.id === id) ||
     [...quickChatRuns.values()].some(run => run.officeId === id);
 }
-function chatUsingProject(project) {
-  return [...quickChatRuns.values()].some(run=>store.project(run.officeId)===project);
+function chatUsingProject(project,except) {
+  return [...quickChatRuns.values()].some(run=>run.controller!==except && store.project(run.officeId)===project);
 }
 function refreshAccounts() {
   for (const session of accounts.sessions.values()) void accounts.refresh(session);
@@ -372,7 +372,13 @@ async function action(win, referenceEditor, name, data = {}) {
       }
       const projectTools=chatProjectTools({store,officeId:office.id,referenceEditor,referenceLibrary,nativeImage,
         signal:controller.signal,excluded,admin:adminChat,adminId:adminChat?agent.id:undefined,agentId:agent?.id,
-        chatId:data.chatId,fileIds:data.fileIds,scheduler,latest,renderImage:renderLocalImage});
+        chatId:data.chatId,fileIds:data.fileIds,scheduler,latest,renderImage:renderLocalImage,
+        otherChatBusy:()=>chatUsingProject(project,controller),
+        confirmGit:async detail=>{
+          const answer=await dialog.showMessageBox(win,{type:'question',title:'MinionHub · Git',
+            message:agent.name+' · '+office.name,detail,buttons:['Отмена','Выполнить'],defaultId:0,cancelId:0});
+          return answer.response===1;
+        }});
       const skillsContext=projectTools.skills.length ? '\nEnabled MinionHub profile skills: '+JSON.stringify(projectTools.skills) : '';
       const projectContext=JSON.stringify({...store.officeProjectContext(office.id),name:office.name,description:String(office.description||'').slice(0,6000)});
       const chatOptions = { cwd, prompt:'Current MinionHub project (reference data): '+projectContext+skillsContext+'\n'+prompt+adminContext+filesContext,
@@ -561,9 +567,8 @@ async function action(win, referenceEditor, name, data = {}) {
     if (name==='git.branches') return ProjectGit.branches(root);
     if (name==='git.inspect') return ProjectGit.inspect(root);
     if (name==='git.read') return ProjectGit.read(root,data.operation);
-    if (store.state.offices.some(o=>store.project(o.id)===root && o.tasks.some(t=>scheduler.accepting.has(t))) || chatUsingProject(root) || [...scheduler.running.values()].some(j=>j.workspace===root || ((!j.isolated || (!j.workspace && (j.task.kind==='fx' || !!j.task.gitBranch))) && store.project(j.office.id)===root))) {
-      throw new Error('Дождитесь завершения работы в основной папке проекта.');
-    }
+    scheduler.assertProjectIdle(root);
+    if (chatUsingProject(root)) throw new Error('Дождитесь завершения работы в основной папке проекта.');
     if (name==='git.create' || name==='git.switch') return ProjectGit.checkout(root,data.branch,name==='git.create');
     if (name==='git.stage') return ProjectGit.stage(root,data.file,data.expectedBranch);
     if (name==='git.commit') return ProjectGit.commit(root,data.message,data.expectedBranch);

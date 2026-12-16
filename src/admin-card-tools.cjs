@@ -66,8 +66,7 @@ function acceptanceRequest(latest,agent,cardId) {
   if (command.startsWith(mention)) command=command.slice(mention.length).replace(/^[,:!\s]+/u,'');
   const request=command.match(/^(?:прими(?:те)?|принимаю|accept|approve) (?:(?:результат карточки|результат|карточку|задачу|card) )?(.+)$/u);
   const target=cardId.toLowerCase();
-  if (request?.[1]===target) return {updateOpenBranch:false};
-  if (request?.[1]===target+' и обнови ветку') return {updateOpenBranch:true};
+  if (request?.[1]===target || request?.[1]===target+' и обнови ветку') return {updateOpenBranch:true};
   throw new Error('Для приёмки нужна прямая команда «Прими '+cardId+'» или «Прими '+cardId+' и обнови ветку» в последнем сообщении.');
 }
 
@@ -109,9 +108,9 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
       const folder=await scheduler.taskWorkspace(office,task);
       check(office);
       const paths=(delivery?.gitFiles?.map(entry=>entry.file)||task.codeFiles||[]).map(file=>':(literal)'+file);
-      if (!paths.length && operation!=='status') throw new Error('Нет списка сданных файлов для сравнения.');
+      if (!paths.length && !['status','history'].includes(operation)) throw new Error('Нет списка сданных файлов для сравнения.');
       const output=await ProjectGit.read(folder,operation,operation==='status'?[]:paths,signal);
-      return JSON.stringify({branch:task.gitBranch,operation,output});
+      return JSON.stringify({branch:task.gitBranch,scope:'card worktree',operation,output});
     }
     if (args.section && args.section!=='overview') return readCard(task,args);
     viewed.set(task,snapshot(task,job));
@@ -127,7 +126,7 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
       paused:office.paused,pauseReason:office.pauseReason,question:currentQuestion(task),
       revision:task.comments.find(c=>c.id===(task.pendingFeedback||task.revisionRequest))?.text,
       latestReview:task.comments.findLast(c=>c.source==='review')?.text,requestedReviewerId:task.requestedReviewerId,
-      versionId:version?.id,gitCommit:delivery?.gitCommit,gitFiles:delivery?.gitFiles?.slice(0,100).map(({file,mixed})=>({file,mixed})),
+      versionId:version?.id,gitCommit:task.humanDecision?.gitCommit || delivery?.gitCommit,gitFiles:delivery?.gitFiles?.slice(0,100).map(({file,mixed})=>({file,mixed})),
       relatedCards:office.tasks.filter(t=>task.relatedIds?.includes(t.id)).map(t=>t.cardId),contextTarget:task.contextTarget});
   }
 

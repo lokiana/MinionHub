@@ -2060,7 +2060,7 @@ test('a detached reviewed commit is saved before the selected branch is freed', 
   assert.ok(receipt.startsWith(version.result.gitCommit))
   assert.ok(card.comments.some(c=>c.author==='Git' && c.text.includes(version.result.gitCommit)))
   assert.notEqual(git(f.project,'rev-parse','HEAD'),receipt)
-  await assert.rejects(f.scheduler.acceptResult(f.office,card,version.id),/записать коммит результата/)
+  await assert.rejects(f.scheduler.acceptResult(f.office,card,version.id,{updateOpenBranch:false}),/записать коммит результата/)
   git(f.project,'switch','-qc','other')
   await f.scheduler.acceptResult(f.office,card,version.id)
   assert.equal(card.humanDecision.gitCommit,receipt)
@@ -2666,7 +2666,7 @@ test('admin answers the exact open question, then can resume a failed card with 
   assert.match(f.calls.at(-1).prompt,/Повтори по частям/)
 })
 
-test('chat admin retries a reviewed commit and can explicitly fast-forward a clean open branch',async t=>{
+test('chat admin retries a reviewed commit and ordinary acceptance updates an open branch',async t=>{
   const git=(root,...args)=>require('node:child_process').execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim()
   const f=fixture(t,opts=>{
     if (opts.writable) fs.writeFileSync(path.join(opts.cwd,'item.txt'),'worker')
@@ -2695,17 +2695,14 @@ test('chat admin retries a reviewed commit and can explicitly fast-forward a cle
   assert.equal(f.calls.length,2)
   const ordinary=adminChat(f,card,'@Админ прими '+card.cardId)
   await ordinary.read()
-  await assert.rejects(ordinary.manage('accept'),/открыта/)
-  const publish=adminChat(f,card,'@Админ прими '+card.cardId+' и обнови ветку')
-  assert.match((await publish.read()).blocked,/открыта/)
-  const manual=path.join(f.project,'manual')
+  const manual=path.join(f.project,'item.txt')
   fs.writeFileSync(manual,'user')
-  await assert.rejects(publish.manage('accept'),/незакоммиченные/)
+  await assert.rejects(ordinary.manage('accept'),/item.txt/)
   assert.equal(git(f.project,'rev-parse','HEAD'),initial)
   assert.equal(fs.readFileSync(manual,'utf8'),'user')
   fs.unlinkSync(manual)
-  await publish.read()
-  const result=await publish.manage('accept')
+  await ordinary.read()
+  const result=await ordinary.manage('accept')
   assert.equal(result.status,'Done')
   assert.equal(git(f.project,'rev-parse','HEAD'),result.gitCommit)
   assert.equal(fs.readFileSync(path.join(f.project,'item.txt'),'utf8'),'worker')
@@ -2792,6 +2789,13 @@ test('a 3D task infers a missing target, switches project HEAD and keeps local e
   assert.equal(fs.readFileSync(file,'utf8'),'unstaged')
   assert.equal(fs.readFileSync(path.join(f.project,'concept.png'),'utf8'),'untracked')
   assert.equal(fs.readFileSync(path.join(await f.scheduler.taskWorkspace(f.office,task),'scene'),'utf8'),'committed')
+  git('config','user.name','Test')
+  git('config','user.email','test@example.invalid')
+  await f.scheduler.acceptResult(f.office,task,task.comments.findLast(c=>c.result).id)
+  assert.equal(git('show','Models:model.obj'),'v 0 0 0')
+  assert.equal(git('show','HEAD:scene'),'committed')
+  assert.equal(git('show',':scene'),'staged')
+  assert.equal(fs.readFileSync(file,'utf8'),'unstaged')
 })
 
 test('missing branch fallback requires write permission and does not recreate deleted review branches',async t=>{
@@ -2937,4 +2941,107 @@ test('a configured developer can run three isolated cards on one Git branch',asy
   } finally { finish.resolve(); await running }
   assert.equal(f.scheduler.workspaceRuns.size,0)
   assert.equal(git('status','--porcelain').length,0)
+})
+
+async function modelDelivery(t,mode) {
+  const f=fixture(t,opts=>{
+    if (opts.writable) {
+      const {cardId}=JSON.parse(opts.prompt.split('\n\n').at(-1))
+      const dest=path.join(opts.cwd,'deliverables','Assets',mode==='conflict'?'same':cardId)
+      fs.mkdirSync(dest,{recursive:true})
+      fs.writeFileSync(path.join(dest,'model.obj'),'v 0 0 0\n')
+      fs.writeFileSync(path.join(dest,'model.obj.meta'),cardId)
+    }
+    return accepted()
+  })
+  const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  git('init','-qb','Models')
+  git('config','user.name','Test')
+  git('config','user.email','test@example.invalid')
+  fs.writeFileSync(path.join(f.project,'.gitignore'),'*.obj\n')
+  git('add','.gitignore')
+  git('commit','-qm','Initial')
+  const cards=Array.from({length:mode?2:1},()=>f.card({kind:'3d',tags:['3D'],gitBranch:'Models'}))
+  for (let i=0;i<5 && cards.some(c=>c.status!=='Awaiting Approval');i++) await f.scheduler.tick()
+  for (const card of cards) assert.equal(card.status,'Awaiting Approval',card.blocked)
+  const accept=card=>f.scheduler.acceptResult(f.office,card,card.comments.findLast(c=>c.result).id)
+  return {...f,git,cards,accept}
+}
+
+test('3D acceptance delivers only the reviewed archive and preserves local files',async t=>{
+  const {project,git,cards:[card],accept,scheduler}=await modelDelivery(t)
+  const file='Assets/'+card.cardId+'/model.obj'
+  const local=path.join(project,file)
+  fs.mkdirSync(path.dirname(local),{recursive:true})
+  fs.writeFileSync(local,'ignored user model')
+  await assert.rejects(accept(card),/model.obj/)
+  assert.equal(card.status,'Awaiting Approval')
+  assert.equal(git('rev-list','--count','HEAD'),'1')
+  assert.equal(fs.readFileSync(local,'utf8'),'ignored user model')
+  fs.unlinkSync(local)
+  fs.writeFileSync(path.join(project,'notes'),'untracked')
+  await Promise.all([accept(card),accept(card)])
+  await accept(card)
+  assert.equal(card.status,'Done')
+  assert.equal(card.humanDecision.gitCommit,git('rev-parse','HEAD'))
+  assert.equal(git('rev-list','--count','HEAD'),'2')
+  assert.equal(git('-c','core.quotePath=false','diff','--name-only','HEAD^','HEAD'),file+'\n'+file+'.meta')
+  assert.equal(fs.readFileSync(local,'utf8'),'v 0 0 0\n')
+  assert.equal(git('show','HEAD:'+file+'.meta'),card.cardId)
+  assert.equal(git('status','--porcelain'),'?? notes')
+  delete card.humanDecision.gitCommit
+  await scheduler.recoverResultCommits()
+  assert.equal(card.humanDecision.gitCommit,git('rev-parse','HEAD'))
+})
+
+test('3D acceptance rejects changed archives, unsafe paths and stale branches',async t=>{
+  const {store,office,git,cards:[card],accept}=await modelDelivery(t)
+  const file=card.outputs.at(-1)
+  const original=file.relativePath
+  for (const rel of ['../outside','.git/config','C:\\dir\\file','/tmp/file']) {
+    file.relativePath=rel
+    await assert.rejects(accept(card),/путь результата/)
+  }
+  file.relativePath=original
+  card.gitBranch='other'
+  await assert.rejects(accept(card),/ветка результата/)
+  card.gitBranch='Models'
+  fs.writeFileSync(store.file(office.id,card.id,file.id,'output'),Buffer.alloc(file.size))
+  await assert.rejects(accept(card),/изменился/)
+  assert.equal(card.status,'Awaiting Approval')
+  assert.equal(git('rev-list','--count','HEAD'),'1')
+})
+
+for (const mode of ['free','conflict']) test('3D sibling acceptance on a shared branch: '+mode,async t=>{
+  const {project,git,cards,accept}=await modelDelivery(t,mode)
+  if (mode==='free') {
+    git('switch','-qc','main')
+    await Promise.all(cards.map(accept))
+    assert.equal(git('branch','--show-current'),'main')
+    assert.equal(git('rev-list','--count','HEAD'),'1')
+    assert.equal(git('rev-list','--count','Models'),'3')
+    assert.equal(fs.existsSync(path.join(project,'Assets')),false)
+    for (const card of cards) assert.equal(git('show','Models:Assets/'+card.cardId+'/model.obj.meta'),card.cardId)
+  } else {
+    await accept(cards[0])
+    await assert.rejects(accept(cards[1]),/тот же файл/)
+    assert.equal(cards[1].status,'Awaiting Approval')
+    assert.equal(git('show','HEAD:Assets/same/model.obj.meta'),cards[0].cardId)
+  }
+})
+
+test('an interrupted 3D acceptance recovers its own commit after another change without importing other batches',async t=>{
+  const {project,store,git,cards:[card],accept}=await modelDelivery(t)
+  card.outputs.unshift({name:'obsolete.obj',id:'old',batchId:'prior',relativePath:'obsolete.obj'})
+  const save=store.save
+  store.save=()=>{ throw new Error('interrupted') }
+  await assert.rejects(accept(card),/interrupted/)
+  store.save=save
+  assert.equal(card.status,'Awaiting Approval')
+  const commit=git('rev-parse','HEAD')
+  assert.equal(fs.existsSync(path.join(project,'obsolete.obj')),false)
+  git('commit','--allow-empty','-qm','sibling')
+  await accept(card)
+  assert.equal(card.humanDecision.gitCommit,commit)
+  assert.equal(git('rev-list','--count','HEAD'),'3')
 })

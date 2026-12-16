@@ -9,6 +9,7 @@ const { projectTools, referenceBoardTools, readProject, resolveProjectPath } = r
 const ProjectGit = require('./project-git.cjs');
 const { resultVersions } = require('./results.cjs');
 const { inspectBlend } = require('./blend-inspection.cjs');
+const { adminGit } = require('./admin-git.cjs');
 const { adminCardTools } = require('./admin-card-tools.cjs');
 const { chatSkills } = require('./chat-skills.cjs');
 
@@ -107,7 +108,7 @@ async function readMaterial(filename, name, args, nativeImage, signal, readText)
 }
 
 function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, nativeImage, signal, excluded = [], admin=false,
-  adminId,agentId=adminId,chatId,fileIds=[],scheduler,latest,renderImage,consultation}) {
+  adminId,agentId=adminId,chatId,fileIds=[],scheduler,latest,renderImage,consultation,otherChatBusy,confirmGit}) {
   store.office(officeId);
   const boundProject = store.project(officeId);
   const folder = consultation ? consultation.project : boundProject;
@@ -127,10 +128,12 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
     if (!project || store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта недоступна.');
     return resolveProjectPath({path:relative},project,protectedRoots);
   }
-  const skills=agentId && !consultation && chatSkills({store,officeId,agentId,chatId,fileIds,latest,signal,
-    admin:controls,resolvePath});
+  const skills=agentId && !consultation ? chatSkills({store,officeId,agentId,chatId,fileIds,latest,signal,
+    admin:controls,resolvePath}) : null;
+  const git=controls && project ? adminGit({root:project,store,officeId,scheduler,signal,latest,protectedRoots,
+    check:controls.check,otherChatBusy,confirmGit}) : null;
   const enabledTools=[...available.map(item=>controls && item.name===controls.readTool.name?controls.readTool:item),
-    ...writableTools,...(controls?[controls.manageTool]:[]),...(skills?.tools||[])];
+    ...writableTools,...(controls?[controls.manageTool]:[]),...(git?.tools||[]),...(skills?.tools||[])];
   const enabledNames=new Set(enabledTools.map(tool=>tool.name));
   function card(office, id) {
     const key = String(id || '').trim().toLowerCase();
@@ -147,6 +150,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
       if (!enabledNames.has(name)) throw new Error('Инструмент недоступен в чате.');
       const current = store.office(officeId);
       if (controls) controls.check(current);
+      if (git?.tools.some(tool=>tool.name===name)) return git.call(name,args);
       if (skills?.tools.some(tool=>tool.name===name)) return skills.call(current,name,args);
       if (consultation && !current.tasks.includes(consultation.task)) throw new Error('Карточка больше недоступна.');
       if(writableTools.some(tool=>tool.name===name)) {
