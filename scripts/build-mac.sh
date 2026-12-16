@@ -9,7 +9,7 @@ case "$(uname -sm)" in
   *) echo 'Run this build on macOS.' >&2; exit 1 ;;
 esac
 electron=$(node -p "require('./package.json').devDependencies.electron")
-codex=0.172.0
+codex=0.178.0
 identity=${MINIONHUB_SIGN_IDENTITY:-$(git config --local --get minionhub.signingIdentity || true)}
 if [[ -z "$identity" ]]; then
   echo 'Choose a signing identity from security find-identity -v -p codesigning and set git config --local minionhub.signingIdentity <SHA-1>. For a one-off ad hoc build set MINIONHUB_SIGN_IDENTITY=-.' >&2

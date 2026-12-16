@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { CodexBridge, normalizeWeeklyLimit } = require('../src/codex.cjs');
 
-function harness({ commandGate } = {}) {
+function harness({ commandGate, monoProvider = () => null } = {}) {
   const child = new EventEmitter(), events = new EventEmitter(), calls = [], replies = new Map();
   let sequence = 0;
   child.stdout = new PassThrough();
@@ -28,6 +28,7 @@ function harness({ commandGate } = {}) {
         'account/logout': {},
         'config/read': { config: { mcp_servers: { unrelated: {} } } },
         'thread/start': { thread: { id: 'thread-' + (++sequence) } },
+        'thread/resume': { thread:{ id:params.threadId },model:params.model,serviceTier:params.serviceTier },
         'turn/start': { turn: { id: 'turn-' + params.threadId } }, 'thread/unsubscribe': { status: 'unsubscribed' },
         'turn/steer': {turnId:params.expectedTurnId},
         'turn/interrupt': {}, 'command/exec/terminate': {}, 'command/exec': { stdout: 'ok', stderr: '', exitCode: 0 }
@@ -50,7 +51,7 @@ function harness({ commandGate } = {}) {
     }
     callback();
   } });
-  const bridge = new CodexBridge({ spawnProcess: () => child });
+  const bridge = new CodexBridge({ home: os.tmpdir(), monoProvider, spawnProcess: () => child });
   return { bridge, send, calls, events, stdout: child.stdout,
     reply: async id => replies.get(id) || (await once(events, 'reply/' + id))[0] };
 }
@@ -59,6 +60,50 @@ const input = { cwd: process.cwd(), prompt: 'Task', model: 'test', writable: tru
 function finish(mock, threadId, items) {
   mock.send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-' + threadId, status: 'completed', items } } });
 }
+
+test('a failed request gives recovery advice and suppresses only identical retries within the turn', async t=>{
+  const mock=harness();
+  t.after(()=>mock.bridge.shutdown());
+  const started=once(mock.events,'turn/start');
+  const reads=[];
+  const run=mock.bridge.run({...input,
+    dynamicTools:[{name:'office_read_project',description:'Read',inputSchema:{type:'object'}}],
+    onFailure:(tool,error,code)=>require('../src/card-control.cjs').toolFailure(tool,error,code).hint,
+    onTool:(tool,args)=>{
+      reads.push(args.path);
+      if (args.path==='missing') throw Object.assign(new Error('missing'),{code:'ENOENT'});
+      return 'ok';
+    }});
+  const [{threadId}]=await started;
+  const read=async(id,path)=>{
+    mock.send({id,method:'item/tool/call',params:{threadId,tool:'office_read_project',arguments:{path}}});
+    return (await mock.reply(id)).result;
+  };
+  const failure=await read(601,'missing');
+  assert.equal(failure.success,false);
+  assert.match(failure.contentItems[0].text,/office_list_project/);
+  assert.match((await read(602,'missing')).contentItems.at(-1).text,/Не повторяйте/);
+  assert.match((await read(603,'missing')).contentItems[0].text,/Измените параметры/);
+  assert.equal((await read(604,'available')).success,true);
+  assert.match((await read(605,'missing')).contentItems[0].text,/office_list_project/);
+  assert.deepEqual(reads,['missing','missing','available','missing']);
+  assert.ok(!mock.calls.some(c=>c.method==='turn/interrupt'));
+  finish(mock,threadId,[{type:'agentMessage',text:'Done'}]);
+  assert.equal((await run).text,'Done');
+});
+
+test('a failed image tool does not discard a card report delivered through another tool',async t=>{
+  const mock=harness();
+  t.after(()=>mock.bridge.shutdown());
+  const started=once(mock.events,'turn/start');
+  const issues=[];
+  const work=mock.bridge.run({...input,outputSchema:{properties:{outcome:{type:'string'}}},onFailure:tool=>issues.push(tool)});
+  const [{threadId}]=await started;
+  const text=JSON.stringify({outcome:'complete',summary:'Rendered SVG',files:['result.svg']});
+  finish(mock,threadId,[{id:'img',type:'imageGeneration',status:'failed'},{id:'answer',type:'agentMessage',phase:'final_answer',text}]);
+  assert.equal((await work).text,text);
+  assert.deepEqual(issues,['imageGeneration']);
+});
 
 test('live guidance targets only the active turn and expires on completion',async t=>{
   const mock=harness();
@@ -241,6 +286,7 @@ test('Unity office routes commands through the workspace and blocks licensing co
     assert.equal(options.config.features.shell_tool, false);
     assert.ok(options.dynamicTools.some(t => t.name === 'office_command'));
     assert.match(options.developerInstructions, /office_unity_tests/);
+    assert.match(options.developerInstructions, /office_unity_check/);
     let id = 500;
     async function invoke(command) {
       mock.send({ id: ++id, method: 'item/tool/call', params: { threadId, tool: 'office_command', arguments: { command } } });
@@ -250,6 +296,9 @@ test('Unity office routes commands through the workspace and blocks licensing co
     const unity = 'C:\\Program Files\\Unity\\Hub\\Editor\\6000.3.23f1\\Editor\\Unity.exe';
     for (const command of [
       [unity, '-batchmode'], ['Unity.Licensing.Client.exe', '--namedPipe', 'test'],
+      ['/Applications/Unity/Hub/Editor/6000.3.30f1/Unity.app/Contents/MacOS/Unity', '-batchmode'],
+      ['/bin/zsh', '-lc', 'exec "/Applications/Unity.app/Contents/MacOS/Unity" -projectPath .'],
+      ['/usr/bin/open', '-a', 'Unity'], ['env', 'Unity.Licensing.Client'],
       ['dotnet', 'exec', 'C:\\Tools\\Unity.Licensing.Client.dll'],
       ps("& 'C:\\Program Files\\Unity\\Hub\\Editor\\6000.3.23f1\\Editor\\Unity.exe' -batchmode"),
       ps('Start-Process -FilePath $editor -ArgumentList $args -NoNewWindow -Wait'),
@@ -546,4 +595,85 @@ test('video inspection uses the built-in frame extractor and rejects a WinRT thu
     arguments:{source:'clip.mp4',outputDirectory:'frames',times:[2]}}});
   assert.equal((await mock.reply(861)).result.success,true);
   finish(mock,threadId,[]);await run;
+});
+
+test('Mono.Cecil inspection uses the agent approval and permission profile, including for reviewers', async t=>{
+  const dir=path.resolve('native tools');
+  const tools={dir,runtime:'Unity',mono:path.join(dir,'mono'),inspect:path.join(dir,'monodis')};
+  const mock=harness({monoProvider:()=>tools});
+  t.after(()=>mock.bridge.shutdown());
+  let approved=false, prompt;
+  const started=once(mock.events,'turn/start');
+  const run=mock.bridge.run({...input,writable:false,onApproval:detail=>{prompt=detail;return approved;}});
+  const [{threadId}]=await started;
+  const spec=mock.calls.find(c=>c.method==='thread/start').params;
+  assert.ok(spec.dynamicTools.some(t=>t.name==='office_inspect_assembly'));
+  assert.match(spec.developerInstructions,/Mono.Cecil/);
+  const call=async (id,tool,args)=>{
+    mock.send({id,method:'item/tool/call',params:{threadId,tool,arguments:args}});
+    return (await mock.reply(id)).result;
+  };
+  const args={file:'Folder with spaces/Editor.dll',mode:'method',filter:'A::B',offset:80};
+  assert.equal((await call(90,'office_inspect_assembly',args)).success,false);
+  assert.match(prompt,/Editor.dll/);
+  assert.equal(mock.calls.some(c=>c.method==='command/exec'),false);
+  approved=true;
+  assert.equal((await call(91,'office_inspect_assembly',args)).success,true);
+  const lastCommand=()=>mock.calls.findLast(c=>c.method==='command/exec').params;
+  assert.deepEqual(lastCommand().command,[tools.inspect,'--method','--filter=A::B','--offset=80','--limit=80',path.resolve(args.file)]);
+  assert.equal(lastCommand().permissionProfile,'office_read');
+  await call(92,'office_command',{command:['/Unity/bin/monodis','--fields','A.dll']});
+  assert.deepEqual(lastCommand().command,[tools.inspect,'--fields','A.dll']);
+  assert.equal((await call(93,'office_inspect_assembly',{...args,mode:'--bad'})).success,false);
+  assert.equal(mock.calls.filter(c=>c.method==='command/exec').length,2);
+  finish(mock,threadId,[{type:'agentMessage',text:'Done'}]);
+  await run;
+});
+
+test('assembly inspection is unavailable in chat and when no native runtime is installed',async t=>{
+  for(const chatOnly of [true,false]) {
+    const mock=harness({monoProvider:()=>({dir:path.resolve('native'),runtime:chatOnly?'Unity':undefined})});
+    t.after(()=>mock.bridge.shutdown());
+    const started=once(mock.events,'turn/start');
+    const run=mock.bridge.run({...input,approvalMode:'auto',chatOnly});
+    const [{threadId}]=await started;
+    const spec=mock.calls.find(c=>c.method==='thread/start').params;
+    assert.ok(!spec.dynamicTools?.some(t=>t.name==='office_inspect_assembly'));
+    mock.send({id:94,method:'item/tool/call',params:{threadId,tool:'office_inspect_assembly',arguments:{file:'a.dll',mode:'fields'}}});
+    assert.equal((await mock.reply(94)).result.success,false);
+    assert.equal(mock.calls.some(c=>c.method==='command/exec'),false);
+    finish(mock,threadId,[{type:'agentMessage',text:'Done'}]);
+    await run;
+  }
+});
+
+test('a durable card resumes by id with current permissions and tier, without reopening past turns',async t=>{
+  const session={opened(id,details){this.threadId=id;this.details=details;}};
+  for (const resume of [false,true]) {
+    const mock=harness();
+    t.after(()=>mock.bridge.shutdown());
+    const started=once(mock.events,'turn/start');
+    const savedId=session.threadId;
+    const run=mock.bridge.run({...input,writable:!resume,effort:'high',serviceTier:'priority',session});
+    const [turn]=await started;
+    const method=resume?'thread/resume':'thread/start';
+    const params=mock.calls.find(c=>c.method===method).params;
+    assert.equal(params.permissions,resume?'office_read':'office_write');
+    assert.equal(params.config.features.plugins,false);
+    assert.equal(params.config.features.multi_agent,false);
+    assert.equal(params.config.features.shell_tool,false);
+    assert.equal(params.serviceTier,'priority');
+    assert.equal(turn.serviceTier,'priority');
+    assert.equal(turn.effort,'high');
+    assert.equal(turn.threadId,session.threadId);
+    assert.equal(session.details.resumed,resume);
+    if(resume){
+      assert.equal(params.threadId,savedId);
+      assert.equal(params.excludeTurns,true);
+      assert.ok(!mock.calls.some(c=>c.method==='thread/start'));
+    }else assert.equal(params.ephemeral,false);
+    finish(mock,turn.threadId,[{type:'agentMessage',text:'answer'}]);
+    assert.equal((await run).text,'answer');
+    assert.ok(!mock.calls.some(c=>c.method==='thread/compact/start'));
+  }
 });

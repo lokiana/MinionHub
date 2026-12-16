@@ -3,6 +3,7 @@ const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { resultVersions, followUpItems } = require('./results.cjs');
 const ProjectGit = require('./project-git.cjs');
+const Execution = require('./execution.cjs');
 const { projectContext } = require('./project-context.cjs');
 const TaskRequirements = require('./ui/task-requirements.js');
 const { readDefinition, copyTree, writeDefinition } = require('./skills.cjs');
@@ -378,6 +379,31 @@ class Store {
       }
       for (const agent of office.agents) agent.skillIds = (agent.skillIds || []).map(id => ids.get(id) || id);
       delete office.skills;
+    }
+    // The two shipped macOS guides promised a prompt on every launch. Keep user edits intact.
+    const unityGuide = this.state.skills.find(skill => skill.source === 'builtin' && skill.name === 'unity-cli-minionhub');
+    if (unityGuide && [
+      '8050420573329f4fb8c19705e77d84a21f24087e87abe0029c500fb8e5175bc9',
+      'c52b84c136ecd0780d208cca28c297e0a828465a6e04b6397d4469e89186f6b1'
+    ].includes(createHash('sha256').update(unityGuide.body).digest('hex'))) {
+      unityGuide.body = readDefinition(path.join(__dirname, 'skills', unityGuide.name, 'SKILL.md')).body;
+      changed = true;
+    }
+    // Seed once, after migration. Renames and deletions in a portable library must survive upgrades.
+    this.state.seededSkills ??= [];
+    for (const name of ['unity-cli-minionhub', 'blender-cli', 'notion-cli', 'figma-cli']) {
+      if (this.state.seededSkills.includes(name)) continue;
+      const definition = readDefinition(path.join(__dirname, 'skills', name, 'SKILL.md'));
+      // Upgrade only the known inline Unity guide. Keep its ID and all office/agent bindings.
+      const previous = name === 'unity-cli-minionhub' && this.state.skills.find(skill =>
+        skill.source === 'inline' && skill.name === 'unity-cli' &&
+        createHash('sha256').update(skill.body).digest('hex') === '6daca4ad48ad3b1eb7e25ef281c944f12c49c0e8246c94b603a5d1d93de76ac1');
+      if (previous) Object.assign(previous, definition, { source: 'builtin' });
+      else if (!this.state.skills.some(skill => normalized(skill.name) === name)) {
+        this.state.skills.push({ id: newId(), source: 'builtin', ...definition });
+      }
+      this.state.seededSkills.push(name);
+      changed = true;
     }
     return changed;
   }
@@ -784,7 +810,7 @@ class Store {
     const selected = compatible.find(executor=>executor.id===item.assignedAgentId) || (workers.length===1 ? workers[0] : null);
     const criteria = Array.isArray(item.criteria) ? [...new Set(item.criteria.flatMap(TaskRequirements.criterionLines))].slice(0,5) : [];
     if (!criteria.length) throw new Error('Укажите критерии приёмки для каждого черновика.');
-    return { title: required(item.title, 'Название задачи').slice(0,180),
+    return { title: required(item.title, 'Название задачи').slice(0,180),execution:{mode:'base'},
       ...ProjectGit.draftFields(required(item.description, 'Задание').slice(0,5000),item.gitBranch,instruction), kind: item.kind,
       assignedAgentId: selected?.id || '', criteria:criteria.join('\n'),
       refs:(Array.isArray(item.referenceUrls)?item.referenceUrls:[]).filter(value=>{
@@ -942,6 +968,9 @@ class Store {
     });
   }
   queueRevision(task, requestId) {
+    delete task.held;
+    delete task.manualStart;
+    delete task.reviewProgress;
     task.revisionRequest = requestId;
     this.addComment(task, 'Офис', 'Отправлено на доработку.');
     Object.assign(task, { status: 'To Do', queuedAt: stamp(), attempts: 0, blocked: '', progress: '' });
@@ -1264,7 +1293,8 @@ class Store {
     const office = this.office(officeId);
     const agent = office.agents.find(a => a.id === agentId);
     if (!agent) throw new Error('Агент не найден.');
-    return (agent.skillIds || []).filter(id => office.enabledSkillIds.includes(id)).map(id => {
+    if (agent.enabled === false) return [];
+    return [...new Set(agent.skillIds || [])].filter(id => office.enabledSkillIds.includes(id)).map(id => {
       const skill = this.state.skills.find(s => s.id === id);
       if (!skill) throw new Error('Назначенный навык не найден.');
       return skill;
@@ -1299,14 +1329,17 @@ class Store {
     if (instructions.length > agentInstructionLimit) throw new Error('Инструкция агента должна быть не длиннее 12 000 символов.');
     const agent = { id: existing?.id || newId(), name: required(input.name, 'Имя агента'), instructions,
       role: input.role, tags: selection(input.tags, office.tags), skillIds, model: clean(input.model),
-      effort: clean(input.effort), writable: input.writable === true, allowSubagents, subagentModel,
+      effort: clean(input.effort), serviceTier: Execution.option(input.serviceTier ?? existing?.serviceTier) || 'default', writable: input.writable === true, allowSubagents, subagentModel,
       ...(input.maxParallelTasks !== undefined && { maxParallelTasks: checkedTaskLimit(input.maxParallelTasks) }),
       fullAccess: input.writable === true && (input.fullAccess ?? existing?.fullAccess) === true,
       computerUse: input.role !== 'admin' && (input.computerUse ?? existing?.computerUse) === true,
       approvalMode: input.approvalMode === 'ask' ? 'ask' : 'auto',
+      ...((input.runLimits || existing?.runLimits) && {runLimits:require('./card-control.cjs').limits(input.runLimits || existing.runLimits)}),
+      ...((input.useRoleSkills ?? existing?.useRoleSkills)===false && {useRoleSkills:false}),
       autoRework: (input.autoRework ?? existing?.autoRework) !== false,
       ...(Object.hasOwn(input, 'avatar') && { avatar: avatarValue(input.avatar) }),
       shared: input.shared === true, enabled: input.enabled !== false };
+    if (existing && input.useRoleSkills===true) agent.useRoleSkills=true;
     if (existing) this.saveFields(existing, agent);
     else this.saveFields(office, { agents: [...office.agents, agent] });
     return { id: agent.id, skillIds: agent.skillIds };
@@ -1372,6 +1405,9 @@ class Store {
     });
   }
   queueTask(task, author) {
+    delete task.held;
+    delete task.manualStart;
+    delete task.reviewProgress;
     Object.assign(task, { status: 'To Do', queuedAt: stamp(), blocked: '', attempts: 0 });
     delete task.humanDecision;
     delete task.needsDecision;
@@ -1462,6 +1498,7 @@ class Store {
     const gitBranch = !context.contextTarget && clean(input.gitBranch ?? existing?.gitBranch);
     if (gitBranch) ProjectGit.checkName(gitBranch);
     const values = { title, description, ...context, contextDisabled,
+      ...(input.execution!==undefined && {execution:Execution.profile(input.execution)}),
       ...(gitBranch || existing?.gitBranch ? {gitBranch:gitBranch || '', gitCreate:!!gitBranch && (input.gitCreate ?? existing?.gitCreate)===true} : {}),
       contextOriginalKind: context.contextTarget ? (kinds.includes(input.contextOriginalKind) ? input.contextOriginalKind :
         existing?.contextOriginalKind || input.kind || kind) : '',
@@ -1530,7 +1567,7 @@ class Store {
   acceptResult(task, versionId, gitCommit) {
     this.currentResult(task, versionId, [AWAITING_APPROVAL, 'Done']);
     if (task.status === 'Done' && task.humanDecision?.versionId === versionId) return;
-    this.saveFields(task, { status: 'Done', blocked: '', progress: 'Результат принят', humanDecision: { versionId, acceptedAt: stamp(), ...(gitCommit && {gitCommit}) } });
+    this.saveFields(task, { status: 'Done', held: false, blocked: '', progress: 'Результат принят', humanDecision: { versionId, acceptedAt: stamp(), ...(gitCommit && {gitCommit}) } });
   }
   async compareResultFiles(officeId, task, pairs) {
     if (!Array.isArray(pairs) || pairs.length > 120) throw new Error('Слишком много файлов для сравнения.');
@@ -1580,7 +1617,7 @@ class Store {
     }
     const inputs = data.items.map(item => {
       if (!kinds.includes(item?.kind)) throw new Error('Выберите тип каждой задачи.');
-      return { title: required(item.title, 'Название задачи'), description: required(item.description, 'Задание'),
+      return { title: required(item.title, 'Название задачи'), execution:{mode:'base'}, description: required(item.description, 'Задание'),
         criteria: clean(item.criteria), kind: item.kind, tags: [followUpTags[item.kind]], contextDisabled: true, relatedIds: [task.id] };
     });
     const batch = { id: requestId, source: { taskId: task.id, cardId: task.cardId, title: task.title,

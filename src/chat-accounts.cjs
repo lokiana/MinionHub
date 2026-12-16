@@ -9,12 +9,11 @@ const signedOut = () => ({ signedIn: false, email: null, plan: null });
 const sameEmail = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 
 class ChatAccounts {
-  constructor({ localRoot, createBridge, onChange, detachShared }) {
+  constructor({ localRoot, createBridge, onChange }) {
     this.file = path.join(localRoot, 'chat-accounts.json');
     this.labels = readJSON(this.file, () => ({ [primaryId]: '' }));
     this.createBridge = createBridge;
     this.onChange = onChange;
-    this.detachShared = detachShared;
     this.sessions = new Map();
     for (const id of Object.keys(this.labels)) {
       if (id !== primaryId && !/^[a-f0-9-]{36}$/.test(id)) throw new Error('Некорректный профиль ChatGPT.');
@@ -185,9 +184,6 @@ class ChatAccounts {
       await s.refreshing;
       if (pending && !s.account.signedIn) {
         s.bridge.shutdown();
-      } else if (s.id === primaryId && this.detachShared()) {
-        s.bridge.shutdown();
-        this.attachBridge(s);
       } else {
         await s.bridge.logout();
       }

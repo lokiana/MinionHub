@@ -9,7 +9,7 @@ if (!$OutputDirectory) { $OutputDirectory = Join-Path $root 'dist' }
 $out = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 $cache = [IO.Directory]::CreateDirectory((Join-Path $env:LOCALAPPDATA 'AgentOfficeBuildCache')).FullName
 $electron = '45.5.0'
-$codex = '0.172.0'
+$codex = '0.178.0'
 
 function Get-Verified([string]$Name, [string]$Url, [string]$Sha, [string]$Algorithm = 'SHA256') {
   $target = Join-Path $cache $Name
@@ -27,7 +27,7 @@ function Get-Verified([string]$Name, [string]$Url, [string]$Sha, [string]$Algori
 $electronFile = "electron-v$electron-win32-x64.zip"
 $engineFile = "codex-$codex-win32-x64.tgz"
 $runtime = Get-Verified $electronFile "https://github.com/electron/electron/releases/download/v$electron/$electronFile" '20155C8B8AA5B1F575F3757BDF21490E0BAC2F19A65A26CE9BA99BCF9F2C69BD'
-$engine = Get-Verified $engineFile "https://registry.npmjs.org/@openai/codex/-/$engineFile" 'E3CA542E3953C29059FD37DB3A7A679A5A076934006042DB6A2287117EEA9ABB4B1487273E281A34DDE89B27AD3DD02EBEB457AE634546529FBD099ED7D66644' 'SHA512'
+$engine = Get-Verified $engineFile "https://registry.npmjs.org/@openai/codex/-/$engineFile" 'FD4F48E0EE1F303C3A347C6F16182D5A71342D59D01C83B3FDD13C92D545087FCAE9D13FDC07834DADBFD36289F7F22D95EEF3C48C938D87A9CA924998B9F302' 'SHA512'
 $license = Get-Verified 'codex-LICENSE' "https://raw.githubusercontent.com/openai/codex/rust-v$codex/LICENSE" 'D17F227E4DF5DA1600391338865CE0F3055211760A36688F816941D58232D8DC'
 $notice = Get-Verified 'codex-NOTICE' "https://raw.githubusercontent.com/openai/codex/rust-v$codex/NOTICE" '9D71575ECFD9A843FC1677B0EFB08053C6BA9FD686A0DE1A6F5382FD3C220915'
 $branding = Get-Verified 'rcedit-5.0.2.tgz' 'https://registry.npmjs.org/rcedit/-/rcedit-5.0.2.tgz' '760CACC5A797678B272E93E39FC695B47BD90C2C7E69172F65B696060975A6853A38FBACB4CBCE923F5AF59A80490EA2E58E6CCC9D772D2BE09443B0AE6814C4' 'SHA512'

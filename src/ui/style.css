@@ -143,7 +143,7 @@ svg { display: inline-block; width: 17px; height: 17px; flex: 0 0 auto; vertical
   width: 2px; height: 18px; border-radius: 2px; background: var(--muted); opacity: .32;
 }
 .quick-chat-dock-resize:is(:hover,:focus-visible)::after { opacity: .8 }
-#main:has(.quick-chat-floating.dock) .board { min-width: 1190px; grid-template-columns: repeat(6,minmax(190px,1fr)) }
+#main:has(.quick-chat-floating.dock) .board { min-width: 1390px; grid-template-columns: repeat(7,minmax(190px,1fr)) }
 .quick-chat-modes { display: flex; flex: none; align-items: center; gap: 4px; padding-inline-end: 6px; margin-inline-end: 2px; border-inline-end: 1px solid var(--line) }
 .quick-chat-modes button { display: grid; place-items: center; width: 33px; height: 32px; padding: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted) }
 .quick-chat-modes svg { width: 18px; height: 18px }
@@ -443,11 +443,12 @@ button.folder-btn:hover { color: var(--accent) }
 .icon-btn { width: 32px; height: 32px; justify-content: center; flex-shrink: 0; border-radius: 5px; color: var(--muted) }
 .icon-btn:hover { background: #eaeae3 }
 .board-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-color: #bdc4bb transparent }
-.board { height: 100%; display: grid; grid-template: minmax(0,1fr) / repeat(6,minmax(168px,1fr)); gap: 10px; min-width: 1058px }
+.board { height: 100%; display: grid; grid-template: minmax(0,1fr) / repeat(7,minmax(168px,1fr)); gap: 10px; min-width: 1236px }
 .lane { --lane: #778693; min-height: 0; background: #efefea; border: 1px solid #dedfd8; border-radius: 8px; display: flex; flex-flow: column; min-width: 0; transition: background .14s; overflow: hidden }
 .lane[data-status="To Do"] { --lane: #5b829c }
 .lane[data-status="Clarification"] { --lane: #a47a42 }
 .lane[data-status="In Progress"] { --lane: #c17c34 }
+.lane[data-status="Review / Testing"] { --lane: #417b93 }
 .lane[data-status="Awaiting Approval"] { --lane: #8d7494 }
 .lane[data-status="Done"] { --lane: #658b72 }
 .lane.over { outline: 2px solid var(--accent); outline-offset: -2px; background: #f4e7dd }
@@ -1115,7 +1116,8 @@ button.chat-attachment-thumb:hover, button.chat-file:hover { border-color: var(-
   & .lane[data-status="To Do"] { --lane: #94b4e2 }
   & .lane[data-status="Clarification"] { --lane: #e2ba86 }
   & .lane[data-status="In Progress"] { --lane: #8cc4d1 }
-  & .lane[data-status="Awaiting Approval"] { --lane: #c7a3c0 }
+  & .lane[data-status="Review / Testing"] { --lane: #417b93 }
+.lane[data-status="Awaiting Approval"] { --lane: #c7a3c0 }
   & .lane[data-status="Done"] { --lane: #99c8ae }
   & .lane-head { padding: 12px 10px 10px; margin: 0 0 9px; border-bottom: 1px solid color-mix(in srgb, var(--lane) 30%, #303847) }
   & .count { background: transparent; color: var(--muted) }
@@ -1550,3 +1552,24 @@ dialog.task-form-window[open], .task-form-window > form { display: flex; flex-di
 .conversation-tabs button { font: inherit; font-weight: 600; color: var(--muted); padding: 5px 8px; border: 0; border-radius: 6px; background: transparent; cursor: pointer }
 .conversation-tabs button[aria-pressed="true"] { color: var(--ink); background: color-mix(in srgb,var(--ink) 10%,transparent) }
 .advice-agent { margin: 8px 18px 0; font-size: .85em }
+
+.execution-fields { gap: 10px }
+.execution-fields .help { margin: 0; line-height: 1.45; font-weight: 450 }
+.execution-fields [hidden] { display: none }
+.session-list { display: grid; gap: 8px; padding: 12px; margin-bottom: 14px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; overflow-wrap: anywhere }
+.session-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; padding-top: 8px; border-top: 1px solid var(--line) }
+@media (max-width: 540px) { .execution-fields .form-row { grid-template-columns: minmax(0,1fr) } }
+
+.gpu-pane { display: grid; gap: 14px; min-width: 0; grid-template-columns: minmax(0,1fr) }
+.gpu-pane p { margin: 0; line-height: 1.5 }
+.gpu-options { display: grid; gap: 14px; max-width: 780px; grid-template-columns: minmax(0,1fr) }
+.gpu-options .field, .gpu-options select { min-width: 0; max-width: 100% }
+.gpu-entry { border-top: 1px solid var(--line); padding-top: 12px }
+.gpu-entry summary { overflow-wrap: anywhere; cursor: pointer; font-weight: 600 }
+.gpu-entry p { margin-top: 10px }
+.gpu-table { overflow-x: auto; margin: 12px 0 }
+.gpu-table table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px }
+.gpu-table :is(td,th) { text-align: right; padding: 7px 12px; border-bottom: 1px solid var(--line); white-space: nowrap }
+.gpu-table tr>:first-child { text-align: left; padding-left: 0 }
+.gpu-table tbody th { font-weight: 450 }
+.gpu-table thead { color: var(--muted) }

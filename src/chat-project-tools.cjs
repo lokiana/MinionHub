@@ -128,7 +128,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
     if (!project || store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта недоступна.');
     return resolveProjectPath({path:relative},project,protectedRoots);
   }
-  const skills=agentId && !consultation ? chatSkills({store,officeId,agentId,chatId,fileIds,latest,signal,
+  const skills=agentId ? chatSkills({store,officeId,agentId,chatId,fileIds,latest,signal,
     admin:controls,resolvePath}) : null;
   const git=controls && project ? adminGit({root:project,store,officeId,scheduler,signal,latest,protectedRoots,
     check:controls.check,otherChatBusy,confirmGit}) : null;
@@ -151,8 +151,8 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
       const current = store.office(officeId);
       if (controls) controls.check(current);
       if (git?.tools.some(tool=>tool.name===name)) return git.call(name,args);
-      if (skills?.tools.some(tool=>tool.name===name)) return skills.call(current,name,args);
       if (consultation && !current.tasks.includes(consultation.task)) throw new Error('Карточка больше недоступна.');
+      if (skills?.tools.some(tool=>tool.name===name)) return skills.call(current,name,args);
       if(writableTools.some(tool=>tool.name===name)) {
         const folder=await fs.mkdtemp(path.join(os.tmpdir(),'minion-chat-file-'));
         try {

@@ -15,7 +15,7 @@ function setup(t) {
   const identities = new Map([[primaryId, 'one@example.test']]);
   const calls = [];
   const open = () => new ChatAccounts({
-    localRoot, onChange() {}, detachShared: () => false,
+    localRoot, onChange() {},
     createBridge(id) {
       return {
         account: async () => ({ signedIn: !!identities.get(id), email: identities.get(id) }),

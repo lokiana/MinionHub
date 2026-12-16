@@ -510,7 +510,7 @@ test('a migrated skill package remains shared across offices with independent sw
   store.save();
 
   const migrated = new Store(store.dataRoot, store.localRoot);
-  const [skill] = migrated.state.skills;
+  const skill = migrated.state.skills.find(s=>s.id===legacy.id);
   const second = migrated.office(secondId);
   const secondAgent = second.agents[0];
   assert.equal(Object.hasOwn(migrated.office(office.id), 'skills'), false);

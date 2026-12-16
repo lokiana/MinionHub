@@ -36,12 +36,13 @@ const toast = $('#toast');
 const clarificationStage = 'Clarification';
 const approvalStage = 'Awaiting Approval';
 const internalReviewStage = 'Review / Testing';
-const boardStage = status => status===internalReviewStage?'In Progress':status;
+const boardStage = status => status;
 const stages = [
   { id:'Created', label:'Черновики' },
   { id:clarificationStage, label:'Уточнение', icon:'chat', empty:'Здесь карточки ждут ваших ответов' },
   { id:'To Do', label:'В очереди', icon:'queue', empty:'Перенесите сюда готовую к работе карточку' },
   { id:'In Progress', label:'В работе', icon:'clock', empty:'Здесь агенты выполняют задачи' },
+  { id:internalReviewStage, label:'Ревьюер', icon:'checklist', empty:'Здесь агент проверяет результат' },
   { id:approvalStage, label:'На проверке', icon:'checklist', empty:'Здесь результаты ждут твоего решения' },
   { id:'Done', label:'Готово', icon:'check', empty:'Здесь будут принятые результаты' }
 ];
@@ -51,7 +52,8 @@ const kindIcons = {code: 'code', text: 'text', image: 'image', fx: 'spark', '3d'
 const roleIcons = {worker: 'code', reviewer: 'checklist', admin: 'office'};
 const stageLabel = status => stages.find(stage=>stage.id===boardStage(status))?.label || status;
 const localizeBoardMessage = text => typeof text==='string' ?
-  text.replace(/из Created\b/g,'из черновиков').replace(/в Created\b/g,'в черновики').replace(/в To Do\b/g,'в очередь') : text;
+  text.replace(/^Одинаковая ошибка дважды \(([^)]+)\)\..*$/, 'Предыдущий запуск остановился после двух ошибок ($1). Теперь агент может продолжить другим способом.')
+    .replace(/из Created\b/g,'из черновиков').replace(/в Created\b/g,'в черновики').replace(/в To Do\b/g,'в очередь') : text;
 const symbols = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   board: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-16v16"/>',
@@ -154,7 +156,7 @@ const profileSkills = {type:'account',section:'skills'};
 const officeMaterials = new Map();
 const projectGit = new Map();
 const officeDrafts = new Map();
-const settingsSections = [['profile','Профиль'],['agents','Агенты и теги'],['files','Файлы'],['git','Git'],['skills','Навыки']];
+const settingsSections = [['profile','Профиль'],['agents','Агенты и теги'],['files','Файлы'],['git','Git'],['gpu','GPU · Unity'],['skills','Навыки']];
 let settingsSection = 'profile';
 let materialCategory = 'references';
 let state = {offices:[], skills:[], accounts:[], approvals:[], participants:[]};
@@ -333,6 +335,11 @@ function restoreTaskDraft(form) {
   if(saved.originalDescription!==undefined) mode.originalDescription=saved.originalDescription;
   for(const [key,field,choice] of taskDraftFields(form)) {
     if(!Object.hasOwn(draft.fields,key)) continue;
+    if(field.name==='executionModel') {
+      const id=draft.fields[key];
+      if(id && ![...field.options].some(o=>o.value===id)) field.add(new Option(id,id));
+      updateExecutionModel(form,id);
+    }
     if(choice) field.checked=draft.fields[key];
     else {
       const value=draft.fields[key];
@@ -766,8 +773,22 @@ function taskActivityEntries(task,events) {
     time:run.endedAt||run.startedAt,
     label:(activityPhases[run.phase]||'Работа')+' · '+run.name,
     details:[run.endedAt?activityDuration(run.startedAt,run.endedAt):'В процессе',
-      run.status==='failed'?'Ошибка':run.status==='cancelled'?'Остановлено':'',...(run.models||[])].filter(Boolean)
+      run.status==='failed'?'Ошибка':run.status==='cancelled'?'Остановлено':'',...(run.models||[]),run.effort,
+      run.serviceTier==='default'?'Standard':run.serviceTier==='priority'?'Fast':run.serviceTier,run.resumed===true?'Контекст восстановлен':run.resumed===false?'Новый диалог':'',
+      ...(run.toolIssues||[]).map(issue=>issue.label+(issue.count>1?' × '+issue.count:'')),
+      run.roleSkills?.length?'Навыки роли · '+run.roleSkills.join(', '):'',
+      run.skillNames?.length?'Переданы навыки · '+run.skillNames.join(', '):'',
+      run.usage?.totalTokens ? [
+        (run.usage.requests?'Попытка':'Диалог')+' · '+run.usage.totalTokens.toLocaleString('ru-RU')+' токенов',
+        run.usage.inputTokens!=null?'новый ввод '+Math.max(0,run.usage.inputTokens-(run.usage.cachedInputTokens||0)).toLocaleString('ru-RU'):'',
+        'кеш '+(run.usage.cachedInputTokens||0).toLocaleString('ru-RU'),
+        run.usage.outputTokens!=null?'генерация '+run.usage.outputTokens.toLocaleString('ru-RU'):'',
+        run.usage.requests?'запросов '+run.usage.requests:''
+      ].filter(Boolean).join(' · ') : ''].filter(Boolean)
   }));
+  for(const run of runs) if(run.liveUpdate?.text) {
+    entries.push({time:run.liveUpdate.time,label:run.name+' · '+run.liveUpdate.text,details:[]});
+  }
   const starts=/^(Агент приступил к работе|Агент проверяет результат|Агент проверяет ответы): (.+)\.$/;
   const types={'Агент приступил к работе':'worker','Агент проверяет результат':'review','Агент проверяет ответы':'clarification'};
   for(const event of events) {
@@ -842,6 +863,7 @@ function markDiscussionSeen() {
   requestAnimationFrame(render);
 }
 function cardActivity(t) {
+  if (t.held) return 'Без агента';
   if (t.gitHandoff) return 'Ожидает сохранения в Git';
   if (t.needsDecision) return 'Нужно ваше решение';
   if (taskApprovals(t).length) return 'Требуется разрешение';
@@ -874,7 +896,7 @@ function renderCard(office,t) {
   const kindLabel=t.contextTarget?'Дополнить карточку':t.kind==='3d'?'3D':kinds[t.kind]||t.kind;
   const tone=tagColor(kindTag);
   const priorities=[cardLabel(t),agentName,activity,waiting?'Нужен ответ':'',unread?'Непрочитанных сообщений: '+unread:'',note];
-  const card=`<button class="card${waiting?' card-waiting':unread?' card-unread':''}" type="button" ${attrs({action:'task',id:t.id,color:tone})} draggable="${t.status==='Created'}" aria-label="${esc(priorities.filter(Boolean).join(' · '))}">
+  const card=`<button class="card${waiting?' card-waiting':unread?' card-unread':''}" type="button" ${attrs({action:'task',id:t.id,color:tone})} draggable="true" aria-label="${esc(priorities.filter(Boolean).join(' · '))}">
     <span class="card-top">
       <span class="card-content"><strong>${esc(t.title)}</strong>${cardCode(t)}</span>
       ${image?`<span class="card-cover">${previewImage(image,'output',t.id)}</span>`:''}
@@ -966,10 +988,10 @@ function renderAgents(o) {
   }).join('')}</div></section>`;
 }
 function skillInfo(skill) {
-  return `<span class="skill-mark">${icon('book')}</span><span class="skill-info"><b>${esc(skill.name)}</b>${skill.description?`<small>${esc(skill.description)}</small>`:''}</span>`;
+  return `<span class="skill-mark">${icon('book')}</span><span class="skill-info"><b>${esc(skill.name)}</b>${skill.source==='builtin'?'<small>Предустановлен</small>':''}${skill.description?`<small>${esc(skill.description)}</small>`:''}</span>`;
 }
 function renderOfficeSkills(o) {
-  return `<section class="office-settings-pane"><header class="office-pane-head"><div><h2>Навыки проекта</h2><p class="subtle">Включённые навыки доступны в профилях агентов.</p></div>
+  return `<section class="office-settings-pane"><header class="office-pane-head"><div><h2>Навыки проекта</h2><p class="subtle">Включите навык здесь, затем назначьте его в профиле агента.</p></div>
     </header>${state.skills.length?`<div class="skill-list">${state.skills.map(s=>{
       const enabled=o.enabledSkillIds.includes(s.id);
       return `<div class="office-skill">${skillInfo(s)}<button class="skill-switch" type="button" ${attrs({action:'skill-toggle',id:s.id})} role="switch" aria-label="${esc(s.name)}" aria-checked="${enabled}"><span class="skill-switch-track" aria-hidden="true"></span><span aria-hidden="true">${enabled?'Включён':'Выключен'}</span></button></div>`;
@@ -1091,9 +1113,72 @@ function renderProfile() {
     ${profileSections.map(([id,label,mark])=>`<button type="button" ${attrs({action:'profile-section',id})} aria-pressed="${section===id}">${icon(mark)}${label}</button>`).join('')}
   </nav><div class="dialog-body profile-content">${panels[section]()}</div>`;
 }
+const gpuInfo=new Map();
+const gpuChoices=new Map();
+async function loadGPU(id) {
+  try { gpuInfo.set(id,await invoke('gpu.info',{officeId:id})); }
+  catch (error) { gpuInfo.set(id,{error:shortError(error)}); }
+  if(id===officeId && view==='settings' && settingsSection==='gpu') render();
+}
+function gpuComparison(info,r) {
+  if(!r.complete) return '';
+  const keys=['version','scene','gpu','width','height','quality','threading','warmup','samples'];
+  const matches=info.reports.filter(other=>other.id!==r.id && other.complete && keys.every(k=>r[k]===other[k]));
+  if(!matches.length) return '';
+  return selectField('gpu-compare','Сравнить медианы с другим замером',[['','Без сравнения'],
+    ...matches.map(m=>[m.id,[dateLabel(m.created),m.cardId,m.label].filter(Boolean).join(' · ')])],'');
+}
+main.addEventListener('change',event=>{
+  if(event.target.name!=='gpu-compare') return;
+  const box=event.target.closest('.gpu-entry');
+  const base=gpuInfo.get(officeId)?.reports.find(r=>r.id===event.target.value);
+  const report=gpuInfo.get(officeId)?.reports.find(r=>r.id===box.dataset.report);
+  for(const field of $$('[data-delta]',box)) {
+    field.hidden=!base;
+    const key=field.dataset.delta;
+    if(!key||!base) continue;
+    const before=base.metrics[key]?.p50, value=report?.metrics[key]?.p50;
+    const change=before>0 && Number.isFinite(value)?(value/before-1)*100:null;
+    field.textContent=change==null?'—':change.toLocaleString('ru-RU',{maximumFractionDigits:1,signDisplay:'exceptZero'})+' %';
+  }
+});
+function renderGpuSettings(o) {
+  const info=gpuInfo.get(o.id);
+  const header='<header class="office-pane-head"><h2>Профилирование Unity · Metal</h2>'+button('Обновить','gpu-refresh','reload','small')+'</header>';
+  if (!info || info.error) return '<section class="office-settings-pane">'+header+'<p class="subtle">'+esc(info?.error||'Ищем сцены и установленные редакторы…')+'</p></section>';
+  const draft=gpuChoices.get(o.id)||{};
+  const available=info.versions.includes(info.version);
+  const versions=info.versions.map(v=>[v,v+(v===info.version?' · версия проекта':'')]);
+  if (!available) versions.unshift(['','Выберите установленную версию']);
+  const fields=o.gpuProgress?
+    '<div class="actions"><span role="status">'+esc(o.gpuProgress)+'</span>'+button('Остановить','gpu-stop','pause','small danger')+'</div>':
+    `<div class="gpu-options">
+       ${selectField('scene','Начальная сцена',[['','Первая сцена сборки'],...info.scenes.map(path=>[path,path])],draft.scene||'')}
+       <div class="form-row">${selectField('version','Редактор Unity',versions,draft.version||(available?info.version:''))}
+       ${selectField('resolution','Разрешение окна',['1280x720','1920x1080','2560x1440'].map(v=>[v,v.replace('x',' × ')]),draft.resolution||'1920x1080')}</div>
+       <div class="form-row"><label class="field">Прогрев, кадров<input type="number" name="warmup" required min="30" max="1800" value="${esc(draft.warmup??90)}"></label>
+       <label class="field">Замеры за проход<input type="number" name="samples" required min="30" max="1200" value="${esc(draft.samples??180)}"></label></div>
+       ${checkField('capture','Сохранить кадр Metal для Xcode (.gputrace, macOS 14+)',!!draft.capture)}
+       <div class="actions">${button('Запустить профилирование','gpu-start','play','primary')}</div>
+     </div>`;
+  const metric=n=>Number.isFinite(n)?n.toLocaleString('ru-RU',{maximumFractionDigits:3}):'—';
+  const history=info.reports.map((r,i)=>`<details class="gpu-entry" data-report="${esc(r.id)}" ${i===0?'open':''}>
+    <summary>${esc([dateLabel(r.created),r.cardId,r.label,r.scene,r.complete?'Собрано':'Неполный профиль'].filter(Boolean).join(' · '))}</summary>
+    <p class="subtle">${esc([r.gpu,r.version,r.width+'×'+r.height,r.quality,r.threading,'Прогрев '+r.warmup].join(' · '))}</p>
+    ${(r.warnings||[]).map(w=>'<p class="banner">'+esc(w)+'</p>').join('')}
+    ${gpuComparison(info,r)}
+    <div class="gpu-table"><table><thead><tr><th>Показатель</th><th>Медиана</th><th>p95</th><th>Макс.</th><th>Замеры</th><th hidden data-delta="">Изменение</th></tr></thead>
+      <tbody>${Object.entries(r.metrics).map(([key,m])=>`<tr><th>${esc(m.label)}</th><td>${metric(m.p50)}</td><td>${metric(m.p95)}</td><td>${metric(m.max)}</td><td>${esc(m.valid)}/${esc(r.samples)}</td><td hidden data-delta="${esc(key)}"></td></tr>`).join('')}</tbody></table></div>
+    ${button(r.captured?'Показать CSV и кадр Metal в Finder':'Показать CSV в Finder','gpu-show','folder','small',{id:r.id})}</details>`).join('');
+  return `<section class="office-settings-pane gpu-pane">${header}
+    <p>Проект Unity ${esc(info.version)}. MinionHub соберёт временную копию и дважды запустит игру в окне. Первый проход измерит время GPU, CPU и память, второй — вызовы отрисовки в режиме Direct.</p>
+    <p class="subtle">Выбирайте сцену с инициализацией игры. Смена версии затронет только копию. Для запуска агент не нужен.</p>
+    ${fields}<h3>Последние измерения</h3>${history||'<p class="subtle">Здесь появятся замеры из настроек и карточек проекта.</p>'}</section>`;
+}
 function renderSettings(o) {
-  const sections={profile:renderOfficeProfile,agents:renderAgentSettings,files:renderOfficeMaterials,git:renderProjectGit,skills:renderOfficeSkills};
-  return `<div class="office-settings"><nav class="office-settings-nav" aria-label="Разделы настроек проекта">${settingsSections.map(([id,label])=>`<button type="button" ${attrs({action:'office-settings-section',id})} aria-pressed="${settingsSection===id}">${label}</button>`).join('')}</nav>
+  if (!o.gpuAvailable && settingsSection==='gpu') settingsSection='profile';
+  const sections={profile:renderOfficeProfile,agents:renderAgentSettings,files:renderOfficeMaterials,git:renderProjectGit,gpu:renderGpuSettings,skills:renderOfficeSkills};
+  return `<div class="office-settings"><nav class="office-settings-nav" aria-label="Разделы настроек проекта">${settingsSections.filter(([id])=>id!=='gpu'||o.gpuAvailable).map(([id,label])=>`<button type="button" ${attrs({action:'office-settings-section',id})} aria-pressed="${settingsSection===id}">${label}</button>`).join('')}</nav>
     ${sections[settingsSection](o)}</div>`;
 }
 function renderOfficeProfile(o) {
@@ -1170,6 +1255,22 @@ function renderDialog(force=false,background=false) {
   } else if(mode.type==='task') {
     if(!t) { closeDialog(); return; }
     text=taskDialog(o,t);
+  } else if(mode.type==='route') {
+    if (!t) {closeDialog();return;}
+    const status=mode.status;
+    mode.versionId=t.versions?.at(-1)?.id;
+    const review=status===internalReviewStage;
+    const active=['To Do','In Progress',internalReviewStage].includes(status);
+    const choices=o.agents.filter(a=>a.enabled!==false && (review ?
+      a.role==='reviewer' && a.id!==t.workerId && (t.tags||[]).every(tag=>a.tags.includes(tag)) :
+      TaskRequirements.canAssign(a) && TaskRequirements.assignedKinds(a).includes(t.contextTarget?'context':t.kind)));
+    const agents=active?[['',review?'Ревьюер по тегам':'Исполнитель карточки'],...choices.map(a=>[a.id,a.name])]:[];
+    text=formDialog('Переместить '+t.cardId,'route',
+      selectField('destination','Колонка',stages.map(s=>[s.id,s.label]),status)+
+      (status==='Done' ? `<p class="banner">${t.versions?.length?'Будет принята последняя сохранённая версия №'+t.versions.length+(t.gitBranch?' с записью изменений в ветку '+esc(t.gitBranch)+'.':'.'):'Нет сохранённой версии для приёмки.'}</p>` :
+        selectField('assignee','Кто продолжит работу',[...agents,['pause','Никто · оставить на паузе']],active?'':'pause'))+
+      '<p class="help">Текущий запуск остановится. История и сохранённые результаты останутся в карточке. Незавершённые файлы не входят в сдачу.</p>',
+      status==='Done' && !t.versions?.length?'':submitButton(status==='Done'?(t.gitBranch?'Принять и сохранить в Git':'Принять результат'):'Переместить'));
   } else if(mode.type==='image-revision') {
     const version=t?.versions.find(item=>item.id===mode.versionId);
     const file=version?.files.find(item=>item.id===mode.fileId);
@@ -1384,6 +1485,61 @@ function taskAcceptance(t) {
     </div>${button('В шаблоны','acceptance-add','plus','task-criteria-add')}</div>
   </fieldset>`;
 }
+function speedEntries(model,current) {
+  const spec=projectAccount().models?.find(m=>model?m.id===model:m.isDefault);
+  const tiers=(spec?.serviceTiers||[]).filter(t=>t.id!=='default').map(t=>[t.id,t.name]);
+  if(current && current!=='default' && !tiers.some(([id])=>id===current)) tiers.push([current,current+' · недоступно']);
+  return [['default','Standard'],...tiers];
+}
+function executionLabel(settings) {
+  if(!settings || settings.mode==='agent') return 'По профилю агента';
+  const p=settings.mode==='base'?state.base:settings;
+  return [settings.mode==='base'?'Base':'',p.model||'Модель Codex',p.effort==='adaptive'?'Адаптивный':p.effort||'Авто',
+    speedEntries(p.model,p.serviceTier).find(([id])=>id===p.serviceTier)?.[1]||'Standard'].filter(Boolean).join(' · ');
+}
+function executionFields(task) {
+  const saved=task?.execution||{mode:task?'agent':'base'};
+  const custom=saved.mode==='custom'?saved:state.base;
+  return `<fieldset class="create-task-parameters execution-fields">
+    <legend>Настройки Codex</legend>
+    <div class="form-row">
+      ${selectField('executionMode','Профиль',[['base','Base · как в Codex Desktop'],['agent','Из профиля каждого агента'],['custom','Настроить для карточки']],saved.mode)}
+      ${selectField('workspace','Рабочая среда',[['auto','Автоматически'],['project','Весь проект'],['isolated','Только выбранные пути']],saved.workspace||'auto')}
+    </div>
+    <p class="help" data-execution-info></p>
+    <div data-execution-custom class="stack" hidden>
+      ${selectField('executionModel','Модель',modelEntries(custom.model),custom.model)}
+      <div class="form-row">
+        ${selectField('executionEffort','Уровень размышления',effortEntries(custom.model,custom.effort),custom.effort)}
+        ${selectField('executionSpeed','Скорость',speedEntries(custom.model,custom.serviceTier),custom.serviceTier)}
+      </div>
+      <p class="help">Ускорение расходует больше лимита. Список зависит от модели и аккаунта.</p>
+    </div>
+    <p class="help" data-workspace-info hidden></p>
+    ${selectField('executionImages','Изображения в запросе',[['auto','Автоматически · большие наборы по запросу'],['all','Передавать все сразу']],saved.images||'auto')}
+    <p class="help">В автоматическом режиме прилагается до 8 изображений общим размером до 8 МБ. Остальные агент может открыть по пути. Оригиналы сохраняются.</p>
+  </fieldset>`;
+}
+function updateExecution(form) {
+  const e=form.elements, mode=e.executionMode.value;
+  const agent=selectedOffice()?.agents.find(a=>a.id===e.executorId.value);
+  $('[data-execution-custom]',form).hidden=mode!=='custom';
+  $('[data-execution-info]',form).textContent=mode==='agent'?
+    (agent?'Исполнитель · '+executionLabel(agent)+'. Ревьюер использует свой профиль.':'У каждого агента своя модель, глубина размышления и скорость.'):
+    (mode==='base'?executionLabel({mode})+'. ':'')+'Для исполнителя и ревьюера. Права остаются в профиле агента.';
+  const hint=$('[data-workspace-info]',form);
+  const kind=e.kind.value;
+  const fixed=kind==='context'||(kind==='fx' && e.gitBranch.value.trim());
+  e.workspace.disabled=!!fixed;
+  hint.hidden=!fixed && e.workspace.value==='auto';
+  hint.textContent=fixed?'Для этого задания среду определяет тип работы.':
+    kind==='code'?(e.workspace.value==='project'?'Код меняется в рабочей папке проекта.':'Укажите пути к файлам или папкам кода. Агент работает с их копиями.'):
+    (e.workspace.value==='project'?'Агент может читать проект через инструменты офиса.':'Доступны выбранные материалы и документы офиса.')+' Результат сохраняется отдельно.';
+}
+function updateExecutionModel(form,id) {
+  form.elements.executionEffort.innerHTML=choices('executionEffort',effortEntries(id,''),'');
+  form.elements.executionSpeed.innerHTML=choices('executionSpeed',speedEntries(id,''),'default');
+}
 function taskForm(o,t) {
   const source=taskBy(mode.sourceTaskId);
   const initialKind=t?.kind||'image';
@@ -1420,6 +1576,7 @@ function taskForm(o,t) {
   return formDialog(t?'Изменить карточку'+(t.cardId?' · '+t.cardId:''):'Новая задача','task',`
     ${textField('title','Название',t?.title||'',!source,source?'Заполнится по описанию':'Что нужно сделать?')}
     ${selectField('executorId','Исполнитель',executors,mode.originalExecutorId)}
+    ${executionFields(t)}
     <fieldset class="task-kind-options"><legend>Тип работы</legend><div class="task-kind-choices">${types.map(([kind,label])=>
       `<label class="task-kind-choice"><input type="radio" name="kind" value="${esc(kind)}" ${kind===selected?'checked':''}>
       <span class="tag" data-color="${tagColor(taskRoutingTag(kind))}">${esc(label)}</span></label>`).join('')}</div></fieldset>
@@ -1490,6 +1647,7 @@ function updateTaskForm(form) {
     if(!context) mode.previousKind=kind;
   }
   mode.currentKind=kind;
+  updateExecution(form);
   renderAcceptanceTemplates(form);
 }
 function syncSquare(fieldset) {
@@ -1814,7 +1972,7 @@ function resultSections(t) {
     ${gallery}${preview}${report}${resultList(others,'output',t.id)}
     ${projectFiles.filter(file=>!previewFiles.includes(file)).map(file=>button(file.name,'read-result','file','file',{id:file.id,task:t.id,kid:'project'})).join('')}
     ${!version && !live.length?'<p class="subtle">Результат появится после работы агента.</p>':''}
-    ${checks?.length?`<div class="result-check">${esc(checks[0].text)}</div>`:''}
+    ${checks?.length?`<div class="result-check">${esc(checks[0].text)}${checks[0].profileId?button('Показать отчёт GPU','gpu-show','folder','small',{id:checks[0].profileId}):''}</div>`:''}
     ${galleryNote || summaryNote?`<footer class="result-note"><strong>${galleryNote || version.request?'Что изменилось':'Итог работы'}</strong>
       ${galleryNote?`<p>${galleryNote}</p>`:''}${summaryNote?`<p>${renderInline(summaryNote)}</p>`:''}</footer>`:''}
     </section>`;
@@ -2099,7 +2257,7 @@ function commentBlock(comment,office,task,questions,clarification='',{replyId=co
   const preparing=kind==='human' && (state.activeModelRuns||[]).some(run=>run.taskId===task.id && run.messageId===comment.id);
   const read=kind==='human' && (preparing || comment.readAt || task.comments.some(response=>
     response.source==='discussion' && response.replyToId===comment.id && !response.failed));
-  const receipt=preparing?'ИИ готовит ответ':read?'Прочитано агентом':'Отправлено';
+  const receipt=preparing?'ИИ готовит ответ':comment.steeredTo?'Передано в текущий запуск':read?'Прочитано агентом':'Отправлено';
   return `<article class="entry" data-author="${kind}" ${attrs({message:comment.id})}><header>${messageAvatar(avatar,mark)}<b class="comment-author">${esc(comment.author)}</b><time>${esc(dateLabel(comment.time))}</time>
     ${kind==='human'?`<span class="chat-receipt${read?' is-read':''}" role="img" aria-label="${receipt}" title="${receipt}">${icon(read?'double-check':'check')}</span>`:''}
     ${canCopy||canReply?`<span class="chat-message-actions">${canCopy?iconButton('Скопировать сообщение','chat-copy','copy','icon-btn',{id:replyId}):''}
@@ -2358,7 +2516,8 @@ function taskDialog(o,t) {
     ${parameters.length?taskParameterSummary(parameters):''}
     ${checks.length?`<section class="task-info-panel"><h4>Критерии готовности</h4><ul>${checks.slice(0,2).map(criterion=>`<li>${renderInline(criterion)}</li>`).join('')}</ul>
     ${checks.length>2?button('Все критерии · '+checks.length,'assignment-tab','arrow','small',{id:'criteria'}):''}</section>`:''}
-    ${t.tags?.length?tagsView(t.tags):''}`;
+    ${t.tags?.length?tagsView(t.tags):''}
+    <p class="subtle">Codex · ${esc(executionLabel(t.execution))}</p>${button('Контекст агентов','task-tab','clock','small',{id:'activity'})}`;
   const acceptance=()=>criteria.length?`${parameters.length?taskParameterSummary(parameters):''}
     ${checks.length?`<section><h4>Проверить при приёмке</h4>
       <ul class="task-criteria">${checks.map(criterion=>`<li>${renderInline(criterion)}</li>`).join('')}</ul></section>`:''}`
@@ -2372,7 +2531,20 @@ function taskDialog(o,t) {
     </nav>
     ${mode.assignmentTab==='criteria'?acceptance():mode.assignmentTab==='attachments'?attachments():description()}
   </section>`;
+  const contextIds=new Set([t.assignedAgentId,t.workerId,t.reviewerId,...(t.modelRuns||[]).map(run=>run.agentId),
+    ...(t.advice||[]).map(item=>item.agentId),...(t.comments||[]).map(c=>c.agentId)]);
+  const busy=t.activeAgentId || t.adviceBusy || state.activeModelRuns?.some(r=>r.taskId===t.id);
+  const contexts=o.agents.filter(a=>contextIds.has(a.id)).map(agent=>{
+    const reset=t.contextResets?.[agent.id];
+    const fresh=reset && !(t.modelRuns||[]).some(run=>run.agentId===agent.id && run.startedAt>reset.time)
+      && !(t.advice||[]).some(item=>item.agentId===agent.id && item.time>reset.time);
+    return `<div class="session-row"><div>${esc(agent.name)}${fresh?'<div class="subtle">Контекст сброшен</div>':''}</div>
+      <button type="button" class="btn small danger" data-action="reset-context" data-id="${esc(agent.id)}"
+        aria-label="Сбросить контекст · ${esc(agent.name)}" ${busy?'disabled':''}>Сбросить контекст</button></div>`;
+  }).join('');
   const activity=()=>`<section class="task-activity"><h3 class="task-pane-title">Ход работы</h3>
+    <section class="session-list"><strong>${esc(executionLabel(t.execution))}</strong>
+      <div class="subtle">Диалоги агентов сохраняются после перезапуска.${busy?' Сброс доступен после остановки работы.':''}</div>${contexts}</section>
     ${team}${t.progress?`<p class="detail-text">${esc(t.progress)}</p>`:''}
     ${reviewIssue?`<div class="formatted-text">${renderMarkdown(reviewIssue.text)}</div>`:''}
     ${activityEntries.length?`<div class="task-activity-list">${activityEntries.map(entry=>activityEntry(entry)).join('')}</div>`:''}
@@ -2405,7 +2577,12 @@ function taskDialog(o,t) {
     </div></header>
     <div class="task-body"><div class="task-left">${taskTabs}<div class="task-brief" role="region" aria-label="Задача и результаты" tabindex="0">
       ${t.blocked?`<div class="banner"><span class="inline">${icon('warn')}${esc(t.blocked===true?'Нужно ваше решение':localizeBoardMessage(t.blocked))}</span></div>`:''}
-      ${controls?`<div class="actions task-actions">${controls}</div>`:''}
+      <div class="actions task-actions">
+        ${t.held && !busy && !t.needsDecision && !t.gitHandoff && ['To Do','In Progress',internalReviewStage].includes(t.status)?button('Продолжить работу','task-resume','play','small primary',{status:t.status}):''}
+        ${!t.held && (t.activeAgentId||t.runPhase||['To Do','In Progress',internalReviewStage].includes(t.status))?button('Остановить','task-pause','pause','small danger'):''}
+        ${button('Переместить…','task-route','arrow','small')}${controls}
+      </div>
+      ${t.reviewProgress?.count?`<p class="subtle">Последнее ревью · подтверждено ${t.reviewProgress.passed.length} из ${t.reviewProgress.count} критериев</p>`:''}
       ${approvals.length?`<section><h3 class="section-h">Разрешения на действия</h3>${approvals.map(req=>`<div class="surface panel"><strong class="subtle">Запрос агента</strong><p class="detail-text">${esc(typeof req.detail==='string'?req.detail:JSON.stringify(req.detail))}</p><div class="actions">${button('Разрешить','approval','check','small',{id:req.id,allow:'yes'})}${button('Отклонить','approval','close','small danger',{id:req.id,allow:'no'})}</div></div>`).join('')}</section>`:''}
       ${mode.taskTab==='activity'?activity():mode.taskTab==='assignment'?assignment():resultSections(t)}
     </div></div>${mode.adviceOpen?taskAdvice(o,t):taskDiscussion(o,t,discussion,activityEntries)}</div>`;
@@ -2419,7 +2596,7 @@ function effortEntries(model,current) {
   const found=projectAccount().models?.find(x=>model ? x.id===model : x.isDefault);
   const values=[...(found?.efforts||[])];
   if(current && !values.includes(current)) values.push(current);
-  return [['','По умолчанию в Codex'],...values.map(s=>[s,s])];
+  return [['','По умолчанию в Codex'],['adaptive','Авто · High, для вопросов Medium'],...values.filter(s=>s!=='adaptive').map(s=>[s,s])];
 }
 function skillForm(skill) {
   const offices=skill?state.offices.filter(o=>o.enabledSkillIds.includes(skill.id)):[];
@@ -2465,15 +2642,24 @@ function agentForm(o,a) {
         placeholder="За что отвечает этот агент и как он должен работать?">${esc(a?.instructions||'')}</textarea>`,{label:'Инструкции агента'})}
       <div class="actions">${button('Добавить из файла','agent-pick-instructions','file-plus','small')}<output class="subtle" data-agent-import aria-live="polite"></output></div>
     </section>
+    <fieldset class="form-grid"><legend>Лимиты на попытку</legend>
+      ${[['minutes','Время, мин',30,1440],['tokens','Новый ввод и генерация',350000,50000000],['total','Всего с кешем',5000000,1000000000]].map(([name,label,value,max])=>
+        `<label class="field">${label}<input type="number" name="cap-${name}" required min="1" max="${max}" value="${a?.runLimits?.[name]??value}"></label>`).join('')}
+      <p class="help">При достижении любого лимита карточка останавливается. Ожидание разрешения не расходует время.</p>
+    </fieldset>
+    <label class="check"><input type="checkbox" name="useRoleSkills" ${a?.useRoleSkills===false?'':'checked'}> Навыки роли по умолчанию</label>
+    <p class="help">${esc(a?.roleSkills?.join(' · ')||'Подбираются по роли и тегам агента.')}</p>
     ${multiField('skillIds','Навыки, доступные агенту',skills,a?.skillIds,'Включите нужные навыки во вкладке «Навыки» настроек проекта.')}
     <div class="form-row">${selectField('model','Модель',modelEntries(id),id)}${selectField('effort','Уровень размышления',effortEntries(id,a?.effort),a?.effort||'')}</div>
+    ${selectField('serviceTier','Скорость Codex',speedEntries(id,a?.serviceTier),a?.serviceTier||'default')}
+    <p class="help">Ускоренные режимы расходуют больше лимита. Карточка с собственными настройками имеет приоритет.</p>
     ${!projectAccount().models?.length?'<p class="help">После входа через ChatGPT здесь появятся доступные модели и их уровни размышления.</p>':''}
     ${multiField('tags','Теги агента',o.tags.map(t=>[t,t]),a?.tags,'Создайте теги в настройках офиса.')}
     <p class="help">При автоматическом назначении исполнитель берёт карточки с точно таким же набором тегов. Ревьюеру достаточно иметь все теги проверяемой карточки.</p>
     ${selectField('writable','Доступ агента',[['no','Только чтение'],['yes','Чтение и запись в проекте'],['full','Полный доступ к компьютеру']],a?.writable && a.fullAccess?'full':(a?.writable??true)?'yes':'no')}
     <p class="help">При полном доступе команды могут работать с файлами за пределами проекта, сетью, локальными сервисами и подключёнными устройствами с правами текущего пользователя.</p>
     ${selectField('approvalMode','Выполнение команд',[['ask','Запрашивать разрешение'],['auto','Автоматически в разрешённой среде']],a?.approvalMode||'ask','approval-mode-help')}
-    <p class="help" id="approval-mode-help">В автоматическом режиме агент запускает разрешённые команды и доступные тесты привязанного проекта Unity без подтверждения. Unity Editor выполняет тесты с правами текущего пользователя Windows.</p>
+    <p class="help" id="approval-mode-help">В автоматическом режиме разрешённые команды и тесты Unity в Windows выполняются без запроса. На macOS автоматический запуск Unity из карточки требует полного доступа к компьютеру. Редактор выполняет код проекта с правами пользователя.</p>
     ${state.computerUseAvailable ? `<section data-computer-section ${role==='admin'?'hidden':''}>
       ${checkField('computerUse','Разрешить управление компьютером (Computer Use)',a?.computerUse===true)}
       <div data-computer-permissions ${a?.computerUse?'':'hidden'}>
@@ -2519,7 +2705,9 @@ function agentProfileValues(form,session) {
     ...(role==='reviewer' && {autoRework:data.has('autoRework')}),
     ...(state.computerUseAvailable && {computerUse:data.has('computerUse')}),
     name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),maxParallelTasks:agentTaskLimit(form),
-    skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),
+    useRoleSkills:data.has('useRoleSkills'),
+    runLimits:Object.fromEntries(['minutes','tokens','total'].map(key=>[key,Number(str('cap-'+key))])),
+    skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),serviceTier:str('serviceTier'),
     writable:['yes','full'].includes(str('writable')),fullAccess:str('writable')==='full',
     approvalMode:str('approvalMode'),shared:data.has('shared'),
     enabled:data.has('enabled'),allowSubagents,subagentModel
@@ -2926,8 +3114,26 @@ async function doAction(node) {
   if(action==='office-settings-section' && settingsSections.some(([section])=>section===id)) {
     settingsSection=id;
     render();
+    if(id==='gpu') await loadGPU(o.id);
     if(id==='git') await loadProjectGit(o.id);
     if(id==='files' && o?.projectPath) await loadOfficeMaterials(o.id);
+    return;
+  }
+  if(action==='gpu-refresh') return loadGPU(o.id);
+  if(action==='gpu-show') return invoke('gpu.show',{...common,id});
+  if(action==='gpu-stop') return invoke('gpu.stop',common);
+  if(action==='gpu-start') {
+    const controls=$('.gpu-options',main);
+    for(const field of $$('input',controls)) if(!field.reportValidity()) return;
+    const value=key=>$('[name="'+key+'"]',controls).value;
+    if(!value('version')) throw new Error('Выберите редактор для временной копии.');
+    const scene=value('scene');
+    const args={version:value('version'),resolution:value('resolution'),warmup:Number(value('warmup')),
+      samples:Number(value('samples')),capture:$('[name="capture"]',controls).checked,...(scene && {scene})};
+    gpuChoices.set(o.id,args);
+    node.disabled=true;
+    try { await invoke('gpu.start',{...common,args}); }
+    finally { node.disabled=false; await loadGPU(o.id); await refresh(); }
     return;
   }
   if(action==='office-material-category') {
@@ -3090,6 +3296,7 @@ async function doAction(node) {
     view=action==='office'?'board':'settings';
     mainSignature='';
     render();
+    if(view==='settings' && settingsSection==='gpu') await loadGPU(id);
     if(view==='settings' && settingsSection==='git') await loadProjectGit(id);
     if(view==='settings' && settingsSection==='files' && project.projectPath) await loadOfficeMaterials(id);
     return;
@@ -3220,6 +3427,14 @@ async function doAction(node) {
       caption:'Удалить проект',operation:'delete-office',id:project.id});
     return;
   }
+  if(action==='reset-context' && mode?.type==='task') {
+    const agent=o.agents.find(a=>a.id===id);
+    if(!agent) return;
+    showDialog({type:'confirm',title:'Сбросить контекст агента «'+agent.name+'»?',
+      body:'Следующий запуск начнётся с нового диалога без прежней переписки и её сводки. Задание, файлы, комментарии и результаты останутся в карточке. Диалоги других агентов сохранятся.',
+      caption:'Сбросить контекст',operation:'reset-context',id:mode.id,agentId:id,back:{type:'task',id:mode.id,taskTab:'activity'}});
+    return;
+  }
   if(action==='task-delete') {
     const task=taskBy(id||mode?.id);
     if(!task) return;
@@ -3227,6 +3442,11 @@ async function doAction(node) {
       body:'Карточка «'+cardLabel(task)+'», её комментарии, вложения и результаты будут удалены. Текущая работа агентов по карточке остановится. Файлы проекта сохранятся.',
       caption:'Удалить карточку',operation:'delete-task',id:task.id,back:mode?.type==='task'?
         {type:'task',id:task.id}:null});
+    return;
+  }
+  if(action==='task-route') {
+    const task=taskBy(mode.id);
+    showDialog({type:'route',id:task.id,status:task.status,back:{type:'task',id:task.id}});
     return;
   }
   if(action==='return') {
@@ -3261,6 +3481,12 @@ async function doAction(node) {
         if(removeOffice && active.id===officeId) view='board';
         message((removeOffice?'Проект удалён.':'Карточка удалена.')+(result?.cleanupPending?' Очистка файлов продолжится при следующем запуске.':''));
       }
+      else if(active.operation==='reset-context') {
+        await invoke('task.resetContext',{...common,taskId:active.id,agentId:active.agentId});
+        await refresh();
+        showDialog(active.back);
+        message('Контекст сброшен. Следующий запуск начнётся с нового диалога.');
+      }
       else if(active.operation==='return') { await invoke('task.move',{...common,taskId:active.id,status:'Created'}); await refresh(); showDialog({type:'task',id:active.id}); }
     } else if(action==='assign-admin') {
       await invoke('task.assignAdmin',{...common,taskId:mode.id,agentId:id});
@@ -3275,6 +3501,17 @@ async function doAction(node) {
         $('[name="projectPath"]',dialog).value=picked.path;
         $('button[type="submit"]',dialog).disabled=false;
       }
+    }
+    else if(action==='task-resume') {
+      const task=taskBy(mode.id);
+      const previous=node.dataset.status===internalReviewStage?task.reviewerId:task.assignedAgentId||task.workerId;
+      await invoke('task.route',{...common,taskId:task.id,status:node.dataset.status,resume:true,agentId:previous});
+      await refresh();
+    }
+    else if(action==='task-pause') {
+      const task=taskBy(mode.id);
+      await invoke('task.route',{...common,taskId:task.id,status:task.status,pause:true});
+      await refresh();
     }
     else if(action==='task-worktree') { await invoke('task.openWorktree',{...common,taskId:id}); }
     else if(action==='git-refresh') { await loadProjectGit(common.officeId); }
@@ -3380,6 +3617,13 @@ async function submitForm(form) {
   enabledBefore.forEach(b=>{b.disabled=true;});
   try {
     let result;
+    if(type==='route') {
+      const who=str('assignee');
+      await invoke('task.route',{...common,taskId:task.id,status:str('destination'),versionId:mode.versionId,pause:who==='pause',agentId:who==='pause'?'':who});
+      await refresh();
+      showDialog({type:'task',id:task.id});
+      return;
+    }
     if(['git-switch','git-create','git-commit'].includes(type)) {
       await invoke(type.replace('-','.'),{...common,branch:str('branch'),message:str('message'),expectedBranch:projectGit.get(common.officeId).branch});
       officeMaterials.delete(common.officeId);
@@ -3447,7 +3691,9 @@ async function submitForm(form) {
         throw new Error('Исходная карточка больше недоступна.');
       }
       if(!context && data.has('gitCreate') && !str('gitBranch')) throw new Error('Введите имя новой ветки Git.');
-      const patch={title,gitBranch:context?'':str('gitBranch'),gitCreate:!context && data.has('gitCreate'),kind:context?'text':selected,assignedAgentId:str('executorId'),description,criteria:str('criteria'),tags,refs:str('refs').split(/\r?\n/).map(s=>s.trim()).filter(Boolean),relatedIds,contextTarget:context?mode.contextTarget:'',
+      const execution={mode:str('executionMode'),model:str('executionModel'),effort:str('executionEffort'),
+        serviceTier:str('executionSpeed'),workspace:str('workspace')||'auto',images:str('executionImages')};
+      const patch={title,execution,gitBranch:context?'':str('gitBranch'),gitCreate:!context && data.has('gitCreate'),kind:context?'text':selected,assignedAgentId:str('executorId'),description,criteria:str('criteria'),tags,refs:str('refs').split(/\r?\n/).map(s=>s.trim()).filter(Boolean),relatedIds,contextTarget:context?mode.contextTarget:'',
         parameters,suggestedCriteria:[],pickedFiles:mode.pickedFiles.map(file=>file.path)};
       if(mode.contextDisabled || (mode.sourceTaskId && !context)) patch.contextDisabled=true;
       if (context) patch.contextOriginalKind=mode.previousKind;
@@ -3761,6 +4007,9 @@ dialog.addEventListener('focusout',event=>{
   }
 });
 dialog.addEventListener('change',event=>{
+  if(mode?.type==='route' && event.target.name==='destination') {
+    mode.status=event.target.value; renderDialog(true); return;
+  }
   if(event.target.matches('.comparison-check') && mode?.historyCompare) {
     const selected=mode.historyCompare.selected;
     const key=event.target.dataset.compareKey;
@@ -3787,7 +4036,12 @@ dialog.addEventListener('change',event=>{
     }
     if(event.target.name==='kind') mode.kindChosen=true;
     updateTaskForm(event.target.form);
+  } else if(event.target.form?.dataset.form==='task' && ['executionMode','executionModel','workspace','gitBranch'].includes(event.target.name)) {
+    const form=event.target.form;
+    if(event.target.name==='executionModel') updateExecutionModel(form,event.target.value);
+    updateExecution(form);
   } else if(event.target.name==='model') {
+    event.target.form.elements.serviceTier.innerHTML=choices('serviceTier',speedEntries(event.target.value,''),'default');
     const sel=$('select[name="effort"]',dialog);
     sel.innerHTML=choices('effort',effortEntries(event.target.value,''),'');
   } else if(['role','tags'].includes(event.target.name) && $('[data-form="agent"]',dialog)) {
@@ -3940,7 +4194,7 @@ main.addEventListener('dragstart',event=>{
 });
 main.addEventListener('dragover',event=>{
   const lane=event.target.closest('.lane');
-  if(!dragTask||lane?.dataset.status!=='To Do') return;
+  if(!dragTask || !lane) return;
   event.preventDefault(); event.dataTransfer.dropEffect='move'; lane.classList.add('over');
 });
 main.addEventListener('dragleave',event=>{
@@ -3951,10 +4205,14 @@ function resetDrag() { dragTask=''; $$('.over,.dragging',main).forEach(e=>e.clas
 main.addEventListener('dragend',()=>{resetDrag();render();});
 main.addEventListener('drop',async event=>{
   const lane=event.target.closest('.lane');
-  if(!dragTask || lane?.dataset.status!=='To Do') return;
+  if(!dragTask || !lane) return;
   event.preventDefault();
   const id=dragTask; resetDrag();
-  if(taskBy(id)?.status!=='Created') return;
+  const task=taskBy(id);
+  if(!task || task.status===lane.dataset.status) return;
+  if(task.status!=='Created' || lane.dataset.status!=='To Do' || task.held) {
+    showDialog({type:'route',id,status:lane.dataset.status}); return;
+  }
   try { await invoke('task.move',{officeId,taskId:id,status:'To Do'}); await refresh(); }
   catch(err) {message(shortError(err),true);}
 });

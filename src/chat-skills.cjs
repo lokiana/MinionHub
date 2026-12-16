@@ -9,7 +9,7 @@ const {fetchMarkdown}=require('./public-images.cjs');
 const string={type:'string'};
 const readSkill={
   name:'office_read_skill',
-  description:'Read a skill assigned to your current office profile. Follow nextOffset for the full instructions.',
+  description:'Read one page of an active profile skill. Start at offset 0, then use each nextOffset once. Stop when nextOffset is null.',
   inputSchema:{type:'object',additionalProperties:false,required:['skillId'],properties:{
     skillId:string,offset:{type:'integer',minimum:0}
   }}
@@ -106,8 +106,9 @@ function chatSkills(options) {
       const skill=active().find(item=>item.id===args.skillId);
       if (!skill) throw new Error('Навык не активен в этом профиле.');
       const start=Number.isSafeInteger(args.offset) && args.offset>=0?args.offset:0;
-      return JSON.stringify({name:skill.name,instructions:skill.body.slice(start,start+24000),
-        nextOffset:start+24000<skill.body.length?start+24000:null});
+      const end=start+24000;
+      return JSON.stringify({name:skill.name,offset:start,nextOffset:end<skill.body.length?end:null,
+        instructions:skill.body.slice(start,end)});
     }
     if (!admin) throw new Error('Установка доступна только Админу.');
     admin.check(office);

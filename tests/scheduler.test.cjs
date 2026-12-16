@@ -10,6 +10,12 @@ const { resultVersions } = require('../src/results.cjs')
 const accepted = (summary = 'Готовый текст', files = []) => ({
   text: JSON.stringify({ outcome: 'complete', summary, files }), images: []
 })
+function passedReview(opts, summary='Проверено') {
+  const {criteriaByNumber}=JSON.parse(opts.prompt.split('\n\n').at(-1))
+  assert.ok(opts.outputSchema.required.includes('checks'))
+  const checks=criteriaByNumber.map((item,i)=>({number:i+1,status:'passed',evidence:'Проверен пункт '+item}))
+  return {text:JSON.stringify({outcome:'complete',summary,files:[],questions:[],checks}),images:[]}
+}
 const rejected = () => ({ text: JSON.stringify({ outcome: 'changes', summary: 'Исправьте результат', files: [] }) })
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmWQAAAAASUVORK5CYII='
 
@@ -198,7 +204,7 @@ test('the worker and reviewer receive filled task parameters and the selected ac
     assert.deepEqual(brief.requirements,{'Вид текста':'Бриф','Кто будет читать текст':'3D-художник'})
     assert.match(brief.acceptance,/Отдельно описать анимацию/)
     assert.doesNotMatch(brief.acceptance,/орфографию|Формат|объём/)
-    return accepted()
+    return opts.outputSchema.properties.checks ? passedReview(opts) : accepted()
   })
   const task=f.card({parameters:{genre:'Бриф',audience:'3D-художник',length:'1–2 страницы',format:' '},suggestedCriteria:['length'],criteria:'Отдельно описать анимацию.'})
   await f.scheduler.tick()
@@ -738,7 +744,7 @@ test('image revisions check the actual image even if a worker calls the revision
       assert.ok(opts.images.includes(path.join(opts.cwd, reference)))
     }
     assert.deepEqual(imageMaterials.deliverables, n===1 ? [] : [path.join('deliverables','avatar.png')])
-    if (isWorker) assert.deepEqual(opts.outputSchema.properties.outcome.enum, ['complete', 'needs_input'])
+    if (isWorker) assert.deepEqual(opts.outputSchema.properties.outcome.enum, ['complete', 'needs_input','blocked'])
     if (n === 1) {
       fs.writeFileSync(path.join(dir, 'avatar.png'), original)
       return accepted('Первое изображение', ['avatar.png'])
@@ -831,7 +837,7 @@ test('continuing an older image edits only the selected variant and appends a ve
       fs.writeFileSync(path.join(dir, 'chosen.png'), original)
       return accepted('Первая серия', ['first.png', 'chosen.png'])
     }
-    if (call === 2 || call === 4) return accepted('Принято')
+    if (call === 2 || call === 4) return passedReview(opts,'Принято')
     if (call === 3) {
       for (const name of ['first.png', 'chosen.png']) fs.writeFileSync(path.join(dir, name), latest)
       return accepted('Обновлённая серия', ['first.png', 'chosen.png'])
@@ -858,7 +864,7 @@ test('continuing an older image edits only the selected variant and appends a ve
     }
     assert.deepEqual(fs.readFileSync(output), updated)
     assert.ok(opts.images.some(file => file.includes('source-variant') && fs.readFileSync(file).equals(original)))
-    return accepted('Проверено')
+    return passedReview(opts)
   })
   const task = card({ kind: 'image', tags: ['Изображения'], parameters: { count: 2 } })
   await scheduler.tick()
@@ -898,8 +904,9 @@ test('an image delivery prefers the named final files to additional native rende
   assert.deepEqual(resultVersions(task).at(-1).files.map(file => file.name), ['portrait.png'])
 })
 
-test('two failed reworks require a user decision and stop autonomous claims', async t => {
-  const { card, office, scheduler, calls } = fixture(t, (_o, n) => n % 2 ? accepted() : rejected())
+test('two different failed reworks require a user decision and stop autonomous claims', async t => {
+  const { card, office, scheduler, calls } = fixture(t, (_o, n) => n % 2 ? accepted() :
+    {text:JSON.stringify({outcome:'changes',summary:'Замечание '+n,files:[],checks:[]})})
   const task = card()
   for (let i = 0; i < 8; i++) await scheduler.tick()
   assert.equal(calls.length, 6)
@@ -1116,7 +1123,7 @@ test('a reviewed supplement is appended once to the addressed card, with its exi
     assert.equal(payload.targetCard.criteria, 'Доступно с клавиатуры.')
     assert.equal(payload.targetCard.description, 'Сохранить исходное описание.')
     assert.ok(!opts.prompt.includes('UNRELATED-SECRET'))
-    assert.deepEqual(opts.dynamicTools.map(t=>t.name), ['office_find_cards','office_read_card'])
+    assert.deepEqual(opts.dynamicTools.map(t=>t.name), ['office_card_context','office_find_cards','office_read_card'])
     assert.equal(fs.readFileSync(path.join(opts.cwd, payload.materials.find(p => p.endsWith('bindings.txt'))), 'utf8'), 'F3')
     if (n === 1) {
       assert.ok(opts.outputSchema.required.includes('supplement'))
@@ -1273,7 +1280,7 @@ test('clarification and resumed review see the delivered PNG and can open earlie
       for (const name of names) fs.writeFileSync(path.join(opts.cwd,'deliverables',name),Buffer.concat([bytes,Buffer.from(name)]))
       return accepted(stage==='first'?'Исходники':'Стрелки и подсветка объединены',names)
     }
-    if (stage==='first review') return accepted()
+    if (stage==='first review') return opts.outputSchema.properties.checks ? passedReview(opts) : accepted()
     if (stage==='question') return {text:JSON.stringify({outcome:'needs_input',summary:'Какой вариант?',questions:[]})}
     assert.equal(ctx.resultHistory.count,2)
     assert.equal(ctx.resultHistory.recent[1].summary,'Стрелки и подсветка объединены')
@@ -1285,7 +1292,7 @@ test('clarification and resumed review see the delivered PNG and can open earlie
     assert.equal(list.files[1].variant,2)
     assert.match((await opts.onTool(tool,{version:1,variant:2})).text,/03.png$/)
     await assert.rejects(opts.onTool(tool,{version:2,fileId:list.files[1].fileId}),/отсутствует/)
-    return accepted()
+    return opts.outputSchema.properties.checks ? passedReview(opts) : accepted()
   },{readResultFile:async (file,name)=>{assert.ok(fs.readFileSync(file).subarray(0,bytes.length).equals(bytes));return {text:name}}})
   const task=f.card({kind:'image',tags:['Изображения'],parameters:{count:2}})
   await f.scheduler.tick()
@@ -2567,6 +2574,48 @@ test('only an enabled chat admin can change inspected current-office work',async
   assert.equal(foreign.comments.length,0)
 })
 
+test('direct text reaches the current card turn once, other recipients and late messages stay queued',async t=>{
+  const sent=[]
+  const ready=Promise.withResolvers(), finish=Promise.withResolvers()
+  const f=fixture(t,async opts=>{
+    opts.onSteerReady(async text=>{
+      if (text.endsWith('Поздно')) throw new Error('Turn ended')
+      sent.push(text)
+    })
+    opts.onParticipant({id:'worker',status:'running'})
+    opts.onEvent({type:'commentary',message:'Проверяю источник'})
+    opts.onEvent({type:'commandExecution',message:'Чтение'})
+    ready.resolve()
+    await finish.promise
+    return accepted()
+  })
+  const task=f.card()
+  const work=f.scheduler.tick()
+  await ready.promise
+  try {
+    const [worker]=f.office.agents
+    const send=text=>f.scheduler.sendComment(f.office,task,{text})
+    assert.equal(f.scheduler.activeModelRuns[0].liveUpdate.text,'Проверяю источник')
+    await send('Уточни число')
+    const message=task.comments.at(-1)
+    assert.equal(message.steeredTo,worker.id)
+    assert.ok(message.readAt)
+    assert.deepEqual(message.discussionPending,[])
+    await send('@Админ проверь очередь')
+    assert.deepEqual(task.comments.at(-1).discussionPending,[f.office.agents.find(a=>a.role==='admin').id])
+    await send('@'+worker.name+' Поздно')
+    assert.deepEqual(task.comments.at(-1).discussionPending,[worker.id])
+    assert.equal(task.comments.at(-1).readAt,undefined)
+    assert.equal(sent.length,1)
+    assert.match(sent[0],/Уточни число/)
+  } finally {
+    finish.resolve()
+    await work
+  }
+  assert.equal(task.status,'Review / Testing',task.blocked)
+  assert.equal(task.modelRuns[0].liveUpdate,undefined)
+})
+
 test('admin steers live work, restarts a stuck agent and preserves guidance on reassignment',async t=>{
   const ready=Promise.withResolvers()
   let sent
@@ -3045,3 +3094,227 @@ test('an interrupted 3D acceptance recovers its own commit after another change 
   assert.equal(card.humanDecision.gitCommit,commit)
   assert.equal(git('rev-list','--count','HEAD'),'3')
 })
+
+test('manual stop aborts in place, holds across recovery and the admin can dispatch a specific worker and reviewer',async t=>{
+  let started
+  const first=new Promise(resolve=>{started=resolve})
+  let history
+  const f=fixture(t,async (opts,n)=>{
+    if(n===1) return new Promise((resolve,reject)=>{
+      opts.signal.addEventListener('abort',()=>reject(opts.signal.reason),{once:true})
+      started()
+    })
+    if(n===3) history=JSON.parse(await opts.onTool('office_card_context',{}))
+    return accepted('Контекст сдачи '+n)
+  })
+  const task=f.card()
+  const chat=adminChat(f,task)
+  const run=f.scheduler.tick()
+  await first
+  await chat.read()
+  await chat.manage('pause')
+  await run
+  assert.equal(task.status,'In Progress')
+  assert.equal(task.held,true)
+  assert.ok(!task.activeAgentId)
+  const reopened=new Store(f.store.dataRoot,f.store.localRoot)
+  assert.ok(reopened.task(f.office.id,task.id).held)
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,1)
+  const worker=f.office.agents.find(a=>a.id===task.workerId)
+  const second=f.store.saveAgent(f.office.id,{...worker,id:undefined,name:'Второй редактор'})
+  await chat.read()
+  await chat.manage('move',{status:'In Progress',assignedAgentId:second.id})
+  await f.scheduler.tick()
+  assert.equal(task.workerId,second.id)
+  assert.equal(task.status,'Review / Testing',task.blocked)
+  assert.match(f.calls[1].prompt,/edit-copy/)
+  await f.scheduler.route(f.office,task,{status:'Created'})
+  const reviewer=f.office.agents.find(a=>a.role==='reviewer')
+  await chat.read()
+  await chat.manage('review',{reviewerId:reviewer.id,instruction:'Проверь актуальную сдачу'})
+  await f.scheduler.tick()
+  assert.equal(task.status,'Awaiting Approval',task.blocked)
+  assert.equal(task.reviewerId,reviewer.id)
+  assert.equal(history.cardId,task.cardId)
+  assert.ok(history.history.some(c=>c.text.includes('Контекст сдачи 2')))
+  assert.match(f.calls[2].prompt,/verify-acceptance/)
+})
+
+test('admin moves between all columns, Done accepts and commits the latest delivery exactly once',async t=>{
+  const f=fixture(t,opts=>{
+    fs.writeFileSync(path.join(opts.cwd,'change.cs'),'delivered')
+    return accepted('Готово',['change.cs'])
+  })
+  const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  git('init','-q','-b','feature')
+  git('config','user.name','Test')
+  git('config','user.email','test@example.invalid')
+  git('commit','--allow-empty','-qm','Initial')
+  const task=f.card({kind:'code',tags:['Код'],gitBranch:'feature'})
+  await assert.rejects(f.scheduler.route(f.office,task,{status:'Done'}),/верс/)
+  await f.scheduler.tick()
+  const versionId=resultVersions(task).at(-1).id
+  const chat=adminChat(f,task,'Перенеси '+task.cardId+' в «Готово»')
+  for (const status of ['Clarification','To Do','Review / Testing','In Progress','Awaiting Approval','Created']) {
+    await chat.read()
+    await chat.manage('move',{status,hold:true})
+    assert.equal(task.status,status)
+    await f.scheduler.tick()
+    assert.equal(f.calls.length,1)
+  }
+  const other=adminChat(f,task,'Перенеси '+task.cardId+'1 в Готово')
+  await other.read()
+  await assert.rejects(other.manage('move',{status:'Done'}),/прямая команда/)
+  await assert.rejects(f.scheduler.route(f.office,task,{status:'Done',versionId:'stale'}),/верс/)
+  await assert.rejects(f.scheduler.route(f.office,task,{status:'Done',versionId,pause:true}),/приёмки/)
+  await chat.read()
+  const done=await chat.manage('move',{status:'Done'})
+  assert.equal(done.status,'Done')
+  assert.equal(done.gitCommit,git('rev-parse','HEAD'))
+  assert.equal(git('show','HEAD:change.cs'),'delivered')
+  await f.scheduler.route(f.office,task,{status:'Done',versionId})
+  assert.equal(git('rev-list','--count','HEAD'),'2')
+  await f.scheduler.route(f.office,task,{status:'Created'})
+  assert.equal(task.status,'Created')
+  f.scheduler.publishResult=async()=>{throw new Error('Git unavailable')}
+  await assert.rejects(f.scheduler.route(f.office,task,{status:'Done',versionId}),/Git unavailable/)
+  assert.equal(task.status,'Awaiting Approval')
+  assert.match(task.blocked,/Git unavailable/)
+})
+
+test('an exhausted budget still stops late completion and redispatch',async t=>{
+  const f=fixture(t,opts=>{
+    opts.onUsage({total:{totalTokens:5000000,inputTokens:5000000,cachedInputTokens:5000000}})
+    return accepted()
+  })
+  const task=f.card()
+  await f.scheduler.tick()
+  assert.ok(task.held,task.blocked)
+  assert.equal(resultVersions(task).length,0)
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,1)
+})
+
+test('a paused card resumes once, recovers from failed tools and reaches review',async t=>{
+  const f=fixture(t,async opts=>{
+    for (let i=0;i<3;i++) {
+      assert.match(opts.onFailure('office_unity_check','Metal unavailable'),/другой/)
+      assert.match(opts.onFailure('команда','permission denied: private-data'),/границы доступа/)
+    }
+    assert.ok(!opts.signal.aborted)
+    return accepted()
+  })
+  const task=f.card()
+  task.status='In Progress'
+  task.held=true
+  task.blocked='Одинаковая ошибка дважды (office_read_project).'
+  const resume=()=>f.scheduler.route(f.office,task,{status:task.status,resume:true,agentId:f.office.agents[0].id})
+  await resume()
+  await assert.rejects(resume(),/уже продолжена/)
+  await f.scheduler.tick()
+  assert.equal(task.status,'Review / Testing',task.blocked)
+  assert.equal(resultVersions(task).length,1)
+  assert.deepEqual(task.modelRuns.at(-1).toolIssues.map(row=>row.count),[3,3])
+  assert.doesNotMatch(JSON.stringify(task.modelRuns),/private-data/)
+})
+
+test('a restricted consultant failing to read two different project files cannot interrupt its caller',async t=>{
+  const f=fixture(t,async opts=>{
+    if (!opts.outputSchema) {
+      assert.match(opts.prompt,/materialFolders/)
+      for (const file of ['ProjectSettings/ProjectVersion.txt','Assets/Scene.unity']) {
+        assert.throws(()=>opts.onTool('office_read_project',{path:file}),error=>{
+          assert.equal(error.code,'PROJECT_SCOPE')
+          assert.match(opts.onFailure('office_read_project',error.message,error.code),/officeContext/)
+          return true
+        })
+      }
+      const doc=JSON.parse(await opts.onTool('office_read_project',{path:'Инструкции/brief.md'}))
+      return {text:doc.text}
+    }
+    const answer=await opts.onTool('ask_office_agent',{agent_id:peer.id,question:'Что доступно?'})
+    assert.equal(answer,'Доступная инструкция')
+    assert.equal(opts.signal.aborted,false)
+    return accepted()
+  })
+  const [worker,peer]=f.office.agents
+  worker.shared=true
+  fs.mkdirSync(path.join(f.project,'Инструкции'),{recursive:true})
+  fs.writeFileSync(path.join(f.project,'Инструкции/brief.md'),'Доступная инструкция')
+  const task=f.card()
+  await f.scheduler.tick()
+  assert.equal(task.status,'Review / Testing',task.blocked)
+  assert.equal(task.modelRuns.find(r=>r.agentId===peer.id).toolIssues[0].count,2)
+  assert.equal(task.modelRuns.find(r=>r.agentId===worker.id).toolIssues,undefined)
+  assert.ok(!task.held)
+})
+
+test('the second identical failed criterion stops automatic rework even if the worker changed the delivery',async t=>{
+  const f=fixture(t,(_,n)=>n%2?accepted('Версия '+n):{text:JSON.stringify({outcome:'changes',summary:'Нужна правка '+n,
+    checks:[{number:1,status:'failed',evidence:'Нет подписи'}],files:[]})})
+  const task=f.card({criteria:'Добавить подпись'})
+  for(let i=0;i<6;i++) await f.scheduler.tick()
+  assert.equal(f.calls.length,4,task.blocked)
+  assert.equal(task.held,true)
+  assert.match(task.blocked,/без роста/)
+  assert.equal(resultVersions(task).length,2)
+})
+
+test('blocked and incomplete reviews leave the delivery available without assigning rework',async t=>{
+  for (const report of [
+    {outcome:'blocked',checks:[],summary:'Не получены данные счётчика GPU'},
+    {outcome:'complete',summary:'Все готово'},
+    {outcome:'changes',summary:'Доступ',checks:[{number:1,status:'blocked',evidence:'Нужен доступ к Metal'}]}
+  ]) {
+    const f=fixture(t,(_,n)=>n===1?accepted():{text:JSON.stringify({...report,files:[]})})
+    const task=f.card({criteria:'Проверить GPU'})
+    for (let i=0;i<4;i++) await f.scheduler.tick()
+    assert.equal(f.calls.length,2)
+    assert.equal(resultVersions(task).length,1)
+    assert.ok(task.held)
+    assert.ok(!task.reworkPending)
+  }
+})
+
+for (const scoped of [false,true]) test('macOS Unity uses only selected paths and keeps a blocked draft in the card worktree ('+(scoped?'selected':'auto')+')',
+  {skip:process.platform!=='darwin'},async t=>{
+    const marker='ProjectSettings/ProjectVersion.txt', scene='Assets/Main.unity'
+    const old='m_EditorVersion: 6000.3.23f1', next='m_EditorVersion: 6000.3.30f1'
+    let observation
+    const f=fixture(t,async opts=>{
+      fs.writeFileSync(path.join(opts.cwd,marker),next)
+      const status=JSON.parse(await opts.onTool('office_git',{operation:'status'}))
+      const diff=await opts.onTool('office_git',{operation:'diff'})
+      observation={status,diff,scene:fs.existsSync(path.join(opts.cwd,scene)),
+        paths:JSON.parse(opts.prompt.split('\n\n').at(-1)).scopedPaths,fullAccess:opts.fullAccess}
+      return {text:JSON.stringify({outcome:'blocked',summary:'Ожидаю проверку',files:[]}),images:[]}
+    })
+    const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+    git('init','-qb','main')
+    git('config','user.name','Test')
+    git('config','user.email','test@example.invalid')
+    for (const [file,text] of [[marker,old],[scene,'scene']]) {
+      fs.mkdirSync(path.dirname(path.join(f.project,file)),{recursive:true})
+      fs.writeFileSync(path.join(f.project,file),text)
+    }
+    git('add','.')
+    git('commit','-qm','Initial')
+    const task=f.card({kind:'code',tags:['Код'],gitBranch:'main',refs:scoped?[marker]:[],
+      description:'Поменять '+marker+'. Проверить '+scene+' и Review/RunLocal.py.'})
+    await f.scheduler.tick()
+    assert.ok(observation,task.blocked)
+    assert.equal(observation.scene,!scoped)
+    assert.ok(!observation.fullAccess)
+    assert.deepEqual(observation.paths,scoped?[marker]:[])
+    assert.equal((scoped?observation.status.pendingWorkspace:observation.status.changes)[0].file,marker)
+    assert.ok(observation.diff.includes(marker))
+    assert.ok(task.held,task.blocked)
+    const draft=JSON.parse(fs.readFileSync(path.join(f.store.workDir(f.office.id,task.id),'git-draft.json')))
+    assert.deepEqual(draft.files.map(f=>f.file),[marker])
+    assert.equal(fs.readFileSync(path.join(draft.project,marker),'utf8'),next)
+    assert.equal(fs.readFileSync(path.join(f.project,marker),'utf8'),old)
+    assert.equal(git('status','--porcelain'),'')
+    await f.scheduler.tick()
+    assert.equal(f.calls.length,1)
+  })

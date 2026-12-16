@@ -15,10 +15,17 @@ const unityTestTool = {
 };
 function editorVersion(project) {
   if (!project || !path.isAbsolute(project)) return '';
+  try {
+    if (!fs.statSync(path.join(project, 'Assets')).isDirectory()) return '';
+  } catch { return ''; }
+  return readVersionMarker(project);
+}
+function readVersionMarker(project) {
+  if (!project || !path.isAbsolute(project)) return '';
   const file = path.join(project, 'ProjectSettings', 'ProjectVersion.txt');
   try {
     const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size > 8192 || !fs.statSync(path.join(project, 'Assets')).isDirectory()) return '';
+    if (!stat.isFile() || stat.size > 8192) return '';
     if (path.relative(path.join(fs.realpathSync.native(project), 'ProjectSettings', 'ProjectVersion.txt'), fs.realpathSync.native(file))) return '';
     return /^\s*m_EditorVersion:[ \t]*(\d{1,4}\.\d{1,3}\.\d{1,4}[abfp]\d{1,4}(?:c\d{1,3})?)[ \t]*\r?$/m.exec(fs.readFileSync(file, 'utf8'))?.[1] || '';
   } catch { return ''; }
@@ -217,4 +224,4 @@ async function waitForSignal(work, signal, canLeave = () => true) {
   finally { listener[Symbol.dispose](); }
 }
 
-module.exports = { editorVersion, isUnityProject, unityTestTool, runUnityTests };
+module.exports = { editorVersion, readVersionMarker, isUnityProject, unityTestTool, runUnityTests, validateScope, readReport, editorStamp, waitForSignal };

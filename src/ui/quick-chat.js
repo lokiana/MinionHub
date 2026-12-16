@@ -132,7 +132,9 @@ function renderQuickChatConversation(chat, side=false, floating=false) {
   const admin=availableAgents.find(agent=>agent.role==='admin');
   const recipient=availableAgents.find(agent=>agent.id===chat.defaultAgentId);
   const selectedModel=availableModels.find(model=>model.id===chat.model);
-  const effectiveModel=selectedModel||availableModels.find(model=>model.isDefault);
+  const profile=recipient||state.base;
+  const effectiveModel=selectedModel||availableModels.find(m=>m.id===profile?.model)||availableModels.find(model=>model.isDefault);
+  const effectiveEffort=[chat.effort,profile?.effort==='adaptive'?'medium':profile?.effort].find(e=>effectiveModel?.efforts?.includes(e))||effectiveModel?.defaultEffort;
   const effortLabels={minimal:'Минимальное',low:'Лёгкое',medium:'Среднее',high:'Высокое',xhigh:'Очень высокое'};
   return `<section class="quick-chat-conversation" aria-label="${side?'Боковой чат':'Диалог'}">
     <header>
@@ -196,12 +198,12 @@ function renderQuickChatConversation(chat, side=false, floating=false) {
         </label>`:''}
         <details class="quick-chat-agents quick-chat-model">
           <summary title="Модель и глубина рассуждения">${esc(selectedModel?.name||selectedModel?.id||effectiveModel?.name||'Авто')}
-            ${effectiveModel && effortLabels[chat.effort||effectiveModel.defaultEffort]?`<span class="subtle">${effortLabels[chat.effort||effectiveModel.defaultEffort]}</span>`:''}
+            ${effectiveModel && effectiveEffort?`<span class="subtle">${esc(effortLabels[effectiveEffort]||effectiveEffort)}</span>`:''}
           </summary>
           <div class="quick-chat-agents-menu quick-chat-model-menu">
             <span class="subtle">Модель</span>
             <div class="quick-chat-model-list">
-              ${[{id:'',name:'По умолчанию'},...availableModels].map(model=>`<button type="button"
+              ${[{id:'',name:recipient?'Профиль агента':'Base'},...availableModels].map(model=>`<button type="button"
                 data-action="quick-chat-model" data-id="${chat.id}" data-value="${esc(model.id)}"
                 aria-pressed="${(chat.model||'')===model.id}" ${chat.pending?'disabled':''}>
                 ${esc(model.name||model.id)}${(chat.model||'')===model.id?'<span aria-hidden="true">✓</span>':''}</button>`).join('')}
@@ -210,7 +212,7 @@ function renderQuickChatConversation(chat, side=false, floating=false) {
               <span class="subtle">Глубина рассуждения</span>
               <div class="quick-chat-effort-options">
                 ${effectiveModel.efforts.map(effort=>`<button type="button" data-action="quick-chat-effort"
-                  data-id="${chat.id}" data-value="${esc(effort)}" aria-pressed="${(chat.effort||effectiveModel.defaultEffort)===effort}"
+                  data-id="${chat.id}" data-value="${esc(effort)}" aria-pressed="${effectiveEffort===effort}"
                   ${chat.pending?'disabled':''}>${esc(effortLabels[effort]||effort)}</button>`).join('')}
               </div>
             </div>`:''}

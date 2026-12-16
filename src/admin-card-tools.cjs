@@ -18,12 +18,13 @@ const readTool={
     gitOperation:{type:'string',enum:['status','diff','staged','history']}
   }}
 };
-const actions=['steer','revise','restart','review','escalate','answer','retry_git','accept'];
+const {stages}=require('./card-control.cjs');
+const actions=['move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
 const manageTool={
   name:'office_manage_card',
-  description:'Apply one requested intervention immediately after reading the card overview. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. For revise/restart only, optionally replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
+  description:'Apply one requested intervention immediately after reading the card overview. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. For revise/restart only, optionally replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
   inputSchema:{type:'object',additionalProperties:false,required:['cardId','operation'],properties:{
-    cardId:string,operation:{type:'string',enum:actions},instruction:{type:'string',description:'Specific guidance or answer, required except for retry_git and accept.'},
+    cardId:string,operation:{type:'string',enum:actions},status:{type:'string',enum:stages},hold:{type:'boolean'},instruction:{type:'string',description:'Specific guidance or answer, optional for move, pause, retry_git and accept.'},
     questionId:string,assignedAgentId:string,reviewerId:string,title:string,description:string,criteria:{type:'array',items:string}
   }}
 };
@@ -67,7 +68,10 @@ function acceptanceRequest(latest,agent,cardId) {
   const request=command.match(/^(?:прими(?:те)?|принимаю|accept|approve) (?:(?:результат карточки|результат|карточку|задачу|card) )?(.+)$/u);
   const target=cardId.toLowerCase();
   if (request?.[1]===target || request?.[1]===target+' и обнови ветку') return {updateOpenBranch:true};
-  throw new Error('Для приёмки нужна прямая команда «Прими '+cardId+'» или «Прими '+cardId+' и обнови ветку» в последнем сообщении.');
+  const move=command.replace(/[«»"“”]/g,'').match(/^(?:перенеси(?:те)?|перемести(?:те)?|переведи(?:те)?|поставь(?:те)?|отправь(?:те)?|move) (?:карточку |задачу |card )?(.+?) (?:в |to )(?:колонку |столбец )?(?:готово|done)$/u);
+  const from=move?.[1].replace(/ из (?:черновиков|очереди|ревью|проверки|уточнения|работы|created|to do|in progress|review \/ testing|awaiting approval|clarification)$/u,'');
+  if (move?.[1]===target || from===target) return {updateOpenBranch:true};
+  throw new Error('Для приёмки нужна прямая команда «Прими '+cardId+'» или «Перенеси '+cardId+' в Готово» в последнем сообщении.');
 }
 
 function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
@@ -85,7 +89,7 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
     const {blocked,needsDecision,gitHandoff,activeAgentId,assignedAgentId,workerId,reviewerId}=task;
     const job=scheduler.running.get(office.id+'/'+task.id);
     const activeAgent=job?.activeRun?.name;
-    return {blocked,needsDecision,gitHandoff,assignedAgentId,workerId,reviewerId,progress:task.progress,
+    return {held:!!task.held,reviewProgress:task.reviewProgress,blocked,needsDecision,gitHandoff,assignedAgentId,workerId,reviewerId,progress:task.progress,
       activePhase:job?.phase || job?.activeRun?.phase,activeAgentId:job?.activeRun?.agentId,activeAgent,
       reservedAgentId:activeAgent ? undefined : activeAgentId};
   }
@@ -136,8 +140,30 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
     const {operation}=args;
     if (!latest?.trim() || !actions.includes(operation)) throw new Error('Нужно поручение пользователя в чате офиса.');
     if (viewed.get(task)!==snapshot(task,job)) throw new Error('Сначала прочитайте актуальную карточку через office_read_card.');
-    if (scheduler.accepting.has(task) || ProjectGit.busy(bound) || task.pendingFeedback || job?.controller.signal.aborted) {
+    if (scheduler.accepting.has(task) || ProjectGit.busy(bound) || (task.pendingFeedback && !['pause','move'].includes(operation)) || job?.controller.signal.aborted) {
       throw new Error('Уже выполняется сохранение или изменение этой карточки.');
+    }
+    if (['move','pause','accept'].includes(operation)) {
+      const pause=operation==='pause';
+      const status=pause?task.status:operation==='accept'?'Done':args.status;
+      if (!stages.includes(status)) throw new Error('Укажите колонку назначения.');
+      if (status==='Done' && !pause) {
+        acceptanceRequest(latest,agent,task.cardId);
+        if (args.hold) throw new Error('Перенос в «Готово» требует приёмки.');
+      }
+      if (args.title!==undefined || args.description!==undefined || args.criteria!==undefined ||
+          (args.reviewerId && status!==REVIEW) || (args.assignedAgentId && !['To Do','In Progress'].includes(status)))
+        throw new Error('Недопустимые параметры перемещения.');
+      const versionId=resultVersions(task).at(-1)?.id;
+      viewed.delete(task);
+      await scheduler.route(office,task,{status,pause:pause || args.hold===true,
+        agentId:args.reviewerId || args.assignedAgentId,versionId,author:agent.name});
+      check(office);
+      if (status!=='Done') store.updateTaskMessages(task,()=>store.addInstruction(task,
+        args.instruction?.trim() || (task.held?'Агенты остановлены. ':'Назначена работа. ')+status,{agent,operation}));
+      scheduler.onChange();
+      return JSON.stringify({operation,cardId:task.cardId,status:task.status,held:!!task.held,assignedAgentId:task.assignedAgentId,
+        reviewerId:task.requestedReviewerId,gitCommit:task.humanDecision?.gitCommit,paused:office.paused});
     }
     const revision=['revise','restart'].includes(operation);
     if ((!revision && ['assignedAgentId','title','description','criteria'].some(key=>args[key]!==undefined)) ||
@@ -179,32 +205,17 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
         delete task.projectLock;
       });
     } else if (operation==='review') {
-      if (job || task.activeAgentId || !version || task.gitHandoff || task.clarificationCheck ||
-          !(task.status===REVIEW || task.status===AWAITING_APPROVAL || task.reworkPending)) {
-        throw new Error('Нет доступного для повторной проверки результата.');
-      }
+      if (!version) throw new Error('Нет доступного для повторной проверки результата.');
       const reviewer=office.agents.find(a=>a.id===args.reviewerId);
       if (args.reviewerId && (reviewer?.role!=='reviewer' || reviewer.enabled===false || reviewer.id===task.workerId ||
           !task.tags.every(tag=>reviewer.tags.includes(tag)))) throw new Error('Выберите отдельного ревьюера со всеми тегами карточки.');
-      store.updateTaskMessages(task,()=>{
-        store.addInstruction(task,instruction,directive);
-        task.status=REVIEW;
-        task.blocked='';
-        task.progress='Ожидает повторной проверки';
-        task.requestedReviewerId=args.reviewerId || undefined;
-        delete task.needsDecision;
-        delete task.reworkPending;
-        delete task.revisionRequest;
-      });
+      await scheduler.route(office,task,{status:REVIEW,agentId:args.reviewerId,author:agent.name});
+      check(office);
+      note(instruction);
     } else if (operation==='retry_git') {
       await scheduler.retryGitHandoff(office,task);
       if (task.gitHandoff || task.status!==AWAITING_APPROVAL) throw new Error(task.blocked || 'Git не подтвердил сохранение.');
       note('Повторил сохранение проверенного результата в Git.');
-    } else if (operation==='accept') {
-      const options=acceptanceRequest(latest,agent,task.cardId);
-      store.currentResult(task,version?.id,[AWAITING_APPROVAL]);
-      await scheduler.acceptResult(office,task,version.id,options);
-      note('Принял результат по прямому поручению пользователя.');
     }
     scheduler.onChange();
     return JSON.stringify({operation,cardId:task.cardId,status:task.status,blocked:task.blocked,paused:office.paused,

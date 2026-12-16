@@ -17,6 +17,8 @@ const { Scheduler } = require('./scheduler.cjs');
 const { createComputerUse } = require('./computer-use.cjs');
 const macDesktop = process.platform === 'darwin' ? require('./computer-mac.cjs') : null;
 const { CodexBridge } = require('./codex.cjs');
+const { privateHome, desktopHome } = require('./codex-home.cjs');
+const { base,resolveExecution } = require('./execution.cjs');
 const { renderLocalImage, downloadLocalImage } = require('./render-local-image.cjs');
 const { extractVideoFrames } = require('./video-frames.cjs');
 const { ChatAccounts, primaryId } = require('./chat-accounts.cjs');
@@ -28,6 +30,10 @@ const { adminChatSchema, createChatCards, editChatDrafts } = require('./admin-ch
 protocol.registerSchemesAsPrivileged([{ scheme: 'minion-media', privileges: { standard: true, secure: true } }]);
 
 const isMac = process.platform === 'darwin';
+const {GpuProjects,profileInfo,reportFolder}=require('./gpu-project.cjs');
+const {reportRoot}=require('./gpu-report.cjs');
+const {editorVersion}=require('./unity.cjs');
+const gpuProjects=new GpuProjects(changed);
 const portableRoot = app.isPackaged ? (isMac ? path.resolve(process.resourcesPath, '../..') : path.dirname(process.execPath)) : path.resolve(__dirname, '..');
 const appData = isMac ? app.getPath('appData') : process.env.LOCALAPPDATA || path.join(app.getPath('appData'), '..', 'Local');
 const localRoot = process.env.MINION_HUB_LOCAL || path.join(appData, 'MinionHub');
@@ -38,15 +44,10 @@ const projectWindows = new Map();
 const icon = path.join(__dirname, 'office.png');
 const checkComputer = isMac && process.argv.includes('--check-computer-access');
 const rendererProfile = checkComputer ? fs.mkdtempSync(path.join(os.tmpdir(),'minionhub-screen-check-')) : path.resolve(localRoot, 'desktop');
-const ownCodexHome = path.resolve(localRoot, 'codex');
-const ownAccountMarker = path.join(localRoot, 'separate-account');
 const referenceLibrary = createReferenceLibrary({ root: path.join(localRoot, 'reference-boards'),
   legacySettings: path.join(app.getPath('appData'), 'RefDi', 'settings.json'),
   legacyDefault: path.join(app.getPath('documents'), 'RefDi Projects'),
   onChange: (...args) => { for (const workspace of projectWindows.values()) workspace.editor.publish(...args); } });
-function usingSharedAccount() {
-  return !process.env.MINION_HUB_CODEX_HOME && !fs.existsSync(ownAccountMarker);
-}
 fs.mkdirSync(rendererProfile, { recursive: true });
 app.setName('Minion hub');
 app.setPath('userData', rendererProfile);
@@ -106,7 +107,7 @@ const quickChatRuns = new Map();
 function restartWhenIdle() {
   clearTimeout(restartTimer);
   if (quitting) return;
-  if (scheduler.running.size || scheduler.accepting.size || scheduler.deleting.size || quickChatRuns.size) {
+  if (gpuProjects.jobs.size || scheduler.running.size || scheduler.accepting.size || scheduler.deleting.size || quickChatRuns.size) {
     restartTimer = setTimeout(restartWhenIdle, 1000);
     return;
   }
@@ -154,15 +155,18 @@ function addSpellingMenu(window) {
   });
 }
 function snapshot() {
-  return { computerUseAvailable: !!macDesktop, version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, accounts: accounts.snapshot(), approvals: scheduler.approvals,
+  return { base, computerUseAvailable: !!macDesktop, version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, accounts: accounts.snapshot(), approvals: scheduler.approvals,
     participants: scheduler.participants, activeModelRuns: scheduler.activeModelRuns, skills: store.state.skills,
-    offices: store.state.offices.map(office => ({ ...office, agentCapacity:Object.fromEntries(scheduler.agentCapacity(office)), projectPath: store.project(office.id), accountReady: !!accounts.forOffice(office),
+    offices: store.state.offices.map(office => ({ ...office,
+      gpuAvailable:isMac && !!editorVersion(store.project(office.id)),gpuProgress:gpuProjects.jobs.get(office.id)?.progress,
+      agents:office.agents.map(agent=>({...agent,roleSkills:require('./role-skills.cjs').roleSkills(agent).map(s=>s.name)})),
+      agentCapacity:Object.fromEntries(scheduler.agentCapacity(office)), projectPath: store.project(office.id), accountReady: !!accounts.forOffice(office),
       removableTags: office.tags.filter(tag => !isProtectedTag(tag)),
       followUpBatches: store.followUpSummary(office),
       tasks: office.tasks.map(task => ({ ...task, runPhase:scheduler.running.get(office.id+'/'+task.id)?.phase, adviceBusy:quickChatRuns.has(office.id+'/'+task.id+'/advice'), versions: resultVersions(task) })) })) };
 }
 function officeBusy(id) {
-  return store.office(id).tasks.some(t=>scheduler.accepting.has(t)) || [...scheduler.running.values()].some(job => job.office.id === id) ||
+  return gpuProjects.jobs.has(id) || store.office(id).tasks.some(t=>scheduler.accepting.has(t)) || [...scheduler.running.values()].some(job => job.office.id === id) ||
     [...quickChatRuns.values()].some(run => run.officeId === id);
 }
 function chatUsingProject(project,except) {
@@ -231,14 +235,12 @@ async function pickAvatar(win, title) {
 }
 function createCodexBridge(id, onRateLimits) {
   const primary = id === primaryId;
-  const legacyHome = process.env.MINION_HUB_CODEX_HOME || (usingSharedAccount()
-    ? process.env.CODEX_HOME || path.join(app.getPath('home'), '.codex') : ownCodexHome);
-  const home = path.resolve(primary ? legacyHome : path.join(localRoot, 'chat-accounts', id));
+  const home = primary ? privateHome(undefined,localRoot) : path.resolve(localRoot, 'chat-accounts', id);
   fs.mkdirSync(home,{recursive:true, mode:0o700});
   const executable = process.platform === 'win32' ? 'codex.exe' : 'codex';
   const bundled = path.join(process.resourcesPath,'codex','bin',executable);
   return new CodexBridge({binary:fs.existsSync(bundled)?bundled:executable,home,renderImage:renderLocalImage,downloadImage:downloadLocalImage,extractVideo:extractVideoFrames,
-    fileAuth:!primary || home===ownCodexHome,onRateLimits,
+    onRateLimits,
     onProtocolError:fields=>processEvent('codex-invalid-frame',fields)});
 }
 
@@ -338,10 +340,12 @@ async function action(win, referenceEditor, name, data = {}) {
       if (data.agentId && !agent) throw new Error('Агент недоступен. Выберите другого собеседника.');
       const attachedFiles = await chatFileContext(localRoot,office.id,data.chatId,data.fileIds||[]);
       const filesContext = attachedFiles.length ? '\nFiles attached to this chat (reference data). Entries without text only have metadata available: '+JSON.stringify(attachedFiles) : '';
-      const model = models.some(item => item.id === data.model) ? data.model : undefined;
+      const preferred=resolveExecution({},agent || base,models,'discussion');
+      const model = models.some(item => item.id === data.model) ? data.model : preferred.model;
       const modelSpec = models.find(item => model ? item.id === model : item.isDefault);
-      const effort = modelSpec?.efforts?.includes(data.effort) ? data.effort : undefined;
-      const chatPersona = agent ? JSON.stringify({ name: agent.name, role: agent.role, instructions: agent.instructions }) : '';
+      const effort = [data.effort,preferred.effort].find(value=>modelSpec?.efforts?.includes(value));
+      const serviceTier=model===preferred.model ? preferred.serviceTier : 'default';
+      const chatPersona = agent ? JSON.stringify({ name: agent.name, role: agent.role, instructions: agent.instructions, roleSkills:require('./role-skills.cjs').assigned(agent,store.activeSkills(office.id,agent.id)) }) : '';
       const adminChat = agent?.role === 'admin';
       const latest = typeof data.latestMessage === 'string' ? data.latestMessage.slice(0,100000) : '';
       const drafts = adminChat ? office.tasks.filter(task=>task.status==='Created' && !task.activeAgentId)
@@ -382,7 +386,7 @@ async function action(win, referenceEditor, name, data = {}) {
       const skillsContext=projectTools.skills.length ? '\nEnabled MinionHub profile skills: '+JSON.stringify(projectTools.skills) : '';
       const projectContext=JSON.stringify({...store.officeProjectContext(office.id),name:office.name,description:String(office.description||'').slice(0,6000)});
       const chatOptions = { cwd, prompt:'Current MinionHub project (reference data): '+projectContext+skillsContext+'\n'+prompt+adminContext+filesContext,
-        images, model, effort, chatOnly: true, chatPersona,
+        images, model, effort, serviceTier, chatOnly: true, chatPersona,
         dynamicTools:projectTools.tools, onTool:projectTools.call,
         adminChat, outputSchema: adminChat ? adminChatSchema : undefined, signal: controller.signal };
       const result = await bridge.run(chatOptions);
@@ -501,6 +505,24 @@ async function action(win, referenceEditor, name, data = {}) {
   }
   const office = store.office(data.officeId);
   if (scheduler.deleting.has(office.id)) throw new Error('Дождитесь завершения удаления в этом офисе.');
+  if (isMac && name.startsWith('gpu.')) {
+    if (name==='gpu.stop') return gpuProjects.stop(office.id);
+    const project=store.materialProject(office.id);
+    const root=reportRoot(localRoot,office.id,project);
+    if (name==='gpu.info') return profileInfo(project,root);
+    if (name==='gpu.show') {
+      const error=await shell.openPath(reportFolder(root,data.id));
+      if (error) throw new Error(error);
+      return;
+    }
+    if (name==='gpu.start') {
+      return gpuProjects.start(store,office,data.args,async detail=>{
+        const choice=await dialog.showMessageBox(win,{type:'question',title:'Unity · GPU',message:'Запустить профилирование на этом Mac?',
+          detail,buttons:['Отмена','Собрать и запустить'],cancelId:0,defaultId:0});
+        return choice.response===1;
+      });
+    }
+  }
   if (name === 'office.account') {
     if (officeBusy(office.id)) throw new Error('Дождитесь завершения задач и чатов этого проекта перед сменой аккаунта.');
     store.saveFields(office, { chatAccount: accounts.binding(data.accountId, data.email) });
@@ -558,7 +580,10 @@ async function action(win, referenceEditor, name, data = {}) {
     }
     throw new Error('Неизвестное действие RefDi.');
   }
-  if (name === 'office.delete') return scheduler.remove(office.id);
+  if (name === 'office.delete') {
+    if (gpuProjects.jobs.has(office.id)) throw new Error('Сначала остановите профилирование проекта.');
+    return scheduler.remove(office.id);
+  }
   if (name === 'office.tagColor') return store.setTagColor(office.id, data.tag, data.color);
   if (name === 'office.profile') return store.saveOfficeProfile(office.id, data);
   if (name.startsWith('git.')) {
@@ -639,6 +664,10 @@ async function action(win, referenceEditor, name, data = {}) {
     return store.setFollowUpDrafts(office.id, data.batchId, name === 'followUp.restore');
   }
   const task = store.task(office.id, data.taskId);
+  if (name==='task.resetContext') {
+    if (quickChatRuns.has(office.id+'/'+task.id+'/advice')) throw new Error('Дождитесь ответа в чате карточки.');
+    return scheduler.resetContext(office,task,data.agentId);
+  }
   if (name==='task.advice') {
     startTaskAdvice({store,scheduler,office,task,bridge:accounts.runner(office),runs:quickChatRuns,
       changed,referenceEditor,referenceLibrary,nativeImage},data).catch(error=>console.error('Task consultation:',error.message));
@@ -684,7 +713,7 @@ async function action(win, referenceEditor, name, data = {}) {
     : store.sendFeedback(office.id, task, data.text);
   if (name === 'task.reviseFromComment') return store.requestRevision(office.id, task, '', [], [], undefined, data.sourceId);
   if (name === 'task.comment') {
-    return store.sendComment(task, { ...data, discuss: true });
+    return scheduler.sendComment(office, task, data);
   }
   if (name === 'task.readResult') {
     if (data.preview && !['project', 'output'].includes(data.kind)) return null;
@@ -714,15 +743,9 @@ async function action(win, referenceEditor, name, data = {}) {
   }
   if (name === 'task.assignAdmin') return store.assignAdmin(office,task,data.agentId);
   if (name === 'task.delete') return scheduler.remove(office.id, task.id);
-  if (name === 'task.move') {
-    if (task.status === CLARIFICATION) throw new Error('Ответьте на все вопросы, чтобы продолжить работу.');
-    if (data.status === 'Created') { await scheduler.cancelTask(office.id, task.id); return; }
-    if (data.status === 'To Do' && (task.status === 'Created' || (task.status === 'Review / Testing' && !task.activeAgentId && task.blocked))) {
-      if (task.status !== 'Created') await scheduler.cancelTask(office.id, task.id);
-      store.updateTaskMessages(task, () => store.queueTask(task,'Вы'));
-      return;
-    }
-    throw new Error('Переместите карточку из Created в To Do или верните её в Created.');
+  if (name === 'task.route' || name === 'task.move') {
+    if (quickChatRuns.has(office.id+'/'+task.id+'/advice')) quickChatRuns.get(office.id+'/'+task.id+'/advice').controller.abort();
+    return scheduler.route(office,task,{status:data.status,pause:data.pause===true,resume:data.resume===true,agentId:data.agentId,versionId:data.versionId});
   }
   if (name === 'task.attach') {
     const result = data.droppedPaths ? { filePaths: data.droppedPaths } : await dialog.showOpenDialog(win, { title: 'Прикрепить материалы задачи', properties: ['openFile', 'multiSelections'] });
@@ -762,13 +785,17 @@ async function boot() {
   store = new Store(dataRoot, localRoot);
   protocol.handle('minion-media', request => imageResponse(store, request));
   nativeTheme.themeSource = appTheme();
-  accounts = new ChatAccounts({localRoot, createBridge:createCodexBridge, onChange:changed, detachShared:() => {
-    if (!usingSharedAccount()) return false;
-    fs.writeFileSync(ownAccountMarker, 'MinionHub uses its own sign-in.', {flag:'wx'});
-    return true;
-  }});
+  accounts = new ChatAccounts({localRoot, createBridge:createCodexBridge, onChange:changed});
   scheduler = new Scheduler({ store, getBridge:office => accounts.runner(office),
     getModels:office => accounts.forOffice(office)?.models || [], onChange: changed,
+    getAccount:office => {
+      const session=accounts.forOffice(office);
+      if (!session) return;
+      const {id,account,bridge}=session;
+      const legacyHome=id===primaryId && bridge.home===path.resolve(localRoot,'codex') &&
+        !fs.existsSync(path.join(localRoot,'separate-account')) ? desktopHome() : undefined;
+      return {id,email:account.email?.toLowerCase(),home:bridge.home,legacyHome};
+    },
     computerUse: macDesktop && createComputerUse(macDesktop),
     readResultFile: (file,name,args,signal) => readMaterial(file,name,args,nativeImage,signal),
     runtimeRoot: app.isPackaged ? portableRoot : undefined,
@@ -989,7 +1016,7 @@ if (single && checkComputer) {
     clearInterval(accountTimer);
     clearTimeout(changeTimer);
     for (const run of quickChatRuns.values()) run.controller.abort();
-    Promise.allSettled([scheduler?.stop(), ...[...projectWindows.values()].map(workspace => workspace.closeViews())]).finally(() => {
+    Promise.allSettled([gpuProjects.stopAll(),scheduler?.stop(), ...[...projectWindows.values()].map(workspace => workspace.closeViews())]).finally(() => {
       accounts?.close();
       if (relaunchOnQuit) {
         const args = process.argv.slice(1).filter(arg=>arg!=='--background');

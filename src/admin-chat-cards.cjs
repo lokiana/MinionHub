@@ -79,7 +79,7 @@ async function prepareCards(plan,context) {
     const {description,gitBranch}=ProjectGit.draftFields(required(card.description,'Описание задачи'),card.gitBranch,latest);
     const attachments=[];
     for (const ref of card.references) attachments.push(await referenceFile(ref,context));
-    inputs.push({title,description:description.slice(0,5000),
+    inputs.push({title,description:description.slice(0,5000),execution:{mode:'base'},
       kind:card.kind,criteria:[...new Set((card.criteria||[]).flatMap(Requirements.criterionLines))].join('\n'),
       tags:[Requirements.definition(card.kind).tag],contextDisabled:true,assignedAgentId,gitBranch,
       gitCreate:!!gitBranch && card.createIfMissing,attachments});
