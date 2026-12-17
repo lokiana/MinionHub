@@ -3641,3 +3641,32 @@ for (const workspace of ['auto','isolated']) test('3D respects selected paths in
   await f.scheduler.tick()
   assert.equal(task.status,'Review / Testing',task.blocked)
 })
+
+test('Admin can give 3D paths without waiting for the active worker to release the checkout',async t=>{
+  const started=Promise.withResolvers(),finish=Promise.withResolvers()
+  const f=fixture(t,async opts=>{
+    if (opts.writable) {
+      started.resolve()
+      await finish.promise
+      fs.writeFileSync(path.join(opts.cwd,'deliverables','model.obj'),'v 0 0 0\n')
+      return accepted()
+    }
+    const {projectModels}=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    return {text:JSON.stringify({reply:projectModels[0].path,drafts:[]})}
+  })
+  const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project})
+  git('init','-qb','main')
+  fs.mkdirSync(path.join(f.project,'Models'))
+  fs.writeFileSync(path.join(f.project,'Models/Archer.fbx'),'model')
+  git('add','Models')
+  git('-c','user.name=Test','-c','user.email=test@example.com','commit','-qm','Initial')
+  const task=f.card({kind:'3d',tags:['3D'],description:'Обновить Archer_Game.fbx'})
+  const tick=f.scheduler.tick()
+  try {
+    await waitForParallel(started.promise)
+    f.store.sendComment(task,{text:'@Админ так укажи ссылки на исходники',discuss:true})
+    await waitForParallel(f.scheduler.tick())
+    assert.equal(task.comments.at(-1).text,'Models/Archer.fbx')
+    assert.ok(task.activeAgentId)
+  } finally { finish.resolve(); await tick }
+})
