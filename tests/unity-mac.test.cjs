@@ -429,3 +429,86 @@ test('macOS picks the version in the selected files before approval and checks i
   await assert.rejects(run({ operation: 'Import', version }, { scoped }), /ProjectVersion/);
   assert.equal(spawn.mock.callCount(), 2);
 });
+
+test('duty approves a validated ProjectCheck for a restricted 3D worker and reports the decision to Admin',mac,async t=>{
+  const {root,project,events,spawn}=fixture(t);
+  const store=new Store(path.join(root,'data'),path.join(root,'local'));
+  const office=store.state.offices[0];
+  store.bind(office.id,project);
+  const adminId=office.agents.find(a=>a.role==='admin').id;
+  const {id}=store.saveTask(office.id,{kind:'3d',title:'Модель',description:'Проверить эффекты',tags:['3D']});
+  const task=store.task(office.id,id);
+  task.status='To Do';
+  const scheduler=new Scheduler({store,bridge:{async run(opts){
+    assert.equal(opts.fullAccess,false);
+    assert.equal(opts.approvalMode,'auto');
+    write(opts.cwd,'deliverables/Assets/Model.fbx','; FBX 7.4.0');
+    await opts.onTool('office_unity_check',{operation:'ProjectCheck'});
+    await opts.onTool('office_unity_check',{operation:'Import'});
+    return {text:JSON.stringify({outcome:'complete',summary:'Готово',files:['deliverables/Assets/Model.fbx']}),images:[]};
+  }}});
+  t.after(()=>scheduler.stop());
+  const configure=actions=>scheduler.duty.configure(office,{enabled:true,adminId,actions});
+  configure(['listing','unityChecks']);
+  const ready=Promise.withResolvers();
+  const original=scheduler.approval.bind(scheduler);
+  t.mock.method(scheduler,'approval',(...args)=>{
+    const result=original(...args);
+    ready.resolve();
+    return result;
+  });
+  events.on('launch',({child,output})=>{
+    write(output,'success.txt',version);
+    child.emit('close',0);
+  });
+  const work=scheduler.tick();
+  await ready.promise;
+  assert.equal(scheduler.approvals.length,1);
+  const chat=require('../src/chat-project-tools.cjs').chatProjectTools({store,officeId:office.id,scheduler,admin:true,adminId});
+  const overview=async()=>JSON.parse(await chat.call('office_read_card',{cardId:task.cardId}));
+  const pending=await overview();
+  assert.equal(pending.awaitingPermission,true);
+  assert.equal(pending.dutyAdmin.active,true);
+  assert.equal(pending.pendingPermissions[0].setting,'Unity ProjectCheck');
+  assert.match(pending.pendingPermissions[0].reason,/выключено/);
+  assert.match(pending.pendingPermissions[0].detail,/MinionHub.ProjectCheck.Run/);
+  assert.ok(JSON.parse(await chat.call('office_find_cards',{})).cards[0].awaitingPermission);
+  assert.equal(spawn.mock.callCount(),0);
+  configure(['unityProjectCheck','unityChecks']);
+  assert.equal(scheduler.approvals.length,0);
+  await work;
+  assert.equal(spawn.mock.callCount(),2);
+  assert.equal(task.status,'Review / Testing',task.blocked);
+  const after=await overview();
+  assert.equal(after.awaitingPermission,false);
+  assert.deepEqual(after.pendingPermissions,[]);
+  assert.deepEqual(after.dutyAdmin.decisions.map(d=>d.type),['user','allow','allow']);
+  assert.match(after.dutyAdmin.decisions[1].text,/ProjectCheck/);
+  assert.match(after.dutyAdmin.decisions[2].text,/Import/);
+  assert.equal(office.agents.find(a=>a.id===task.workerId).fullAccess,false);
+});
+
+test('duty never grants GPU profiling, migrations, shell lookalikes or consent from text',mac,async t=>{
+  const {root,project,run,spawn}=fixture(t);
+  const store=new Store(path.join(root,'data'),path.join(root,'local'));
+  const office=store.state.offices[0];
+  store.bind(office.id,project);
+  const adminId=office.agents.find(a=>a.role==='admin').id;
+  const agent=office.agents[0],task={id:'task',cardId:'Ludus-17',activeAgentId:agent.id};
+  const job={office,task,agent,controller:new AbortController(),unityProject:true};
+  const scheduler=new Scheduler({store});
+  scheduler.duty.configure(office,{enabled:true,adminId,actions:['unityChecks','unityProjectCheck']});
+  const onApproval=(detail,request)=>{
+    const result=scheduler.approval(job,detail,undefined,undefined,request);
+    assert.equal(scheduler.approvals.length,1);
+    scheduler.decideApproval(scheduler.approvals[0].id,false);
+    return result;
+  };
+  assert.equal(await onApproval('Unity ProjectCheck'),false);
+  assert.equal(await onApproval('Unity ProjectCheck',{command:['Unity','-batchmode'],profile:'office_write'}),false);
+  await assert.rejects(run({operation:'GPUProfile'},{onApproval,profileRoot:path.join(root,'profiles')}),{code:'UNITY_DENIED'});
+  write(project,marker,'m_EditorVersion: 6000.3.23f1');
+  await assert.rejects(run({operation:'ProjectCheck',version},{onApproval}),{code:'UNITY_DENIED'});
+  assert.equal(spawn.mock.callCount(),0);
+  assert.ok(office.dutyLog.every(row=>row.type==='user'));
+});

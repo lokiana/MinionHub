@@ -12,7 +12,7 @@ const string={type:'string'};
 const sections=cardTools.find(tool=>tool.name==='office_read_card').inputSchema.properties;
 const readTool={
   name:'office_read_card',
-  description:'Read current card, files, result, blockers, participants, assignments and available agents. Read overview before managing. Page through discussion, runs, advice, attachments or versions. Use agent for the active input or saved worker context, git for local card status or delivered file diffs.',
+  description:'Read current card, files, result, blockers, pendingPermissions, dutyAdmin settings and recent decisions, participants, assignments and available agents. Read overview before managing. Page through discussion, runs, advice, attachments or versions. Use agent for the active input or saved worker context, git for local card status or delivered file diffs.',
   inputSchema:{type:'object',additionalProperties:false,required:['cardId'],properties:{
     ...sections,section:{type:'string',enum:[...sections.section.enum,'agent','git']},
     gitOperation:{type:'string',enum:['status','diff','staged','history']}
@@ -89,7 +89,8 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
     const {blocked,needsDecision,gitHandoff,activeAgentId,assignedAgentId,workerId,reviewerId}=task;
     const job=scheduler.running.get(office.id+'/'+task.id);
     const activeAgent=job?.activeRun?.name;
-    return {held:!!task.held,reviewProgress:task.reviewProgress,blocked,needsDecision,gitHandoff,assignedAgentId,workerId,reviewerId,progress:task.progress,
+    const awaitingPermission=[...scheduler.pending.values()].some(p=>p.officeId===officeId && p.taskId===task.id);
+    return {awaitingPermission,held:!!task.held,reviewProgress:task.reviewProgress,blocked,needsDecision,gitHandoff,assignedAgentId,workerId,reviewerId,progress:task.progress,
       activePhase:job?.phase || job?.activeRun?.phase,activeAgentId:job?.activeRun?.agentId,activeAgent,
       reservedAgentId:activeAgent ? undefined : activeAgentId};
   }
@@ -117,7 +118,13 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
       return JSON.stringify({branch:task.gitBranch,scope:'card worktree',operation,output});
     }
     if (args.section && args.section!=='overview') return readCard(task,args);
+    // During preparation the scheduler owns the checkout. Use its snapshot once ready.
+    const projectModels=job ? job.cardContext?.projectModels : await scheduler.modelsForCard(office,task,check(office),signal);
+    check(office);
     viewed.set(task,snapshot(task,job));
+    const {enabled,adminId:assigned,actions}=scheduler.duty.config(office);
+    const pendingPermissions=scheduler.approvals.filter(p=>p.officeId===officeId && p.taskId===task.id)
+      .map(({permission,detail})=>({...permission,...(permission.kind==='unity' && {detail})}));
     const capacity=scheduler.agentCapacity(office);
     const agents=office.agents.map(({id,name,role,tags,enabled,writable,autoRework})=>({
       id,name,role,tags,enabled,writable,autoRework,...capacity.get(id)
@@ -126,7 +133,8 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
       .map(({name,agentId,kind,model,action,activity,updatedAt})=>({name,agentId,kind,model,action,activity,updatedAt}));
     return JSON.stringify({...base,...JSON.parse(readCard(task,{})),...summary(task,office),agents,participants,
       attempts:task.attempts,canSteer:!!job?.steer,
-      awaitingPermission:scheduler.approvals.some(a=>a.officeId===officeId && a.taskId===task.id),
+      projectModels,pendingPermissions,dutyAdmin:{enabled,active:!!scheduler.duty.active(office),adminId:assigned,actions,
+        decisions:office.dutyLog?.filter(row=>row.taskId===task.id).slice(-5)||[]},
       paused:office.paused,pauseReason:office.pauseReason,question:currentQuestion(task),
       revision:task.comments.find(c=>c.id===(task.pendingFeedback||task.revisionRequest))?.text,
       latestReview:task.comments.findLast(c=>c.source==='review')?.text,requestedReviewerId:task.requestedReviewerId,

@@ -190,7 +190,8 @@ async function runUnityTests({ project, args, signal, approvalMode, onApproval, 
     const prompt = ['Запустить тесты Unity под вашей учётной записью Windows?', 'Редактор: ' + binary,
       'Проект: ' + root, 'Проверка: ' + args.platform + ' · ' + scope,
       'Редактор загрузит проект и выполнит его код с правами текущего пользователя.'].join('\n');
-    if (typeof onApproval !== 'function' || await waitForSignal(Promise.resolve(onApproval(prompt)), signal) !== true) {
+    const request = {kind:'unity',operation:args.platform,version,versionChanged:false};
+    if (typeof onApproval !== 'function' || await waitForSignal(Promise.resolve(onApproval(prompt,request)), signal) !== true) {
       signal?.throwIfAborted();
       throw unityError('UNITY_DENIED', 'Пользователь не разрешил запуск тестов Unity.');
     }

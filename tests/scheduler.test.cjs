@@ -3557,3 +3557,87 @@ test('duty records an assignment blocker once and removes the journal entries wi
   await f.scheduler.remove(f.office.id)
   assert.ok(!f.scheduler.duty.config(f.office).enabled)
 })
+
+test('3D brief with one full path stages both model families and duty resolves missing files in the card branch',async t=>{
+  const git=(cwd,...args)=>require('node:child_process').execFileSync('git',args,{cwd})
+  const paths=['Assets/Models/One_Game.fbx','Assets/Models/Two_Game.fbx','Assets/One/One.fbx','Assets/Two/Two.fbx','ArtSource/Two.usdz']
+  const f=fixture(t,async (opts,n)=>{
+    const card=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.deepEqual(card.scopedPaths,[])
+    assert.deepEqual(card.projectModels.map(m=>m.path).sort(),[...paths].sort())
+    for (const model of card.projectModels) {
+      assert.ok(card.materials.includes(model.file))
+      assert.equal(fs.readFileSync(path.resolve(opts.cwd,model.file),'utf8'),'in branch')
+    }
+    const {file}=JSON.parse(await opts.onTool('office_read_project',{path:'Assets/Other.blend',copyToWorkspace:true}))
+    assert.equal(fs.readFileSync(path.resolve(opts.cwd,file),'utf8'),'other')
+    if (n===1) {
+      const advice=await opts.onTool('office_ask_duty_admin',{question:'Где Other.blend?'})
+      assert.match(advice,/Assets\/Other.blend/)
+      return {text:JSON.stringify({outcome:'blocked',summary:'Нужны Two_Game.fbx, One.fbx и Two.fbx в рабочей папке.'})}
+    }
+    assert.match(opts.prompt,/Проверьте найденные модели[\s\S]*Two_Game\.fbx/)
+    fs.writeFileSync(path.join(opts.cwd,'deliverables','model.obj'),'v 0 0 0\n')
+    return accepted()
+  })
+  git(f.project,'init','-q','-b','main')
+  git(f.project,'config','user.name','Test')
+  git(f.project,'config','user.email','test@example.invalid')
+  for (const rel of [...paths,'Assets/Other.blend','Library/Two.fbx']) {
+    fs.mkdirSync(path.dirname(path.join(f.project,rel)),{recursive:true})
+    fs.writeFileSync(path.join(f.project,rel),rel.endsWith('.blend')?'other':'in branch')
+  }
+  git(f.project,'add','.')
+  git(f.project,'commit','-qm','Initial')
+  fs.writeFileSync(path.join(f.project,paths[1]),'different in primary')
+  enableDuty(f,'assist','retry')
+  const task=f.card({kind:'3d',tags:['3D'],description:'Обновить Assets/Models/One_Game.fbx и Two_Game.fbx.',execution:{mode:'base',workspace:'auto'}})
+  await f.scheduler.tick()
+  assert.equal(task.status,'Review / Testing',task.blocked)
+  assert.equal(f.calls.length,2)
+  assert.deepEqual(f.office.dutyLog.map(row=>row.type),['help','help','retry'])
+  assert.deepEqual(task.outputs.map(f=>f.name),['model.obj'])
+})
+
+test('paused cards answer new discussion questions with verified model paths and stay paused',async t=>{
+  const f=fixture(t,opts=>{
+    const data=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.equal(opts.writable,false)
+    assert.equal(opts.fullAccess,false)
+    assert.equal(data.executors,undefined)
+    assert.deepEqual(data.projectModels.map(item=>item.path),['Models/Archer.fbx'])
+    return {text:JSON.stringify({reply:'Models/Archer.fbx',drafts:[]})}
+  })
+  fs.mkdirSync(path.join(f.project,'Models'))
+  fs.writeFileSync(path.join(f.project,'Models/Archer.fbx'),'model')
+  fs.symlinkSync(path.join(f.project,'Models'),path.join(f.project,'link'),'junction')
+  const task=f.card({kind:'3d',tags:['3D'],description:'Обновить Archer_Game.fbx'})
+  f.store.sendComment(task,{text:'@Админ, старое поручение',discuss:true})
+  f.scheduler.hold(task,'Остановлено вручную.')
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,0)
+  f.store.sendComment(task,{text:'@Админ, где исходник?',discuss:true})
+  await f.scheduler.tick()
+  assert.equal(task.comments.at(-1).text,'Models/Archer.fbx')
+  assert.ok(task.held)
+  assert.equal(f.calls.length,1)
+})
+
+for (const workspace of ['auto','isolated']) test('3D respects selected paths in '+workspace,async t=>{
+  const f=fixture(t,async opts=>{
+    const data=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.equal(data.projectModels,undefined)
+    assert.deepEqual(data.scopedPaths,['Archer_Game.fbx'])
+    await assert.rejects(opts.onTool('office_read_project',{path:'Models/Archer.fbx',copyToWorkspace:true}),/только папки материалов/)
+    fs.writeFileSync(path.join(opts.cwd,'deliverables','model.obj'),'v 0 0 0\n')
+    return accepted()
+  })
+  fs.writeFileSync(path.join(f.project,'Archer_Game.fbx'),'model')
+  fs.mkdirSync(path.join(f.project,'Models'))
+  fs.writeFileSync(path.join(f.project,'Models/Archer.fbx'),'model')
+  fs.writeFileSync(path.join(f.project,'Инструкции','brief.md'),'details')
+  const task=f.card({kind:'3d',tags:['3D'],description:'Обновить Archer_Game.fbx',
+    refs:workspace==='auto'?['Archer_Game.fbx']:[],execution:{mode:'base',workspace}})
+  await f.scheduler.tick()
+  assert.equal(task.status,'Review / Testing',task.blocked)
+})

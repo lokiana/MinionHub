@@ -283,7 +283,9 @@ async function runCopy(options) {
       'Редактор выполнит код проекта и изменения карточки с правами вашей учётной записи, вне песочницы агента. Разрешайте только доверенный код.',
       profile ? 'Временная копия и сборка будут удалены. Отчёт и CSV останутся в MinionHub. Агент получит сводку, если запуск начат из карточки.' :
       'Папка проверки будет удалена. Диагностика, метрики и снимок могут быть переданы агенту.'].filter(Boolean).join('\n');
-    if (typeof onApproval !== 'function' || await waitForSignal(Promise.resolve(onApproval(prompt)), signal) !== true)
+    // Only the verified runner, never card text, identifies the requested permission.
+    const request = {kind:'unity',operation,version,versionChanged:initial!==effective || version!==effective};
+    if (typeof onApproval !== 'function' || await waitForSignal(Promise.resolve(onApproval(prompt,request)), signal) !== true)
       throw Object.assign(new Error('Пользователь отклонил проверку Unity.'), { code: 'UNITY_DENIED' });
   }
   signal?.throwIfAborted();

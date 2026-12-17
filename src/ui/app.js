@@ -1221,7 +1221,11 @@ function renderDutySettings(o) {
         ${action('time','Продлевать время','Удвоить время попытки один раз.')}
         ${action('location','Разрешать просмотр текущего пути',windows?'cmd /d /c cd':'pwd')}
         ${action('listing','Разрешать список файлов текущей папки',windows?'cmd /d /c dir':'ls без пути, в том числе с -l, -a, -la или -al')}
-        <p class="subtle">Автоподтверждение действует только в песочнице. Остальные запросы и приёмка остаются за вами. Дежурный расходует лимит аккаунта.</p>
+        <h3>Автоподтверждение Unity</h3>
+        <p class="subtle">Только для доверенного проекта. Unity выполнит код проекта и изменения агента вне песочницы с правами вашей учётной записи. Сохранение разрешит и уже открытые запросы этого типа.</p>
+        ${action('unityChecks','Обычные проверки Unity',windows?'EditMode и PlayMode в проекте.':'Import, Graphics, EditMode и PlayMode на временной копии.')}
+        ${windows?'':action('unityProjectCheck','Unity ProjectCheck','Метод MinionHub.ProjectCheck.Run на временной копии.')}
+        <p class="subtle">${windows?'':'Профилирование GPU и смена версии Unity требуют отдельного подтверждения. '}Остальные запросы и приёмка остаются за вами. Дежурный расходует лимит аккаунта.</p>
         <div>${submitButton('Сохранить настройки')}</div>
       </form>
     </section>
@@ -2636,7 +2640,9 @@ function taskDialog(o,t) {
         ${button('Переместить…','task-route','arrow','small')}${controls}
       </div>
       ${t.reviewProgress?.count?`<p class="subtle">Последнее ревью · подтверждено ${t.reviewProgress.passed.length} из ${t.reviewProgress.count} критериев</p>`:''}
-      ${approvals.length?`<section><h3 class="section-h">Разрешения на действия</h3>${approvals.map(req=>`<div class="surface panel"><strong class="subtle">Запрос агента</strong><p class="detail-text">${esc(typeof req.detail==='string'?req.detail:JSON.stringify(req.detail))}</p><div class="actions">${button('Разрешить','approval','check','small',{id:req.id,allow:'yes'})}${button('Отклонить','approval','close','small danger',{id:req.id,allow:'no'})}</div></div>`).join('')}</section>`:''}
+      ${approvals.length?`<section><h3 class="section-h">Разрешения на действия</h3>${approvals.map(req=>`<div class="surface panel"><strong>${esc(req.permission?.title||'Запрос агента')}</strong>
+        ${req.permission?`<p class="subtle">${esc(req.permission.reason)}</p>`:''}<p class="detail-text">${esc(typeof req.detail==='string'?req.detail:JSON.stringify(req.detail))}</p><div class="actions">${button('Разрешить','approval','check','small',{id:req.id,allow:'yes'})}${button('Отклонить','approval','close','small danger',{id:req.id,allow:'no'})}
+        ${req.permission?.setting?button('Настроить дежурство','duty-settings','shield','small'):''}</div></div>`).join('')}</section>`:''}
       ${mode.taskTab==='activity'?activity():mode.taskTab==='assignment'?assignment():resultSections(t)}
     </div></div>${mode.adviceOpen?taskAdvice(o,t):taskDiscussion(o,t,discussion,activityEntries)}</div>`;
 }
@@ -3334,6 +3340,7 @@ async function doAction(node) {
     return;
   }
   if(action==='duty-settings') {
+    if(dialog.open) closeDialog();
     if(view!=='settings') settingsReturnView=view;
     settingsSection='duty';
     view='settings';

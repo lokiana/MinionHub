@@ -3,6 +3,7 @@
 const path = require('node:path');
 const {readJSON, saveJSON} = require('./store.cjs');
 const {resolveExecution} = require('./execution.cjs');
+const {pathAdvice} = require('./project-models.cjs');
 const {sinceReset} = require('./card-sessions.cjs');
 
 const dutyTool = {
@@ -13,7 +14,11 @@ const dutyTool = {
 const response = {type:'object',additionalProperties:false,required:['action','message'],properties:{
   action:{type:'string',enum:['advise','escalate']},message:{type:'string'}
 }};
-const actions = ['assist','retry','context','time','location','listing'];
+const permissions = {
+  location:'Разрешать просмотр текущего пути', listing:'Разрешать список файлов текущей папки',
+  unityChecks:'Обычные проверки Unity', unityProjectCheck:'Unity ProjectCheck'
+};
+const actions = ['assist','retry','context','time',...Object.keys(permissions)];
 const labels = {minutes:'Время, мин',tokens:'Новые токены и ответ',total:'Токены с кешем'};
 const idleMs = 5 * 60000;
 
@@ -34,6 +39,22 @@ function diagnostic(request) {
     if (['ls','/bin/ls'].includes(file) && (!rest.length ||
         (rest.length===1 && ['-l','-a','-la','-al'].includes(rest[0])))) return {key:'listing',binary:'/bin/ls'};
   }
+}
+
+function permissionRule({job,request}) {
+  if (request?.kind==='unity') {
+    const {operation,version,versionChanged}=request;
+    const title='Unity '+operation+' · '+version;
+    if (!job.unityProject || !version || versionChanged!==false) return {title,manual:'Смена версии Unity требует подтверждения.'};
+    if (operation==='ProjectCheck') return {title,key:'unityProjectCheck'};
+    if (['Import','Graphics','EditMode','PlayMode'].includes(operation)) return {title,key:'unityChecks'};
+    return {title,manual:'Запуск профилировщика и игры требует подтверждения.'};
+  }
+  const match=diagnostic(request);
+  if (match) return {...match,title:permissions[match.key]};
+  if (request?.command) return {title:'Команда · '+path.basename(request.command[0]||'').slice(0,80)};
+  const title={worktree:'Рабочее дерево Git',commit:'Коммит Git',desktop:'Управление компьютером'}[request?.kind];
+  return {title:title || 'Запрос агента'};
 }
 
 class DutyAdmin {
@@ -114,17 +135,32 @@ class DutyAdmin {
     return true;
   }
 
+  describe(item) {
+    const {job}=item;
+    const {title,key,manual}=permissionRule(item);
+    const policy=this.config(job.office);
+    const reason=!policy.enabled ? 'Дежурство выключено.' :
+      job.office.paused ? 'Очередь на паузе.' :
+      !this.active(job.office) ? 'Дежурный недоступен.' :
+      !this.allowed(job) ? 'Дежурство не действует для этого запроса.' :
+      !key ? manual || 'Подтвердите или отклоните действие в карточке.' :
+      !policy.actions.includes(key) ? 'В настройках дежурства выключено «'+permissions[key]+'».' :
+      'Запрос обрабатывает дежурный.';
+    return {kind:item.request?.kind || (item.request?.command?'command':'other'),title,reason,setting:key && permissions[key]};
+  }
+
   approval(item) {
     const {job,request} = item;
     if (!this.allowed(job)) return;
-    const match = diagnostic(request);
-    if (match && this.allowed(job,match.key)) {
-      request.command[0] = match.binary;
-      this.record(job.office,job.task,'allow','Разрешена команда '+request.command.join(' '));
+    const rule = permissionRule(item);
+    if (rule.key && this.allowed(job,rule.key)) {
+      if (rule.binary) request.command[0] = rule.binary;
+      const text=rule.binary ? 'Разрешена команда '+request.command.join(' ') : 'Разрешён запуск '+rule.title;
+      this.record(job.office,job.task,'allow',text);
       this.scheduler.decideApproval(item.id,true);
     } else if (!item.referred) {
       item.referred = true;
-      this.record(job.office,job.task,'user','Запрос за пределами списка. Подтвердите или отклоните действие в карточке.');
+      this.record(job.office,job.task,'user',rule.title+'. '+this.describe(item).reason);
     }
   }
 
@@ -163,23 +199,30 @@ class DutyAdmin {
     const run = job.activeRun;
     const current = ()=>!controller.signal.aborted && job.activeRun===run && this.allowed(job,'assist')===admin;
     try {
-      const result = await job.bridge.run({
-        ...resolveExecution({},admin,this.scheduler.getModels(office),'discussion'),
-        cwd:this.scheduler.store.workDir(office.id,task.id),signal,chatOnly:true,dutyAdmin:true,writable:false,
-        outputSchema:response,onUsage:(usage,id)=>job.guard.count(usage,id),
-        prompt:JSON.stringify({cardId:task.cardId,title:task.title,description:task.description.slice(0,8000),
-          criteria:task.criteria,agent:agent.name,review:job.review,question:question.slice(0,1500),
-          history:sinceReset(task,agent).slice(-8).map(c=>({author:c.author,text:c.text.slice(0,800)}))})
-      });
+      const projectModels = job.modelsForQuestion && await job.modelsForQuestion(question);
       if (!current()) return;
       signal.throwIfAborted();
-      const answer = JSON.parse(result.text);
-      if (typeof answer.message!=='string' || !answer.message.trim()) throw new Error();
-      const message = answer.message.trim().slice(0,1000);
-      if (answer.action!=='advise') {
-        job.dutyQuestion = message;
-        this.alert(office,task,message);
-        return;
+      const paths = projectModels && pathAdvice(question,projectModels);
+      let message = paths;
+      if (!message) {
+        const result = await job.bridge.run({
+          ...resolveExecution({},admin,this.scheduler.getModels(office),'discussion'),
+          cwd:this.scheduler.store.workDir(office.id,task.id),signal,chatOnly:true,dutyAdmin:true,writable:false,
+          outputSchema:response,onUsage:(usage,id)=>job.guard.count(usage,id),
+          prompt:JSON.stringify({cardId:task.cardId,title:task.title,description:task.description.slice(0,8000),
+            criteria:task.criteria,projectModels,agent:agent.name,review:job.review,question:question.slice(0,1500),
+            history:sinceReset(task,agent).slice(-8).map(c=>({author:c.author,text:c.text.slice(0,800)}))})
+        });
+        if (!current()) return;
+        signal.throwIfAborted();
+        const answer = JSON.parse(result.text);
+        if (typeof answer.message!=='string' || !answer.message.trim()) throw new Error();
+        message = answer.message.trim().slice(0,1000);
+        if (answer.action!=='advise') {
+          job.dutyQuestion = message;
+          this.alert(office,task,message);
+          return;
+        }
       }
       const comment = this.scheduler.store.addComment(task,admin.name,'Для '+agent.name+' · '+message);
       Object.assign(comment,{agentId:admin.id,source:'duty-admin'});
