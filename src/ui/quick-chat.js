@@ -700,6 +700,9 @@ async function sendQuickChat(form) {
   chat.quote='';
   chat.images=[];
   chat.files=[];
+  // Keep the submitted request across renderer reloads. Never replay actions
+  // automatically, as an admin may already have modified the board.
+  saveQuickChats(projectId);
   refreshQuickChat(chat.id,false,true);
   try {
     const reply=await invoke('chat.ask',{runId:chat.runId,prompt,latestMessage:text,images:entry.images,chatId:chat.id,fileIds,model:chat.model,effort:chat.effort,officeId:office.id,agentId:agent?.id});
@@ -715,6 +718,7 @@ async function sendQuickChat(form) {
     chat.quote=entry.quote;
     chat.images=images;
     chat.files=files;
+    saveQuickChats(projectId);
     if(quickChatProjectId===projectId) message(shortError(error),true);
   } finally {
     chat.pending=false;

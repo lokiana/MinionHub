@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
+const ReviewQueue = require('./review-queue.cjs');
 const { resultVersions, followUpItems } = require('./results.cjs');
 const ProjectGit = require('./project-git.cjs');
 const Execution = require('./execution.cjs');
@@ -789,7 +790,7 @@ class Store {
   discussionDraftMaterials(office, task) {
     const latest = resultVersions(task).at(-1);
     const candidates = [
-      ...(latest?.files || []).map(file=>({file,kind:'output'})),
+      ...(latest?.files || []).filter(file=>ReviewQueue.canTransfer(task,file)).map(file=>({file,kind:'output'})),
       ...(task.attachments || []).map(file=>({file,kind:'input'}))
     ];
     const materials = [];
@@ -1447,6 +1448,13 @@ class Store {
         for (const file of input.attachments) this.addFile(office.id,id,file.source,file.name,false,false);
         if (queueAuthor) this.queueTask(task,queueAuthor);
         results.push({task,created:true});
+      }
+      const batch=results.map(row=>row.task);
+      for (const [i,{task,created}] of results.entries()) {
+        if (created && inputs[i].afterReview?.length) {
+          ReviewQueue.setDependencies(office,task,inputs[i].afterReview,batch);
+          if (queueAuthor) task.blocked=ReviewQueue.readiness(office,task).reason;
+        }
       }
       if (office.tasks.length!==length) this.save();
       return results;

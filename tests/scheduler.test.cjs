@@ -46,6 +46,11 @@ function fixture(t, execute, options = {}) {
   return { store, office, project, calls, scheduler, card }
 }
 
+function markReviewed(task) {
+  for (const file of task.outputs) file.batchId='reviewed'
+  task.comments.push({id:'delivery',author:'Worker',result:{batchId:'reviewed'}},{id:'review',author:'Reviewer',source:'review',outcome:'complete'})
+}
+
 test('discussion mentions route replies and only a direct Admin request creates linked drafts', async t => {
   const draft = { title:'Черновик следующего шага', description:'Подготовить общий вид.', kind:'image',
     assignedAgentId:'unknown', criteria:['Виден старт трассы.','Видно три препятствия.'], audience:'', textFormat:'',
@@ -76,6 +81,7 @@ test('discussion mentions route replies and only a direct Admin request creates 
   task.status = 'Created'
   f.store.addFile(f.office.id,task.id,photo,'Палитра.png',false)
   f.store.addOutput(f.office.id,task.id,report,'Обзор.md')
+  markReviewed(task)
   task.status = 'Awaiting Approval'
   const editor = f.office.agents.find(agent=>agent.name==='Редактор текста')
   const admin = f.office.agents.find(agent=>agent.role==='admin')
@@ -163,6 +169,7 @@ test('Admin adds references to the existing card and executes a confirmed bulk d
   const reportFile=path.join(f.project,'review.md')
   fs.writeFileSync(reportFile,'Фото деревьев: '+url)
   f.store.addOutput(f.office.id,report.id,reportFile,'Обзор.md')
+  markReviewed(report)
   const task=f.card({title:'Готовое ТЗ',relatedIds:[report.id]})
   task.status='Awaiting Approval'
   f.store.sendComment(task,{text:'@Админ приложи обзор и фото',discuss:true})
@@ -2332,6 +2339,7 @@ test('Admin discussion can copy a delivered file into current project instructio
   const source=path.join(f.project,'Live2D.md')
   fs.writeFileSync(source,'Точная инструкция Live2D')
   f.store.addOutput(f.office.id,task.id,source,'Live2D.md')
+  markReviewed(task)
   task.status='Awaiting Approval'
   const admin=f.office.agents.find(agent=>agent.role==='admin')
   Object.assign(admin,{writable:false,fullAccess:false})
@@ -2355,6 +2363,7 @@ test('Admin understands a request to turn the delivered plan into image cards wi
   const filename=path.join(f.project,'План.md');
   fs.writeFileSync(filename,'Скамейка — отдельный концепт. Палитра зелёная.');
   f.store.addOutput(f.office.id,task.id,filename,'План.md');
+  markReviewed(task)
   task.status='Awaiting Approval';
   f.store.sendComment(task,{text:'@Админ Отправь это в качестве карточек генерацию картинок',discuss:true});
   await f.scheduler.tick();
@@ -3124,7 +3133,10 @@ test('manual stop aborts in place, holds across recovery and the admin can dispa
   const worker=f.office.agents.find(a=>a.id===task.workerId)
   const second=f.store.saveAgent(f.office.id,{...worker,id:undefined,name:'Второй редактор'})
   await chat.read()
-  await chat.manage('move',{status:'In Progress',assignedAgentId:second.id})
+  await assert.rejects(chat.manage('move',{status:'In Progress',assignedAgentId:second.id}),/Ручная пауза/)
+  const resume=adminChat(f,task,'Продолжи '+task.cardId+' со вторым редактором')
+  await resume.read()
+  await resume.manage('move',{status:'In Progress',assignedAgentId:second.id})
   await f.scheduler.tick()
   assert.equal(task.workerId,second.id)
   assert.equal(task.status,'Review / Testing',task.blocked)
@@ -3669,4 +3681,96 @@ test('Admin can give 3D paths without waiting for the active worker to release t
     assert.equal(task.comments.at(-1).text,'Models/Archer.fbx')
     assert.ok(task.activeAgentId)
   } finally { finish.resolve(); await tick }
+})
+
+test('schedule waits for all latest reviews, stages pinned versions and never accepts them',async t=>{
+  const f=fixture(t,opts=>{
+    const data=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.equal(data.reviewedInputs.length,2)
+    const input=data.reviewedInputs[0]
+    assert.equal(input.versionId,'v1')
+    assert.equal(fs.readFileSync(path.resolve(opts.cwd,input.folder,input.files[0]),'utf8'),'previous')
+    return opts.writable?accepted():passedReview(opts)
+  })
+  const a=f.card(),b=f.card(),end=f.card()
+  const file=path.join(f.project,'a.txt')
+  fs.writeFileSync(file,'previous')
+  const record=f.store.addOutput(f.office.id,a.id,file,'a.txt')
+  record.batchId='batch'
+  for(const item of [a,b]) {
+    item.status='Awaiting Approval'
+    item.comments.push({id:'v1',result:{batchId:'batch',body:'result'},author:'Worker'})
+  }
+  a.comments.push({source:'review',outcome:'complete'})
+  b.comments.push({source:'review',outcome:'changes'})
+  f.scheduler.hold(end,'Остановлено вручную.')
+  const admin=adminChat(f,end,'Продолжи '+end.cardId+' с учётом ревью обеих задач')
+  await admin.read()
+  await admin.manage('schedule',{afterReview:[a.cardId,b.cardId]})
+  assert.deepEqual((await admin.read()).waitingForReview,[b.cardId])
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,0)
+  assert.ok(end.blocked.includes(b.cardId))
+  b.comments.push({source:'review',outcome:'complete'})
+  b.gitHandoff='v1'
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,0)
+  delete b.gitHandoff
+  await f.scheduler.tick()
+  assert.equal(end.status,'Review / Testing',end.blocked)
+  assert.equal(a.status,'Awaiting Approval')
+  assert.equal(b.status,'Awaiting Approval')
+  a.comments.push({id:'v2',result:{body:'newer'},author:'Worker'})
+  await f.scheduler.tick()
+  assert.equal(end.status,'Awaiting Approval',end.blocked)
+  assert.equal(f.calls.length,2)
+})
+
+test('admin cannot schedule a cycle and a missing predecessor never silently releases work',async t=>{
+  const f=fixture(t)
+  const a=f.card(), b=f.card()
+  const first=adminChat(f,a),second=adminChat(f,b)
+  await first.read()
+  await first.manage('schedule',{afterReview:[b.cardId]})
+  await second.read()
+  await assert.rejects(second.manage('schedule',{afterReview:[a.cardId]}),/Циклическая/)
+  assert.equal(b.afterReview,undefined)
+  f.office.tasks.splice(f.office.tasks.indexOf(b),1)
+  await f.scheduler.tick()
+  assert.match(a.blocked,/удалена/)
+  assert.equal(f.calls.length,0)
+})
+
+test('a held rig cannot be handed a draft, started early or resumed by a review event',async t=>{
+  const f=fixture(t)
+  const source=f.card(),rig=f.card()
+  const file=path.join(f.project,'unreviewed.md')
+  fs.writeFileSync(file,'draft')
+  const output=f.store.addOutput(f.office.id,source.id,file,'model.md')
+  output.batchId='version'
+  source.comments.push({id:'worker',author:'Worker',result:{batchId:'version'}})
+  source.status='Awaiting Approval'
+  assert.deepEqual(f.store.discussionDraftMaterials(f.office,source),[])
+  const admin=adminChat(f,rig,'Продолжи '+rig.cardId)
+  await admin.read()
+  await admin.manage('schedule',{afterReview:[source.cardId]})
+  await f.scheduler.route(f.office,rig,{status:'To Do',pause:true})
+  await admin.read()
+  await assert.rejects(admin.manage('move',{status:'In Progress'}),/ревью/)
+  await assert.rejects(admin.manage('schedule',{afterReview:[]}),/ревью/)
+  source.comments.push({source:'review',outcome:'complete'})
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,0)
+  assert.ok(rig.held)
+  for(const request of ['Не запускай, не продолжи '+rig.cardId,'Продолжи '+rig.cardId+'0','Продолжи '+rig.cardId+' после проверки']) {
+    const other=adminChat(f,rig,request)
+    await other.read()
+    await assert.rejects(other.manage('move',{status:'In Progress'}),/Ручная пауза/)
+  }
+  assert.equal(f.store.discussionDraftMaterials(f.office,source).length,1)
+  await admin.read()
+  await admin.manage('move',{status:'To Do'})
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,1)
+  assert.equal(source.status,'Awaiting Approval')
 })

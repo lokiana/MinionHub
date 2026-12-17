@@ -19,15 +19,25 @@ const readTool={
   }}
 };
 const {stages}=require('./card-control.cjs');
-const actions=['move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
+const ReviewQueue=require('./review-queue.cjs');
+const actions=['schedule','move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
 const manageTool={
   name:'office_manage_card',
-  description:'Apply one requested intervention immediately after reading the card overview. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. For revise/restart only, optionally replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
+  description:'Apply one requested intervention immediately after reading the card overview. schedule puts a draft or queued card in To Do after all afterReview cards pass review. It can resume a held queue entry when explicitly requested. Use [] for immediate dispatch. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. For revise/restart only, optionally replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
   inputSchema:{type:'object',additionalProperties:false,required:['cardId','operation'],properties:{
-    cardId:string,operation:{type:'string',enum:actions},status:{type:'string',enum:stages},hold:{type:'boolean'},instruction:{type:'string',description:'Specific guidance or answer, optional for move, pause, retry_git and accept.'},
+    afterReview:{type:'array',items:string},cardId:string,operation:{type:'string',enum:actions},status:{type:'string',enum:stages},hold:{type:'boolean'},instruction:{type:'string',description:'Specific guidance or answer, optional for move, pause, retry_git and accept.'},
     questionId:string,assignedAgentId:string,reviewerId:string,title:string,description:string,criteria:{type:'array',items:string}
   }}
 };
+
+function requestedResume(latest,task) {
+  const text=latest.trim().toLowerCase();
+  const id=task.cardId.toLowerCase();
+  const offset=text.indexOf(id);
+  if (offset<0 || /[\p{L}\p{N}_-]/u.test((text[offset-1]||'')+(text[offset+id.length]||''))) return false;
+  if (/(?:^|\s)(?:не|не надо|нельзя|don't|do not)\s|после |когда |пока |[?]/iu.test(text)) return false;
+  return /(?:^|[\s,])(?:возобнови(?:те)?|продолжи(?:те)?|снимите с паузы|сними с паузы|сними паузу|запусти(?:те)?|resume|unpause)(?=$|[\s,.!])/iu.test(text);
+}
 
 function currentQuestion(task) {
   return task.comments.find(c=>c.id===task.clarification?.commentId)?.questions?.find(q=>!q.answerId);
@@ -133,6 +143,7 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
       .map(({name,agentId,kind,model,action,activity,updatedAt})=>({name,agentId,kind,model,action,activity,updatedAt}));
     return JSON.stringify({...base,...JSON.parse(readCard(task,{})),...summary(task,office),agents,participants,
       attempts:task.attempts,canSteer:!!job?.steer,
+      afterReview:task.afterReview?.map(d=>d.cardId),waitingForReview:ReviewQueue.readiness(office,task).waiting,
       projectModels,pendingPermissions,dutyAdmin:{enabled,active:!!scheduler.duty.active(office),adminId:assigned,actions,
         decisions:office.dutyLog?.filter(row=>row.taskId===task.id).slice(-5)||[]},
       paused:office.paused,pauseReason:office.pauseReason,question:currentQuestion(task),
@@ -150,6 +161,27 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
     if (viewed.get(task)!==snapshot(task,job)) throw new Error('Сначала прочитайте актуальную карточку через office_read_card.');
     if (scheduler.accepting.has(task) || ProjectGit.busy(bound) || (task.pendingFeedback && !['pause','move'].includes(operation)) || job?.controller.signal.aborted) {
       throw new Error('Уже выполняется сохранение или изменение этой карточки.');
+    }
+    const gate=ReviewQueue.readiness(office,task);
+    const launch=operation==='schedule' || operation==='revise' || operation==='restart' ||
+      (operation==='move' && !args.hold && ['To Do','In Progress',REVIEW].includes(args.status));
+    if (launch && task.held && !requestedResume(latest,task))
+      throw Error('Ручная пауза. Для продолжения нужно прямое поручение пользователя с номером '+task.cardId+'.');
+    if (gate.reason && launch && operation!=='schedule') throw Error(gate.reason);
+    if (operation==='schedule') {
+      if (gate.reason && task.afterReview.some(d=>!args.afterReview?.includes(d.cardId)))
+        throw Error('Нельзя снять ожидание незавершённого ревью. '+gate.reason);
+      if (!['Created','To Do'].includes(task.status) || job || task.activeAgentId || task.gitHandoff || task.needsDecision)
+        throw Error('Настроить порядок можно только для свободной карточки в черновиках или очереди.');
+      store.updateTaskMessages(task,()=>{
+        ReviewQueue.setDependencies(office,task,args.afterReview);
+        store.queueTask(task,agent.name);
+        task.blocked=ReviewQueue.readiness(office,task).reason;
+        store.addInstruction(task,task.afterReview.length ? 'Запуск после ревью · '+task.afterReview.map(d=>d.cardId).join(', ') : 'Запуск без ожидания предыдущих этапов.',{agent,operation});
+      });
+      viewed.delete(task);
+      scheduler.onChange();
+      return JSON.stringify({operation,cardId:task.cardId,status:task.status,afterReview:task.afterReview.map(d=>d.cardId),blocked:task.blocked});
     }
     if (['move','pause','accept'].includes(operation)) {
       const pause=operation==='pause';

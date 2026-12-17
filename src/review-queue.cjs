@@ -1,0 +1,69 @@
+'use strict';
+
+const {resultVersions}=require('./results.cjs');
+
+function setDependencies(office,task,labels,batch=[]) {
+  if (!Array.isArray(labels) || labels.some(s=>typeof s!=='string' || !s.trim())) throw Error('Укажите номера предыдущих карточек.');
+  const sources=new Set();
+  for (const label of labels) {
+    const matches=office.tasks.filter(t=>t.cardId.toLowerCase()===label.trim().toLowerCase());
+    if (!matches.length) matches.push(...batch.filter(t=>t.title===label.trim()));
+    if (matches.length!==1) throw Error('Не удалось однозначно определить предыдущую карточку «'+label+'».');
+    sources.add(matches[0]);
+  }
+  const seen=new Set(), pending=[...sources];
+  while (pending.length) {
+    const current=pending.pop();
+    if (current===task) throw Error('Циклическая зависимость карточки '+task.cardId+'.');
+    if (seen.has(current)) continue;
+    seen.add(current);
+    for (const entry of current.afterReview || []) {
+      const next=office.tasks.find(t=>t.id===entry.id);
+      if (next) pending.push(next);
+    }
+  }
+  task.afterReview=[...sources].map(({id,cardId})=>({id,cardId}));
+  delete task.reviewInputs;
+}
+
+// Only the last review of the current delivery counts. A manual transfer to
+// Awaiting Approval, an escalation or a previous version cannot satisfy the gate.
+function reviewedVersion(task) {
+  if (!task || !['Awaiting Approval','Done'].includes(task.status) || task.activeAgentId ||
+      task.held || task.needsDecision || task.pendingFeedback || task.gitHandoff) return;
+  const delivery=task.comments.findLastIndex(c=>c.result);
+  if (delivery<0) return;
+  const review=task.comments.slice(delivery+1).findLast(c=>c.source==='review');
+  if (review?.outcome==='complete' && !review.manualDecision && !review.checks?.some(c=>c.status!=='passed')) return task.comments[delivery].id;
+}
+
+function canTransfer(task,file) {
+  const versionId=reviewedVersion(task);
+  if (!versionId) return false;
+  const result=task.comments.find(c=>c.id===versionId)?.result;
+  return !!result?.batchId && file.batchId===result.batchId;
+}
+
+function readiness(office,task) {
+  const waiting=[], inputs=[];
+  for (const entry of task.afterReview || []) {
+    const source=office.tasks.find(t=>t.id===entry.id);
+    const versionId=reviewedVersion(source);
+    if (versionId) inputs.push({...entry,versionId});
+    else waiting.push(source?.cardId || entry.cardId+' (удалена)');
+  }
+  return {inputs,waiting,reason:waiting.length?'Ожидает успешного ревью · '+waiting.join(', '):''};
+}
+
+// Pin the delivery for this run, rework and independent review, even if a newer
+// revision of its source is published while the dependent card is running.
+function deliveries(office,task) {
+  return (task.reviewInputs || []).map(({id,versionId,cardId})=>{
+    const source=office.tasks.find(t=>t.id===id);
+    const version=source && resultVersions(source).find(v=>v.commentId===versionId);
+    if (!version) throw Error('Недоступна проверенная версия '+cardId+'. Проверьте очередь.');
+    return {source,version};
+  });
+}
+
+module.exports={setDependencies,readiness,deliveries,canTransfer};

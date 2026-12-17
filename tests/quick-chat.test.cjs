@@ -75,3 +75,22 @@ test('unavailable recipients do not redirect a message or discard its draft',asy
   await send('@Ревьюер, проверь');
   assert.equal(calls[0].agentId,'r');
 });
+
+test('a submitted admin instruction survives a reload without replay and is saved as a draft on failure',async()=>{
+  const storage=new Map();
+  const first=openChat(storage);
+  first.choose('a');
+  const pending=Promise.withResolvers();
+  first.ui.invoke=()=>pending.promise;
+  first.ui.shortError=e=>e.message;
+  const text='Составь список задач и укажи порядок запуска';
+  const sending=first.send(text);
+  const reopened=openChat(storage);
+  assert.equal(reopened.chat.messages.at(-1).text,text);
+  assert.equal(reopened.calls.length,0);
+  pending.reject(Error('Временный сбой'));
+  await sending;
+  const retry=openChat(storage);
+  assert.equal(retry.chat.draft,text);
+  assert.equal(retry.chat.messages.length,0);
+});

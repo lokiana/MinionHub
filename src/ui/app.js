@@ -2639,6 +2639,11 @@ function taskDialog(o,t) {
         ${!t.held && (t.activeAgentId||t.runPhase||['To Do','In Progress',internalReviewStage].includes(t.status))?button('Остановить','task-pause','pause','small danger'):''}
         ${button('Переместить…','task-route','arrow','small')}${controls}
       </div>
+      ${t.afterReview?.length?`<details class="task-dependencies"><summary>Запуск после ревью · ${t.afterReview.length}</summary>
+        <ul class="follow-up-links">${t.afterReview.map(dep=>{
+          const source=o.tasks.find(card=>card.id===dep.id);
+          return `<li>${source?button(source.cardId+' · '+source.title,'task','link','task-link',{id:source.id}):esc(dep.cardId+' · удалена')}</li>`;
+        }).join('')}</ul></details>`:''}
       ${t.reviewProgress?.count?`<p class="subtle">Последнее ревью · подтверждено ${t.reviewProgress.passed.length} из ${t.reviewProgress.count} критериев</p>`:''}
       ${approvals.length?`<section><h3 class="section-h">Разрешения на действия</h3>${approvals.map(req=>`<div class="surface panel"><strong>${esc(req.permission?.title||'Запрос агента')}</strong>
         ${req.permission?`<p class="subtle">${esc(req.permission.reason)}</p>`:''}<p class="detail-text">${esc(typeof req.detail==='string'?req.detail:JSON.stringify(req.detail))}</p><div class="actions">${button('Разрешить','approval','check','small',{id:req.id,allow:'yes'})}${button('Отклонить','approval','close','small danger',{id:req.id,allow:'no'})}

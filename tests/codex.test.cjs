@@ -591,6 +591,17 @@ test('video inspection uses the built-in frame extractor and rejects a WinRT thu
     arguments:{command:['powershell.exe','-Command','& .review/Grab.exe clip.mp4']}}});
   assert.equal((await mock.reply(860)).result.success,false);
   assert.equal(mock.calls.filter(call=>call.method==='command/exec').length,0);
+  const payload='A'.repeat(96000);
+  const startedAt=performance.now();
+  // Large positional arguments must not stall the main process or hide later helpers.
+  mock.send({id:862,method:'item/tool/call',params:{threadId,tool:'office_command',
+    arguments:{command:['/bin/zsh','-c','printf "%s" "$1" | /usr/bin/base64 -D','frame',payload]}}});
+  assert.equal((await mock.reply(862)).result.success,true);
+  assert.ok(performance.now()-startedAt<1000,'long command blocked the event loop');
+  mock.send({id:863,method:'item/tool/call',params:{threadId,tool:'office_command',
+    arguments:{command:['powershell.exe','-Command',payload+'; & ".review/Grab.exe" clip.mp4']}}});
+  assert.equal((await mock.reply(863)).result.success,false);
+  assert.equal(mock.calls.filter(call=>call.method==='command/exec').length,1);
   mock.send({id:861,method:'item/tool/call',params:{threadId,tool:'office_extract_video_frames',
     arguments:{source:'clip.mp4',outputDirectory:'frames',times:[2]}}});
   assert.equal((await mock.reply(861)).result.success,true);

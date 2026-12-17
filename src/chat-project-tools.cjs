@@ -7,6 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { downloadDroppedImage } = require('./dropped-image.cjs');
 const { projectTools, referenceBoardTools, readProject, resolveProjectPath } = require('./scheduler.cjs');
 const ProjectGit = require('./project-git.cjs');
+const ReviewQueue=require('./review-queue.cjs');
 const { resultVersions } = require('./results.cjs');
 const { inspectBlend } = require('./blend-inspection.cjs');
 const { adminGit } = require('./admin-git.cjs');
@@ -159,11 +160,19 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
           if(store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта изменилась.');
           if([Boolean(args.sourceCardId || args.fileId),Boolean(args.path),Boolean(args.url)].filter(Boolean).length!==1) throw new Error('Укажите один источник файла.');
           let source,displayName;
+          let verifyTransfer=()=>{};
           if(args.sourceCardId || args.fileId) {
             const task=card(current,args.sourceCardId);
             if(!['input','output'].includes(args.kind)) throw new Error('Укажите вид файла.');
             const record=(args.kind==='input'?task.attachments:task.outputs)?.find(file=>file.id===args.fileId);
             if(!record) throw new Error('Файл отсутствует в карточке текущего проекта.');
+            if (args.kind==='output') {
+              verifyTransfer=()=>{
+                if (!current.tasks.includes(task) || !ReviewQueue.canTransfer(task,record))
+                  throw Error('Передача результата доступна только после успешного ревью текущей версии '+task.cardId+'. Используйте schedule с afterReview для следующего этапа.');
+              };
+              verifyTransfer();
+            }
             source=store.file(officeId,task.id,record.id,args.kind);
             displayName=path.basename(record.name);
           } else if(args.path) {
@@ -178,6 +187,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
           }
           if(!(await fs.stat(source)).isFile()) throw new Error('Нужен обычный файл.');
           signal?.throwIfAborted();
+          verifyTransfer();
           if(name==='office_attach_file') {
             const target=card(current,args.cardId);
             const file=store.addFile(officeId,target.id,source,displayName,false);

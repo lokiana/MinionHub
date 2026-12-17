@@ -25,6 +25,15 @@ test('Admin transfers actual files between current project cards, instructions a
     }}};
   const tools=chatProjectTools({...common,admin:true});
   const input={sourceCardId:source.cardId,fileId:file.id,kind:'output'};
+  const item=store.task(office.id,source.id);
+  file.batchId='version';
+  item.comments.push({id:'worker',result:{batchId:'version'}});
+  item.status='Review / Testing';
+  await assert.rejects(tools.call('office_attach_file',{...input,cardId:target.cardId}),/после успешного ревью/);
+  item.status='Awaiting Approval';
+  item.comments.push({source:'review',outcome:'changes'});
+  await assert.rejects(tools.call('office_attach_file',{...input,cardId:target.cardId}),/после успешного ревью/);
+  item.comments.push({source:'review',outcome:'complete'});
   const copied=JSON.parse(await tools.call('office_copy_file_to_project',{...input,destination:'Инструкции/Live2D.md'}));
   assert.equal(copied.copied,true);
   assert.equal(fs.readFileSync(path.join(project,'Инструкции/Live2D.md'),'utf8'),'Точные инструкции');
