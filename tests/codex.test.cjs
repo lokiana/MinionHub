@@ -677,3 +677,20 @@ test('a durable card resumes by id with current permissions and tier, without re
     assert.ok(!mock.calls.some(c=>c.method==='thread/compact/start'));
   }
 });
+
+test('duty consultations cannot execute commands and context overflow preserves the gateway error type', async t=>{
+  const mock=harness();
+  t.after(()=>mock.bridge.shutdown());
+  const started=once(mock.events,'turn/start');
+  const run=mock.bridge.run({cwd:input.cwd,prompt:'question',chatOnly:true,dutyAdmin:true,writable:false});
+  const [{threadId}]=await started;
+  const settings=mock.calls.find(c=>c.method==='thread/start').params;
+  assert.equal(settings.permissions,'office_read');
+  assert.equal(settings.config.features.shell_tool,false);
+  assert.equal(settings.dynamicTools,undefined);
+  mock.send({id:42,method:'item/tool/call',params:{threadId,tool:'office_command',arguments:{command:['pwd']}}});
+  assert.equal((await mock.reply(42)).result.success,false);
+  assert.ok(!mock.calls.some(m=>m.method==='command/exec'));
+  mock.send({method:'turn/completed',params:{threadId,turn:{status:'failed',error:{message:'too long',codexErrorInfo:'contextWindowExceeded'}}}});
+  await assert.rejects(run,{code:'CONTEXT_WINDOW_EXCEEDED'});
+});

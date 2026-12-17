@@ -104,3 +104,21 @@ test('without criteria, the same review twice also stops the card',()=>{
   assert.equal(review('Исправить ошибку'),undefined)
   assert.match(review('исправить   ошибку'),/повторил/)
 })
+
+test('one time extension respects suspended approvals and the original profile',t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']})
+  const job={controller:new AbortController(),agent:{runLimits:{minutes:1}}}
+  const extensions=[]
+  const guard=Control.guard(job,()=>job.controller.abort(),(...args)=>extensions.push(args))
+  t.after(()=>guard.close())
+  t.mock.timers.tick(60000)
+  assert.deepEqual(extensions,[['minutes',1,2]])
+  guard.wait()
+  t.mock.timers.tick(100000)
+  guard.ready()
+  t.mock.timers.tick(59999)
+  assert.ok(!job.stopReason)
+  t.mock.timers.tick(1)
+  assert.match(job.stopReason,/2 мин/)
+  assert.equal(job.agent.runLimits.minutes,1)
+})

@@ -157,7 +157,7 @@ function addSpellingMenu(window) {
 function snapshot() {
   return { base, computerUseAvailable: !!macDesktop, version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, accounts: accounts.snapshot(), approvals: scheduler.approvals,
     participants: scheduler.participants, activeModelRuns: scheduler.activeModelRuns, skills: store.state.skills,
-    offices: store.state.offices.map(office => ({ ...office,
+    offices: store.state.offices.map(office => ({ ...office, duty:scheduler.duty.config(office),
       gpuAvailable:isMac && !!editorVersion(store.project(office.id)),gpuProgress:gpuProjects.jobs.get(office.id)?.progress,
       agents:office.agents.map(agent=>({...agent,roleSkills:require('./role-skills.cjs').roleSkills(agent).map(s=>s.name)})),
       agentCapacity:Object.fromEntries(scheduler.agentCapacity(office)), projectPath: store.project(office.id), accountReady: !!accounts.forOffice(office),
@@ -627,6 +627,7 @@ async function action(win, referenceEditor, name, data = {}) {
     store.bind(office.id, choice.path);
     return true;
   }
+  if (name === 'office.duty') return scheduler.duty.configure(office,data);
   if (name === 'office.pause') {
     office.paused = data.paused === true;
     delete office.pauseReason;

@@ -506,10 +506,12 @@ class Store {
     if (ids) for (const id of ids) this.task(officeId, id);
     const entries = ids ? [...ids].map(id => ({ officeId, taskId:id })) : [{ officeId }];
     const oldTasks = office.tasks;
+    const oldLog = office.dutyLog;
     const oldOffices = this.state.offices;
     const related = [];
     if (ids) {
       office.tasks = oldTasks.filter(t => !ids.has(t.id));
+      if (oldLog) office.dutyLog = oldLog.filter(row=>!ids.has(row.taskId));
       for (const t of office.tasks) if (t.relatedIds?.some(id => ids.has(id))) {
         related.push([t, t.relatedIds]);
         t.relatedIds = t.relatedIds.filter(id => !ids.has(id));
@@ -521,6 +523,7 @@ class Store {
       this.state.pendingDeletes.splice(this.state.pendingDeletes.length - entries.length);
       this.state.offices = oldOffices;
       office.tasks = oldTasks;
+      if (oldLog) office.dutyLog = oldLog;
       for (const [t, ids] of related) t.relatedIds = ids;
       throw error;
     }

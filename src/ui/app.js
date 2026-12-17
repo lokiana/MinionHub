@@ -156,7 +156,8 @@ const profileSkills = {type:'account',section:'skills'};
 const officeMaterials = new Map();
 const projectGit = new Map();
 const officeDrafts = new Map();
-const settingsSections = [['profile','Профиль'],['agents','Агенты и теги'],['files','Файлы'],['git','Git'],['gpu','GPU · Unity'],['skills','Навыки']];
+const dutyDrafts = new Map();
+const settingsSections = [['profile','Профиль'],['agents','Агенты и теги'],['duty','Дежурный админ'],['files','Файлы'],['git','Git'],['gpu','GPU · Unity'],['skills','Навыки']];
 let settingsSection = 'profile';
 let materialCategory = 'references';
 let state = {offices:[], skills:[], accounts:[], approvals:[], participants:[]};
@@ -631,6 +632,16 @@ function projectTabs() {
     <button type="button" data-action="view" data-id="references"${view==='references'?' aria-current="page"':''}>${icon('image')}Референсы</button>
     <button type="button" data-action="quick-chat"${view==='chat'?' aria-current="page"':''}>${icon('chat')}Чат</button></nav>`;
 }
+function hasDutyAlert(t) {
+  return t.dutyAlert && t.dutyAlert.status===t.status && t.dutyAlert.blocked===t.blocked;
+}
+function dutyStatus(o) {
+  if(!o.duty?.enabled) return 'Выключен';
+  if(o.paused) return 'Пауза';
+  if(!o.agents.some(a=>a.role==='admin' && a.enabled!==false && a.id===o.duty.adminId)) return 'Выберите админа';
+  if(!o.accountReady) return 'Нужен вход';
+  return 'На связи';
+}
 function projectToolbar(o) {
   const settingsOpen=view==='settings';
   const toolbarView=settingsOpen?settingsReturnView:view;
@@ -643,7 +654,7 @@ function projectToolbar(o) {
     <button class="icon-btn project-settings-toggle" type="button" data-action="project-settings-toggle" data-id="${esc(o.id)}"
       aria-label="Настройки проекта" aria-pressed="${settingsOpen}" title="${settingsOpen?'Закрыть настройки проекта':names.settings}">${icon('settings')}</button>
     ${projectTabs()}</div>
-    ${toolbarView==='board'?`<div class="project-toolbar-actions">${o.projectPath?'':button('Привязать папку проекта','folder','folder','small')}${queue}</div>`:''}</header>`;
+    ${toolbarView==='board'?`<div class="project-toolbar-actions">${o.projectPath?'':button('Привязать папку проекта','folder','folder','small')}${button(o.duty?.enabled?'Дежурный админ · '+dutyStatus(o):'Дежурный админ','duty-settings','shield','small'+(dutyStatus(o)==='На связи'?' duty-on':''))}${queue}</div>`:''}</header>`;
 }
 function renderProject(o) {
   const topbar=projectToolbar(o);
@@ -722,7 +733,9 @@ function render(background=false) {
 }
 function renderBoard(o) {
   const approvals=(state.approvals||[]).filter(a=>a.officeId===o.id);
-  return `${approvals.length ? `<div class="banner"><span class="inline">${icon('shield')}Ожидают разрешения на команду · ${approvals.length}</span>${button('Открыть карточку','task','arrow','small',{id:approvals[0].taskId})}</div>`:''}
+  const alerts=o.duty?.enabled ? o.tasks.filter(hasDutyAlert) : [];
+  return `${alerts.length?`<div class="banner"><span class="inline">${icon('shield')}Дежурный ждёт вашего решения · ${alerts.length}</span><div class="actions">${button('Журнал','duty-settings','clock','small')}${button(alerts[0].cardId,'task','arrow','small',{id:alerts[0].id})}</div></div>`:''}
+    ${approvals.length ? `<div class="banner"><span class="inline">${icon('shield')}Ожидают разрешения на действие · ${approvals.length}</span>${button('Открыть карточку','task','arrow','small',{id:approvals[0].taskId})}</div>`:''}
     <div class="board-scroll"><div class="board">${stages.map(stage => {
       const tasks=o.tasks.filter(t=>boardStage(t.status)===stage.id), label=stageLabel(stage.id);
       const create=stage.id==='Created'
@@ -1177,9 +1190,48 @@ function renderGpuSettings(o) {
 }
 function renderSettings(o) {
   if (!o.gpuAvailable && settingsSection==='gpu') settingsSection='profile';
-  const sections={profile:renderOfficeProfile,agents:renderAgentSettings,files:renderOfficeMaterials,git:renderProjectGit,gpu:renderGpuSettings,skills:renderOfficeSkills};
+  const sections={profile:renderOfficeProfile,agents:renderAgentSettings,duty:renderDutySettings,files:renderOfficeMaterials,git:renderProjectGit,gpu:renderGpuSettings,skills:renderOfficeSkills};
   return `<div class="office-settings"><nav class="office-settings-nav" aria-label="Разделы настроек проекта">${settingsSections.filter(([id])=>id!=='gpu'||o.gpuAvailable).map(([id,label])=>`<button type="button" ${attrs({action:'office-settings-section',id})} aria-pressed="${settingsSection===id}">${label}</button>`).join('')}</nav>
     ${sections[settingsSection](o)}</div>`;
+}
+function dutyValues(form) {
+  const values=new FormData(form);
+  return {enabled:values.has('enabled'),adminId:values.get('adminId'),actions:values.getAll('actions')};
+}
+function renderDutySettings(o) {
+  const draft=dutyDrafts.get(o.id)||o.duty;
+  const admins=o.agents.filter(a=>a.role==='admin' && a.enabled!==false).map(a=>[a.id,a.name]);
+  const labels={limit:'Лимит',retry:'Повтор',help:'Помощь',allow:'Разрешено',user:'Нужно ваше решение'};
+  const action=(key,title,description)=>`<label class="duty-action"><input type="checkbox" name="actions" value="${key}" ${draft.actions.includes(key)?'checked':''}>
+      <span>${title}<small>${description}</small></span></label>`;
+  const windows=navigator.platform.startsWith('Win');
+  const log=(o.dutyLog||[]).slice().reverse();
+  return `<div class="duty-layout">
+    <section class="office-settings-pane">
+      <header class="office-pane-head"><h2>Дежурный админ</h2>${pill(dutyStatus(o),dutyStatus(o)!=='На связи')}</header>
+      <p class="subtle">Следит за активными карточками этого проекта, пока MinionHub открыт и очередь работает. Настройки действуют на этом компьютере.</p>
+      <form class="duty-form" data-form="duty">
+        ${checkField('enabled','Включить дежурство',draft.enabled)}
+        ${admins.length?selectField('adminId','Дежурный агент',admins,draft.adminId):
+          '<p class="subtle">Добавьте или включите Админа в разделе «Агенты и теги».</p>'}
+        <h3>Разрешённые действия</h3>
+        ${action('assist','Помогать исполнителям и ревьюерам','До двух консультаций за запуск. Через 5 минут тишины дежурный запросит отчёт о ходе работы.')}
+        ${action('retry','Повторять запуск один раз','При сбое связи или после технического совета дежурного.')}
+        ${action('context','Расширять доступный контекст','Удвоить каждый лимит токенов один раз. При переполнении окна продолжить в новом диалоге с историей карточки.')}
+        ${action('time','Продлевать время','Удвоить время попытки один раз.')}
+        ${action('location','Разрешать просмотр текущего пути',windows?'cmd /d /c cd':'pwd')}
+        ${action('listing','Разрешать список файлов текущей папки',windows?'cmd /d /c dir':'ls без пути, в том числе с -l, -a, -la или -al')}
+        <p class="subtle">Автоподтверждение действует только в песочнице. Остальные запросы и приёмка остаются за вами. Дежурный расходует лимит аккаунта.</p>
+        <div>${submitButton('Сохранить настройки')}</div>
+      </form>
+    </section>
+    <section class="office-settings-pane"><h2>Журнал решений</h2>
+      ${log.length?log.map(row=>`<article class="duty-entry">
+        <div class="actions">${taskBy(row.taskId)?button(row.cardId,'task','arrow','small',{id:row.taskId}):esc(row.cardId)}
+          <span class="subtle">${esc(dateLabel(row.time))} · ${esc(row.admin)}</span></div>
+        <strong>${esc(labels[row.type])}</strong><p>${esc(row.text)}</p></article>`).join(''):
+        '<p class="subtle">Здесь появятся разрешения, советы и вопросы, которые требуют вашего решения.</p>'}
+    </section></div>`;
 }
 function renderOfficeProfile(o) {
   const draft=officeDrafts.get(o.id)||o;
@@ -2576,6 +2628,7 @@ function taskDialog(o,t) {
       ${iconButton('Удалить карточку','task-delete','trash')}${iconButton('Закрыть','close','close')}
     </div></header>
     <div class="task-body"><div class="task-left">${taskTabs}<div class="task-brief" role="region" aria-label="Задача и результаты" tabindex="0">
+      ${hasDutyAlert(t) && t.dutyAlert.text!==t.blocked?`<div class="banner"><span class="inline">${icon('shield')}Дежурный админ · ${esc(t.dutyAlert.text)}</span></div>`:''}
       ${t.blocked?`<div class="banner"><span class="inline">${icon('warn')}${esc(t.blocked===true?'Нужно ваше решение':localizeBoardMessage(t.blocked))}</span></div>`:''}
       <div class="actions task-actions">
         ${t.held && !busy && !t.needsDecision && !t.gitHandoff && ['To Do','In Progress',internalReviewStage].includes(t.status)?button('Продолжить работу','task-resume','play','small primary',{status:t.status}):''}
@@ -3280,6 +3333,13 @@ async function doAction(node) {
     showImageSeries(node,task,kind,file);
     return;
   }
+  if(action==='duty-settings') {
+    if(view!=='settings') settingsReturnView=view;
+    settingsSection='duty';
+    view='settings';
+    render();
+    return;
+  }
   if(action==='project-settings-toggle' && view==='settings') {
     view=settingsReturnView;
     render();
@@ -3640,6 +3700,10 @@ async function submitForm(form) {
       if(!accountId) throw new Error('Выберите авторизованный аккаунт.');
       await invoke('office.account',{...common,accountId,email:form.elements.accountId.selectedOptions[0]?.dataset.email});
       message('Аккаунт назначен проекту.');
+    } else if(type==='duty') {
+      await invoke('office.duty',{...common,...dutyValues(form)});
+      dutyDrafts.delete(common.officeId);
+      message('Настройки дежурства сохранены.');
     } else if(type==='office-profile') {
       const draft=officeDrafts.get(common.officeId);
       await invoke('office.profile',{...common,name:str('name'),description:str('description')});
@@ -3856,6 +3920,7 @@ document.addEventListener('submit',event=>{
 });
 main.addEventListener('input',event=>{
   const form=event.target.form;
+  if(form?.dataset.form==='duty') dutyDrafts.set(officeId,dutyValues(form));
   if(form?.dataset.form!=='office-profile') return;
   const draft={name:form.elements.name.value,description:form.elements.description.value};
   officeDrafts.set(officeId,draft);

@@ -7,9 +7,10 @@ const defaults = { minutes: 30, tokens: 350000, total: 5000000 };
 const stages = ['Created','Clarification','To Do','In Progress','Review / Testing','Awaiting Approval','Done'];
 const terminal = new Set(['Created','Clarification','Awaiting Approval','Done']);
 
+const maxima = {minutes: 1440, tokens: 50000000, total: 1000000000};
 function limits(input = {}) {
   const result = {};
-  for (const [key, max] of Object.entries({minutes: 1440, tokens: 50000000, total: 1000000000})) {
+  for (const [key, max] of Object.entries(maxima)) {
     const n = input[key] ?? defaults[key];
     if (!Number.isSafeInteger(n) || n < 1 || n > max) throw new Error('Недопустимый лимит запуска: ' + key);
     result[key] = n;
@@ -40,7 +41,7 @@ function meter() {
   return {usage:state.usage, count:(update, channel)=>countUsage(state, update, channel)};
 }
 
-function guard(job, onStop) {
+function guard(job, onStop, allowExtension) {
   const cap = limits(job.agent.runLimits);
   const state = meter();
   let remaining = cap.minutes * 60000, start, timer, waits = 0;
@@ -49,9 +50,23 @@ function guard(job, onStop) {
     job.stopReason = reason;
     onStop(reason);
   }
+  const extended = new Set();
+  function extend(key, used) {
+    if (!allowExtension || extended.has(key) || job.controller.signal.aborted || job.manual) return false;
+    const next = Math.min(maxima[key], cap[key] * 2);
+    if (used >= next || !allowExtension(key, cap[key], next)) return false;
+    extended.add(key);
+    cap[key] = next;
+    return true;
+  }
   function resume() {
     start = Date.now();
-    timer = setTimeout(() => stop('Достигнут лимит времени попытки (' + cap.minutes + ' мин).'),remaining);
+    timer = setTimeout(() => {
+      const previous = cap.minutes;
+      if (!extend('minutes', previous)) return stop('Достигнут лимит времени попытки (' + cap.minutes + ' мин).');
+      remaining = (cap.minutes - previous) * 60000;
+      resume();
+    },remaining);
     timer.unref?.();
   }
   resume();
@@ -60,7 +75,9 @@ function guard(job, onStop) {
     count(update, channel) {
       state.count(update, channel);
       const u = state.usage;
-      if (u.newInputTokens + u.outputTokens >= cap.tokens || u.totalTokens >= cap.total)
+      const tokens = u.newInputTokens + u.outputTokens;
+      if ((tokens >= cap.tokens && !extend('tokens', tokens)) ||
+          (u.totalTokens >= cap.total && !extend('total', u.totalTokens)))
         stop('Достигнут лимит токенов попытки. Новые и ответ: ' + (u.newInputTokens + u.outputTokens) + ', всего: ' + u.totalTokens + '.');
     },
     wait() { if (++waits === 1) { clearTimeout(timer); remaining -= Date.now() - start; } },

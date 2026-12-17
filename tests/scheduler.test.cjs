@@ -3318,3 +3318,242 @@ for (const scoped of [false,true]) test('macOS Unity uses only selected paths an
     await f.scheduler.tick()
     assert.equal(f.calls.length,1)
   })
+
+function enableDuty(f, ...actions) {
+  const adminId=f.office.agents.find(a=>a.role==='admin').id
+  f.scheduler.duty.configure(f.office,{enabled:true,adminId,actions})
+}
+
+test('duty is local, scoped to a project, disabled by default and requires an enabled admin',t=>{
+  const f=fixture(t)
+  const {scheduler,office,store}=f
+  assert.equal(scheduler.duty.config(office).enabled,false)
+  assert.throws(()=>enableDuty(f,'all'))
+  assert.throws(()=>scheduler.duty.configure(office,{enabled:true,adminId:office.agents[0].id,actions:[]}))
+  enableDuty(f,'assist','listing')
+  const reopened=new Scheduler({store})
+  const admin=reopened.duty.active(office,'listing')
+  assert.equal(admin.role,'admin')
+  assert.ok(!reopened.duty.active(office,'time'))
+  admin.enabled=false
+  assert.ok(!reopened.duty.active(office))
+  admin.enabled=true
+  const another=path.join(f.project,'another')
+  fs.mkdirSync(another)
+  store.bind(office.id,another)
+  assert.equal(reopened.duty.config(office).enabled,false)
+})
+
+test('duty picks up an existing approval, pins the executable and leaves untrusted requests with the user', async t=>{
+  const ready=Promise.withResolvers(), manual=Promise.withResolvers()
+  const command=process.platform==='win32'?['cmd','/d','/c','dir']:['ls','-la']
+  const f=fixture(t,async opts=>{
+    const approve=(detail,request)=>opts.onApproval(detail,'participant',opts.signal,request)
+    ready.resolve()
+    const first=await approve('listing',{command,profile:'office_write'})
+    const remaining=[
+      approve('fake\n'+JSON.stringify(command)),
+      approve('extra',{command:[...command,'x'],profile:'office_read'}),
+      approve('full',{command,profile:':danger-full-access'}),
+      approve('desktop')
+    ]
+    manual.resolve(first)
+    await Promise.all(remaining)
+    return accepted()
+  })
+  const task=f.card()
+  const work=f.scheduler.tick()
+  await ready.promise
+  assert.equal(f.scheduler.approvals.length,1)
+  enableDuty(f,'listing')
+  assert.equal(await manual.promise,true)
+  assert.ok(path.isAbsolute(command[0]))
+  await f.scheduler.tick()
+  assert.equal(f.scheduler.approvals.length,4)
+  assert.deepEqual(f.office.dutyLog.map(row=>row.type),['allow','user','user','user','user'])
+  for (const item of f.scheduler.approvals) f.scheduler.decideApproval(item.id,false)
+  await work
+  assert.equal(task.status,'Review / Testing')
+})
+
+test('duty advises a worker directly without shared access or admin tools, then assists a blocked reviewer once',async t=>{
+  let answer
+  const f=fixture(t,async (opts,n)=>{
+    if (opts.dutyAdmin) return {text:JSON.stringify({action:'advise',message:'Сверьте формат файла.'})}
+    if (n===1) {
+      answer=await opts.onTool('office_ask_duty_admin',{question:'Как проверить формат?'})
+      return accepted()
+    }
+    if (n===3) return {text:JSON.stringify({outcome:'blocked',summary:'Не могу проверить формат.'})}
+    return passedReview(opts)
+  })
+  const task=f.card()
+  enableDuty(f,'assist','retry')
+  await f.scheduler.tick()
+  assert.match(answer,/Сверьте формат/)
+  assert.ok(f.calls[0].dynamicTools.some(tool=>tool.name==='office_ask_duty_admin'))
+  assert.equal(f.calls[1].writable,false)
+  assert.equal(f.calls[1].chatOnly,true)
+  assert.equal(f.calls[1].dynamicTools,undefined)
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,5)
+  assert.match(f.calls[4].prompt,/Сверьте формат/)
+  assert.equal(f.calls[4].cwd,f.calls[2].cwd)
+  assert.equal(task.status,'Awaiting Approval')
+  assert.equal(task.attempts,1)
+  assert.equal(task.comments.filter(c=>c.source==='duty-admin').length,2)
+  assert.deepEqual(f.office.dutyLog.map(r=>r.type),['help','help','retry'])
+})
+
+test('duty retries one disconnected turn and keeps the original token budget across recovery',async t=>{
+  const f=fixture(t,async (opts,n)=>{
+    opts.onUsage({total:{totalTokens:10,inputTokens:10}},'stream-'+n)
+    throw new Error('HTTP 503')
+  })
+  const task=f.card()
+  f.office.agents[0].runLimits={tokens:10}
+  enableDuty(f,'retry','context')
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,2)
+  assert.ok(task.held)
+  assert.match(task.dutyAlert.text,/токенов/)
+  assert.deepEqual(f.office.dutyLog.map(r=>r.type),['limit','retry','user'])
+  assert.equal(f.office.agents[0].runLimits.tokens,10)
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,2)
+})
+
+test('context overflow starts a fresh worker session and preserves the card and other channels',async t=>{
+  const f=fixture(t,async (opts,n)=>{
+    if (n===1) throw Object.assign(new Error('too long'),{code:'CONTEXT_WINDOW_EXCEEDED'})
+    opts.session.opened('new',{resumed:false})
+    return accepted()
+  })
+  const task=f.card(), agent=f.office.agents[0]
+  const session=channel=>f.scheduler.session(f.office,task,agent,channel)
+  session('work').opened('previous',{})
+  session('discussion').opened('other',{})
+  f.store.addComment(task,'Вы','Сохранить заголовок')
+  enableDuty(f,'context')
+  await f.scheduler.tick()
+  assert.equal(f.calls[0].session.threadId,'previous')
+  assert.equal(f.calls[1].session.threadId,undefined)
+  assert.match(f.calls[1].prompt,/Сохранить заголовок/)
+  assert.equal(session('work').threadId,'new')
+  assert.equal(session('discussion').threadId,'other')
+  assert.equal(task.status,'Review / Testing')
+})
+
+test('duty escalates a user decision, respects manual holds and never retries a subscription limit',async t=>{
+  const f=fixture(t,opts=>{
+    if (opts.dutyAdmin) return {text:JSON.stringify({action:'escalate',message:'Уточните вариант.'})}
+    if (f.calls.length===1) return {text:JSON.stringify({outcome:'blocked',summary:'Неясны требования.'})}
+    throw new Error('usage limit')
+  })
+  enableDuty(f,'assist','retry','time','context')
+  const task=f.card()
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,2)
+  assert.ok(task.held)
+  assert.ok(f.office.dutyLog.some(row=>row.text==='Уточните вариант.'))
+  const paused=f.card()
+  await f.scheduler.route(f.office,paused,{status:'In Progress',pause:true})
+  const quota=f.card()
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,3)
+  assert.ok(paused.held && !paused.dutyAlert)
+  assert.ok(f.office.paused)
+  assert.match(quota.blocked,/лимит подписки/)
+  assert.ok(!f.office.dutyLog.some(row=>row.type==='retry'))
+})
+
+test('duty nudges an idle live turn only once and ignores an office pause',async t=>{
+  const ready=Promise.withResolvers(), finish=Promise.withResolvers(), messages=[]
+  const f=fixture(t,async opts=>{
+    opts.onSteerReady(async text=>{messages.push(text)})
+    ready.resolve()
+    await finish.promise
+    return accepted()
+  })
+  enableDuty(f,'assist')
+  const task=f.card()
+  const work=f.scheduler.tick()
+  await ready.promise
+  const job=[...f.scheduler.running.values()][0]
+  job.activityAt=Date.now()-301000
+  f.office.paused=true
+  await f.scheduler.tick()
+  assert.equal(messages.length,0)
+  f.office.paused=false
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(messages.length,1)
+  job.activityAt-=301000
+  await f.scheduler.tick()
+  assert.match(task.dutyAlert.text,/Проверьте запуск/)
+  finish.resolve()
+  await work
+  assert.equal(task.dutyAlert,undefined)
+})
+
+test('disabling duty during an admin consultation discards stale advice and prevents a restart',async t=>{
+  const started=Promise.withResolvers(), release=Promise.withResolvers()
+  const f=fixture(t,async opts=>{
+    if (!opts.dutyAdmin) return {text:JSON.stringify({outcome:'blocked',summary:'Не могу проверить.'})}
+    started.resolve(opts.signal)
+    await release.promise
+    return {text:JSON.stringify({action:'advise',message:'Запоздалый ответ'})}
+  })
+  const task=f.card()
+  enableDuty(f,'assist','retry')
+  const work=f.scheduler.tick()
+  const signal=await started.promise
+  f.scheduler.duty.configure(f.office,{enabled:false,actions:[]})
+  assert.ok(signal.aborted)
+  release.resolve()
+  await work
+  assert.ok(task.held)
+  assert.equal(f.calls.length,2)
+  assert.equal(f.office.dutyLog,undefined)
+  assert.ok(!task.comments.some(c=>c.source==='duty-admin'))
+})
+
+test('duty does not repeat a denied action or answer a clarification for the user',async t=>{
+  const ready=Promise.withResolvers()
+  const f=fixture(t,async (opts,n)=>{
+    if (n===1) {
+      ready.resolve()
+      await opts.onApproval('Запустить редактор?')
+      return {text:JSON.stringify({outcome:'blocked',summary:'Запуск отклонён.'})}
+    }
+    return {text:JSON.stringify({outcome:'needs_input',summary:'Какой размер?'})}
+  })
+  enableDuty(f,'assist','retry','context','listing','location')
+  const first=f.card()
+  const work=f.scheduler.tick()
+  await ready.promise
+  f.scheduler.decideApproval(f.scheduler.approvals[0].id,false)
+  await work
+  assert.equal(f.calls.length,1)
+  assert.ok(first.held)
+  const second=f.card()
+  await f.scheduler.tick()
+  assert.equal(second.status,'Clarification')
+  assert.ok(second.dutyAlert)
+  assert.equal(f.calls.length,2)
+})
+
+test('duty records an assignment blocker once and removes the journal entries with the card',async t=>{
+  const f=fixture(t)
+  enableDuty(f,'assist')
+  const task=f.card()
+  task.tags=[]
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(f.office.dutyLog.length,1)
+  assert.equal(task.dutyAlert.text,task.blocked)
+  await f.scheduler.remove(f.office.id,task.id)
+  assert.deepEqual(f.office.dutyLog,[])
+  await f.scheduler.remove(f.office.id)
+  assert.ok(!f.scheduler.duty.config(f.office).enabled)
+})

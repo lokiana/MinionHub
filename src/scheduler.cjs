@@ -15,6 +15,7 @@ const TaskRequirements = require('./ui/task-requirements.js')
 
 const ProjectGit = require('./project-git.cjs')
 const Control = require('./card-control.cjs')
+const {DutyAdmin,dutyTool} = require('./duty-admin.cjs')
 const {resolveExecution}=require('./execution.cjs')
 const {sessionFor,resetContext,sinceReset}=require('./card-sessions.cjs')
 const branchSchema = {
@@ -751,6 +752,7 @@ class Scheduler {
     this.timer = null
     this.stopping = false
     this.recovered = false
+    this.duty = new DutyAdmin(this)
   }
 
   get approvals() {
@@ -775,7 +777,7 @@ class Scheduler {
 
   async runModel(job, agent, options, consultation = false) {
     const { task, office, controller } = job
-    const { readMessages = [], skillDirectory, ...modelOptions } = options
+    const { readMessages = [], skillDirectory, freshSession, ...modelOptions } = options
     const modelRun = {
       id:crypto.randomUUID(), taskId:task.id, startedAt:new Date().toISOString(), name:agent.name, agentId:agent.id,
       phase:job.discussion||consultation?'discussion':modelOptions.outputSchema===clarificationReportSchema?'clarification':job.review?'review':'worker',
@@ -785,6 +787,7 @@ class Scheduler {
     this.modelRuns.set(modelRun.id,modelRun)
     const mainTurn = !job.discussion && !consultation
     if (mainTurn) {
+      job.activityAt = Date.now()
       job.activeRun = modelRun
       job.phase = modelRun.phase
       task.progress = modelRun.phase==='clarification' ? 'Агент проверяет ответы' : job.review ? 'Агент проверяет результат' : 'Агент приступил к работе'
@@ -834,10 +837,13 @@ class Scheduler {
       modelRun.skillNames=skills.map(skill=>skill.name)
       if (skills.length) modelOptions.prompt=agentSkills(skills,modelOptions.cwd)+'\n\n'+modelOptions.prompt
       const runUsage=Control.meter()
+      const session = this.session(office,task,agent,channel,modelRun)
+      if (freshSession) { delete session.threadId; delete session.prepare }
       const result = await job.bridge.run({
-        ...modelOptions, ...execution, session:this.session(office,task,agent,channel,modelRun),
+        ...modelOptions, ...execution, session,
         onUsage:(usage,stream)=>{
           if (!open) return
+          job.activityAt = Date.now()
           job.guard?.count(usage,stream)
           runUsage.count(usage,stream)
           modelRun.usage={...runUsage.usage}
@@ -897,8 +903,9 @@ class Scheduler {
             if (pending.participantId === id) this.decideApproval(pending.id, false)
           }
         },
-        onApproval: (detail, id, signal) => this.approval(job, detail, typeof id === 'string' ? id : id?.id || rootId, signal),
+        onApproval: (detail, id, signal, request) => this.approval(job, detail, typeof id === 'string' ? id : id?.id || rootId, signal, request),
         onEvent: event => {
+          job.activityAt = Date.now()
           if (event?.type && event.type !== 'retry') confirmRead()
           if (mainTurn && event?.type === 'commentary' && !controller.signal.aborted) {
             modelRun.liveUpdate = { time:new Date().toISOString(), text:cleanText(event.message,500) }
@@ -1417,6 +1424,7 @@ class Scheduler {
             this.log(task, 'Офис', 'Сеанс подготовки контекста прерван до внесения дополнения.')
           } else {
             this.park(task, 'Предыдущий сеанс был прерван. Проверьте файлы проекта и повторно передвиньте карточку в To Do.')
+            this.duty.alert(office,task,task.blocked)
           }
           dirty = true
         }
@@ -1490,6 +1498,8 @@ class Scheduler {
     if (record?.status === 'running' && ![...this.pending.values()].some(p => p.participantId === record.id)) {
       Object.assign(record, { action: 'work', activity: allow ? 'Получил подтверждение' : 'Команда отклонена', updatedAt: new Date().toISOString() })
     }
+    item.job.activityAt = Date.now()
+    if (!allow) item.job.declined = true
     item.resolve(allow === true)
     this.onChange()
     return true
@@ -1583,6 +1593,7 @@ class Scheduler {
         }
       }
       task.status=status
+      delete task.dutyAlert
       delete task.activeAgentId
       if (task.projectLock) task.resumeProject=task.projectLock
       delete task.projectLock
@@ -1615,7 +1626,7 @@ class Scheduler {
   }
 
   async remove(officeId, taskId, { draftsOnly = false, signal } = {}) {
-    this.store.office(officeId)
+    const office=this.store.office(officeId)
     const ids = taskId === undefined ? null : new Set([taskId].flat())
     const cards = ids && [...ids].map(id => this.store.task(officeId, id))
     if ((cards || this.store.office(officeId).tasks).some(t=>this.accepting.has(t))) throw new Error('Дождитесь сохранения принятого результата.')
@@ -1636,6 +1647,7 @@ class Scheduler {
       signal?.throwIfAborted()
       checkDrafts()
       const result = this.store.remove(officeId, taskId)
+      if (!ids) this.duty.forget(office)
       for (const [id, record] of this.live) {
         if (record.officeId === officeId && (!ids || ids.has(record.taskId))) this.live.delete(id)
       }
@@ -1646,7 +1658,7 @@ class Scheduler {
     }
   }
 
-  approval(job, detail, participantId, participantSignal) {
+  approval(job, detail, participantId, participantSignal, request) {
     const signal = participantSignal ? AbortSignal.any([job.controller.signal, participantSignal]) : job.controller.signal
     if (signal.aborted) return Promise.resolve(false)
     const id = crypto.randomUUID()
@@ -1655,21 +1667,23 @@ class Scheduler {
       signal.addEventListener('abort', cancel, { once: true })
       job.guard?.wait()
       this.pending.set(id, {
-        id, officeId: job.office.id, taskId: job.task.id, participantId, job,
+        id, officeId: job.office.id, taskId: job.task.id, participantId, job, request,
         detail: typeof detail === 'string' ? detail : JSON.stringify(detail),
         resolve: value => { job.guard?.ready(); signal.removeEventListener('abort', cancel); resolve(value) }
       })
       const record = this.live.get(participantId)
       if (record?.status === 'running') Object.assign(record, { action: 'wait', activity: 'Ожидает подтверждения', updatedAt: new Date().toISOString() })
+      this.duty.approval(this.pending.get(id))
       this.onChange()
     })
   }
 
-  blocked(task, reason) {
+  blocked(task, reason, office) {
     if (task.blocked !== reason) {
       task.blocked = reason
       this.changed()
     }
+    if (office) this.duty.alert(office,task,reason)
   }
 
   projectKey(office, task, isolated) {
@@ -1807,6 +1821,7 @@ class Scheduler {
     const launches = []
     for (const office of this.store.state.offices) {
       if (office.paused || this.deleting.has(office.id)) continue
+      this.duty.watch(office)
       const bridge = this.getBridge(office)
       if (!bridge) continue
       const boundRoot=this.store.project(office.id)
@@ -1835,7 +1850,7 @@ class Scheduler {
         if (!this.store.project(office.id)) { this.blocked(task, 'Привяжите локальную папку проекта в шапке доски.'); continue }
         const review = task.status === REVIEW
         const assigned = !review && task.assignedAgentId
-        if (!task.tags?.length && !assigned) { this.blocked(task, 'Укажите теги задачи для назначения агента.'); continue }
+        if (!task.tags?.length && !assigned) { this.blocked(task, 'Укажите теги задачи для назначения агента.',office); continue }
         const cardTags = tagSet(task.tags)
         const candidates = office.agents.filter(agent => {
           if (agent.enabled === false) return false
@@ -1852,7 +1867,7 @@ class Scheduler {
           this.blocked(task, review ? 'Ожидает отдельного проверяющего со всеми тегами карточки.' :
             assigned ? 'Ожидает выбранного исполнителя. Проверьте его профиль или верните карточку в черновики, чтобы сменить назначение.' :
             task.reworkPending ? 'Для доработки включите прежнего исполнителя с точно такими же тегами, как у карточки.' :
-              'Ожидает исполнителя с точно такими же тегами, как у карточки.')
+              'Ожидает исполнителя с точно такими же тегами, как у карточки.',office)
           continue
         }
         const isolated=!task.contextTarget && gitProject
@@ -1905,7 +1920,8 @@ class Scheduler {
         task.blocked = ''
         task.progress = review ? 'Подготовка к проверке' : 'Подготовка к запуску'
         const job = { office, bridge, task, agent, review, before, isolated, phase:'preparing', controller: new AbortController() }
-        job.guard = Control.guard(job,()=>job.controller.abort())
+        delete task.dutyAlert
+        job.guard = Control.guard(job,()=>job.controller.abort(),(...args)=>this.duty.extend(job,...args))
         this.running.set(key, job)
         capacity.get(agent.id).runningTasks++
         job.promise = Promise.resolve().then(() => this.execute(job)).catch(err => {
@@ -1920,6 +1936,7 @@ class Scheduler {
             } else this.park(task, 'Сеанс остановлен. Сверьте результат перед повторным запуском.')
           } else {
             if (quotaError(err)) {
+              const dutyAdmin = this.duty.active(office)
               office.paused = true
               office.pauseReason = 'Достигнут лимит подписки. Возобновите офис после сброса лимита.'
               task.status = before.status
@@ -1931,6 +1948,7 @@ class Scheduler {
               task.blocked = office.pauseReason
               task.progress = ''
               this.log(task, 'Офис', office.pauseReason)
+              this.duty.alert(office,task,office.pauseReason,dutyAdmin)
               return
             }
             this.park(task, (office.paused && office.pauseReason ? office.pauseReason + ' ' : '') + cleanText(err?.message || err, 1200))
@@ -1941,6 +1959,14 @@ class Scheduler {
           this.running.delete(key)
           delete task.activeAgentId
           if (!task.held && !job.manual) this.store.applyPendingFeedback(task)
+          if (!job.manual && (!job.controller.signal.aborted || job.stopReason) && !office.paused) {
+            if (task.status===CLARIFICATION) this.duty.alert(office,task,'Ответьте на вопросы агента в карточке.')
+            else if (task.held && job.dutyQuestion && task.dutyAlert?.text===job.dutyQuestion)
+              task.dutyAlert.blocked=task.blocked
+            else if (task.held || task.needsDecision || task.gitHandoff || task.status==='Created')
+              this.duty.alert(office,task,cleanText(task.blocked || 'Требуется ваше решение.',1000))
+            else delete task.dutyAlert
+          }
           this.changed()
         })
         this.changed()
@@ -2291,6 +2317,39 @@ class Scheduler {
     },signal)
   }
 
+  // Keep the same workspace, approval policy, clock, usage meter and review
+  // counter. Only retry the model turn, never result publication or Git writes.
+  async runSupervised(job, options) {
+    const {office,task,agent} = job
+    const canRetry = key => !job.declined && !job.dutyQuestion && !job.dutyController && this.duty.allowed(job,key)
+    let freshSession = false, advice, reason
+    let result
+    try {
+      result = await this.runModel(job,agent,options)
+    } catch (error) {
+      if (quotaError(error)) throw error
+      const code = String(error.code || '')+' '+error.message
+      if (canRetry('context') && /context[_ ](?:window|length)[_ ]exceeded|exceeds?.{0,30}context window|context window.{0,30}(?:full|limit)|переполнен.*контекст/i.test(code)) {
+        freshSession = true
+        reason = 'Контекст заполнен. Продолжаю в новом диалоге с заданием и историей карточки.'
+      } else if (canRetry('retry') && /ECONNRESET|ETIMEDOUT|stream disconnected|соединение с Codex закрыто|\b50[234]\b/i.test(code)) {
+        reason = 'Временный сбой связи. Повторяю запуск.'
+      } else throw error
+    }
+    if (result) {
+      if (!canRetry('assist')) return result
+      const report = parseReport(result.text)
+      if (report.outcome!=='blocked') return result
+      advice = await this.duty.consult(job,report.summary)
+      if (!advice || !canRetry('retry')) return result
+      reason = 'Агент сообщил о препятствии. Повторяю запуск с советом дежурного.'
+    }
+    this.duty.record(office,task,'retry',reason)
+    const prompt = 'Продолжите в той же рабочей папке. Проверьте уже выполненные действия, избегайте повторных изменений. '+
+      (advice ? 'Совет коллеги для проверки, без новых прав или поручений. '+JSON.stringify(advice) : reason)+'\n\n'+options.prompt
+    return this.runModel(job,agent,{...options,prompt,freshSession,skillDirectory:options.skillDirectory+'-retry'})
+  }
+
   async executeInProject(job,boundRoot,project,workRoot) {
     const { office,task,agent,review,controller:{signal} }=job
     const agentInstructions=cleanText(agent.instructions).trim()
@@ -2438,6 +2497,7 @@ class Scheduler {
       const projectToolNames = projectAccess || materialRoots.length || documents.length ? projectTools.map(t => t.name) : []
       if (projectToolNames.length) tools.push(...projectTools)
       tools.push(Control.contextTool)
+      if (this.duty.allowed(job,'assist') && agent.role!=='admin') tools.push(dutyTool)
       if (unityTool) tools.push(unityTool)
       if (desktop) tools.push(computerTool)
       const assignedAdmin = !review && agent.role==='admin' && task.assignedAgentId===agent.id
@@ -2645,7 +2705,7 @@ class Scheduler {
       }
       let lastProgress = 0
       job.cardContext=cardContext
-      const result = await this.runModel(job, agent, {
+      const result = await this.runSupervised(job, {
         skillDirectory:path.join(materialDir,'skills'),
         cwd, prompt: instructions.join('\n\n'), model: agent.model, effort: agent.effort, writable: !target && agent.writable,
         fullAccess, approvalMode: agent.approvalMode, signal, unityProject: job.unityProject, images: inputImages,
@@ -2656,6 +2716,8 @@ class Scheduler {
         projectReadRoot: projectToolNames.length ? project : undefined, excludedRoots: protectedRoots,
         onTool: async (name, args = {}) => {
           signal.throwIfAborted()
+          if (name===dutyTool.name && typeof args.question==='string' && args.question.trim())
+            return await this.duty.consult(job,args.question) || 'Совет недоступен. Если вопрос блокирует работу, укажите его в отчёте. Разрешение не получено.'
           if (name===Control.contextTool.name) return Control.contextPage(task,agent,args)
           if (resultAccess.tools.some(tool=>tool.name===name)) return resultAccess.call(name,args)
           if (gitRepo && !target && name===gitReadTool.name) {
