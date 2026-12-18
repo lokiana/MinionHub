@@ -1909,7 +1909,7 @@ function followUpHistory(o,t) {
 const codeFilePattern=/\.(?:[cm]?[jt]sx?|py|cs|c|cpp|h|hpp|java|kt|swift|rs|go|lua|gd|shader|hlsl|glsl|css|html?|xml|json|ya?ml|toml|sql|ps1|sh|rb|php|ini|cfg|vue|svelte)$/i;
 const documentPattern=/\.(md|markdown|txt)$/i;
 const modelPattern=/\.(glb|gltf|obj|stl)$/i;
-const fileName=file=>file.relativePath||file.name;
+const fileName=file=>(file.reviewSource ? file.reviewSource.cardId+' · ' : '')+(file.relativePath||file.name);
 const fileFormat=file=>fileName(file).split('.').at(-1).toUpperCase();
 function fileSize(file) {
   if(!Number.isFinite(file.size)) return '';

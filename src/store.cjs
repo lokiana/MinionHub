@@ -1578,7 +1578,7 @@ class Store {
   acceptResult(task, versionId, gitCommit) {
     this.currentResult(task, versionId, [AWAITING_APPROVAL, 'Done']);
     if (task.status === 'Done' && task.humanDecision?.versionId === versionId) return;
-    this.saveFields(task, { status: 'Done', held: false, blocked: '', progress: 'Результат принят', humanDecision: { versionId, acceptedAt: stamp(), ...(gitCommit && {gitCommit}) } });
+    this.saveFields(task, { status: 'Done', held: false, blocked: '', revisionRequest:undefined, progress: 'Результат принят', humanDecision: { versionId, acceptedAt: stamp(), ...(gitCommit && {gitCommit}) } });
   }
   async compareResultFiles(officeId, task, pairs) {
     if (!Array.isArray(pairs) || pairs.length > 120) throw new Error('Слишком много файлов для сравнения.');
@@ -1687,6 +1687,57 @@ class Store {
       return { id, source, taskIds: active.map(task => task.id), archived: drafts?.length || 0,
         canUndo: active.length > 0 && active.every(isUnstartedDraft) };
     });
+  }
+  // Pin files on the receiving card. A new dispatch replaces only generated inputs,
+  // while rework and review reuse the exact same attachment IDs and contents.
+  attachReviewInputs(office,task,inputs) {
+    const current=task.attachments || [];
+    const attachments=current.filter(file=>!file.reviewSource);
+    const previous=new Map(current.filter(file=>file.reviewSource).map(file=>{
+      const {id,versionId,fileId}=file.reviewSource;
+      return [JSON.stringify([id,versionId,fileId]),file];
+    }));
+    const created=[];
+    const folder=ensure(path.join(this.taskDir(office.id,task.id),'inputs'));
+    try {
+      for (const {source,version} of ReviewQueue.deliveries(office,{reviewInputs:inputs})) {
+        const files=version.files.length ? version.files : version.body && !version.summaryOnly
+          ? [{name:'Результат '+source.cardId+'.md',id:null}] : [];
+        for (const file of files) {
+          const identity=JSON.stringify([source.id,version.id,file.id]);
+          const prior=previous.get(identity);
+          if (prior && fs.lstatSync(path.join(folder,key(prior.id)),{throwIfNoEntry:false})?.isFile()) {
+            attachments.push(prior);
+            previous.delete(identity);
+            continue;
+          }
+          const relativePath=resultRelativePath(file);
+          let record;
+          if (file.id===null) {
+            record={id:newId()+'.md',name:file.name,size:Buffer.byteLength(version.body)};
+            const destination=path.join(folder,record.id);
+            fs.writeFileSync(destination,version.body,{flag:'wx'});
+            created.push(destination);
+          } else {
+            const original=this.file(office.id,source.id,file.id,'output');
+            const copy=this.copyCardFile(office.id,task.id,original,file.name,false);
+            created.push(copy.destination);
+            record=copy.record;
+            if (record.size!==file.size) throw new Error('Изменился результат '+source.cardId+' — '+file.name);
+          }
+          attachments.push({...record,relativePath,sha256:file.sha256,
+            reviewSource:{id:source.id,cardId:source.cardId,versionId:version.id,fileId:file.id}});
+        }
+      }
+      if (created.length || previous.size || inputs!==task.reviewInputs) this.saveFields(task,{attachments,reviewInputs:inputs});
+    } catch (error) {
+      for (const file of created) fs.rmSync(file,{force:true});
+      throw error;
+    }
+    for (const file of previous.values()) {
+      try { fs.rmSync(path.join(folder,key(file.id)),{force:true}); }
+      catch (error) { console.warn('Не удалось убрать прежнюю копию вложения:',error.message); }
+    }
   }
   addFile(officeId, taskId, source, name, output, persist = true) {
     const task = this.task(officeId, taskId);

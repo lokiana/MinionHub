@@ -12,10 +12,10 @@ const string={type:'string'};
 const sections=cardTools.find(tool=>tool.name==='office_read_card').inputSchema.properties;
 const readTool={
   name:'office_read_card',
-  description:'Read current card, files, result, blockers, pendingPermissions, dutyAdmin settings and recent decisions, participants, assignments and available agents. Read overview before managing. Page through discussion, runs, advice, attachments or versions. Use agent for the active input or saved worker context, git for local card status or delivered file diffs.',
+  description:'Read current card, files, result, blockers, pendingPermissions, dutyAdmin settings and recent decisions, participants, assignments and available agents. Read overview before managing. Page through discussion, runs, advice, attachments or versions. Use agent for the active input or saved worker context, git for local card status or delivered file diffs. Use gitOperation delivery to check a reviewed commit against the branch before acceptance or rework.',
   inputSchema:{type:'object',additionalProperties:false,required:['cardId'],properties:{
     ...sections,section:{type:'string',enum:[...sections.section.enum,'agent','git']},
-    gitOperation:{type:'string',enum:['status','diff','staged','history']}
+    gitOperation:{type:'string',enum:['status','diff','staged','history','delivery']}
   }}
 };
 const {stages}=require('./card-control.cjs');
@@ -122,6 +122,17 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
       const operation=args.gitOperation||'status';
       const folder=await scheduler.taskWorkspace(office,task);
       check(office);
+      if (operation==='delivery') {
+        if (!delivery?.gitCommit || !delivery.gitFiles?.length || delivery.gitBranch!==task.gitBranch ||
+            delivery.gitProject!==scheduler.projectKey(office,task,true)) throw Error('Нет проверенного коммита этой карточки в текущем проекте.');
+        const tip=await ProjectGit.branchTip(bound,task.gitBranch,signal);
+        const published=await ProjectGit.acceptedCommit(bound,version.id,tip);
+        if (published) return JSON.stringify({branch:task.gitBranch,published});
+        const plan=await ProjectGit.reviewedChanges(folder,tip,scheduler.reviewedDelivery(office,task,version,delivery));
+        check(office);
+        return JSON.stringify({branch:task.gitBranch,versionId:version.id,tip,head:plan.head,
+          changes:plan.files.slice(0,100),conflicts:plan.conflicts.slice(0,100),conflictCount:plan.conflicts.length});
+      }
       const paths=(delivery?.gitFiles?.map(entry=>entry.file)||task.codeFiles||[]).map(file=>':(literal)'+file);
       if (!paths.length && !['status','history'].includes(operation)) throw new Error('Нет списка сданных файлов для сравнения.');
       const output=await ProjectGit.read(folder,operation,operation==='status'?[]:paths,signal);

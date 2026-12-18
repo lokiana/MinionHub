@@ -3715,14 +3715,21 @@ test('schedule waits for all latest reviews, stages pinned versions and never ac
   b.gitHandoff='v1'
   await f.scheduler.tick()
   assert.equal(f.calls.length,0)
+  assert.equal(end.attachments.length,0)
   delete b.gitHandoff
   await f.scheduler.tick()
   assert.equal(end.status,'Review / Testing',end.blocked)
+  assert.deepEqual(end.attachments.map(item=>item.reviewSource.cardId),[a.cardId,b.cardId])
+  const pinned=end.attachments.map(item=>item.id)
+  assert.deepEqual(pinned.map(id=>fs.readFileSync(f.store.file(f.office.id,end.id,id,'input'),'utf8')),['previous','result'])
+  const reopened=new Store(f.store.dataRoot,f.store.localRoot)
+  assert.deepEqual(reopened.task(f.office.id,end.id).attachments.map(item=>item.id),pinned)
   assert.equal(a.status,'Awaiting Approval')
   assert.equal(b.status,'Awaiting Approval')
   a.comments.push({id:'v2',result:{body:'newer'},author:'Worker'})
   await f.scheduler.tick()
   assert.equal(end.status,'Awaiting Approval',end.blocked)
+  assert.deepEqual(end.attachments.map(item=>item.id),pinned)
   assert.equal(f.calls.length,2)
 })
 
@@ -3773,4 +3780,115 @@ test('a held rig cannot be handed a draft, started early or resumed by a review 
   await f.scheduler.tick()
   assert.equal(f.calls.length,1)
   assert.equal(source.status,'Awaiting Approval')
+})
+
+for (const laterEdit of [false,true]) test('admin reconciles a reviewed chain with CRLF assets and a pinned code input, later edit: '+laterEdit,async t=>{
+  const git=(root,...args)=>require('node:child_process').execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim()
+  const f=fixture(t,opts=>{
+    const data=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    if (!opts.writable) return passedReview(opts)
+    const next=data.cardId===second.cardId
+    if (next) {
+      const input=data.reviewedInputs[0]
+      assert.equal(fs.readFileSync(path.resolve(opts.cwd,input.folder,'last-result/avatar.meta'),'utf8'),'asset\r\n')
+    }
+    if (data.gitRevision) {
+      assert.deepEqual(data.gitRevision.conflicts,['panel.cs'])
+      assert.equal(fs.readFileSync(path.join(opts.cwd,'panel.cs'),'utf8'),'user')
+      assert.equal(fs.readFileSync(path.join(opts.cwd,'extra.cs'),'utf8'),'extra')
+      fs.writeFileSync(path.join(opts.cwd,'panel.cs'),'user + second')
+      return accepted('Сверено',['panel.cs'])
+    }
+    fs.writeFileSync(path.join(opts.cwd,'avatar.meta'),'asset\r\n')
+    fs.writeFileSync(path.join(opts.cwd,'panel.cs'),next?'second':'first')
+    if (next) fs.writeFileSync(path.join(opts.cwd,'extra.cs'),'extra')
+    return accepted('Сдано',['panel.cs','avatar.meta',...(next?['extra.cs']:[])])
+  })
+  const repo=(...args)=>git(f.project,...args)
+  repo('init','-qb','shared')
+  repo('config','user.name','Test')
+  repo('config','user.email','test@example.invalid')
+  fs.writeFileSync(path.join(f.project,'.gitattributes'),'*.meta text eol=crlf\n')
+  repo('add','.gitattributes')
+  repo('commit','-qm','Initial')
+  const first=f.card({kind:'code',tags:['Код'],gitBranch:'shared'})
+  const second=f.card({kind:'code',tags:['Код'],gitBranch:'shared'})
+  const admin=adminChat(f,second)
+  await admin.read()
+  await admin.manage('schedule',{afterReview:[first.cardId]})
+  for (let i=0;i<4;i++) await f.scheduler.tick()
+  for(const task of [first,second]) assert.equal(task.status,'Awaiting Approval',task.blocked)
+  const accept=async task=>{
+    const chat=adminChat(f,task,'Прими '+task.cardId)
+    await chat.read()
+    return chat.manage('accept')
+  }
+  await accept(first)
+  if (laterEdit) {
+    fs.writeFileSync(path.join(f.project,'panel.cs'),'user')
+    repo('commit','-qam','user change')
+  }
+  const preview=await admin.read('git',{gitOperation:'delivery'})
+  assert.deepEqual(preview.conflicts,laterEdit?['panel.cs']:[])
+  assert.deepEqual(preview.changes,laterEdit?['extra.cs']:['extra.cs','panel.cs'])
+  const base=repo('rev-parse','HEAD')
+  if (laterEdit) {
+    await assert.rejects(accept(second),/тот же файл/)
+    const old=second.comments.findLast(c=>c.result).result.gitCommit
+    await admin.read()
+    await admin.manage('revise',{instruction:'Сохрани обе правки'})
+    await f.scheduler.tick()
+    assert.equal(second.status,'Review / Testing',second.blocked)
+    assert.equal(repo('rev-parse','HEAD'),base)
+    assert.equal(repo('show',old+':panel.cs'),'second')
+    await f.scheduler.tick()
+    assert.equal(second.status,'Awaiting Approval',second.blocked)
+  }
+  await accept(second)
+  assert.equal(second.status,'Done')
+  assert.equal(repo('show','HEAD:panel.cs'),laterEdit?'user + second':'second')
+  assert.equal(repo('diff','--name-only',base,'HEAD'),'extra.cs\npanel.cs')
+  assert.equal(repo('status','--porcelain'),'')
+})
+
+test('dispatch replaces obsolete reviewed attachments atomically and keeps manual files',async t=>{
+  const f=fixture(t)
+  const a=f.card(),b=f.card(),end=f.card()
+  end.status='Created'
+  const file=path.join(f.project,'asset.txt')
+  fs.writeFileSync(file,'manual')
+  const manual=f.store.addFile(f.office.id,end.id,file,'asset.txt',false)
+  function result(task,id,text) {
+    fs.writeFileSync(file,text)
+    const record=f.store.addOutput(f.office.id,task.id,file,'asset.txt')
+    Object.assign(record,{batchId:id,relativePath:'nested/asset.txt'})
+    task.comments.push({id,author:'Worker',result:{batchId:id}},{source:'review',outcome:'complete'})
+    task.status='Awaiting Approval'
+    return record
+  }
+  result(a,'v1','first')
+  result(b,'other','second')
+  const queue=require('../src/review-queue.cjs')
+  queue.setDependencies(f.office,end,[a.cardId,b.cardId])
+  const pin=()=>f.store.attachReviewInputs(f.office,end,queue.readiness(f.office,end).inputs)
+  pin()
+  const initial=end.attachments.slice()
+  const contents=()=>end.attachments.map(item=>fs.readFileSync(f.store.file(f.office.id,end.id,item.id,'input'),'utf8'))
+  assert.deepEqual(contents(),['manual','first','second'])
+  pin()
+  assert.deepEqual(end.attachments,initial)
+  result(a,'v2','updated')
+  const missing=result(b,'new','replacement')
+  const source=f.store.file(f.office.id,b.id,missing.id,'output')
+  fs.unlinkSync(source)
+  assert.throws(pin,/ENOENT/)
+  assert.deepEqual(end.attachments,initial)
+  assert.equal(fs.readdirSync(path.join(f.store.taskDir(f.office.id,end.id),'inputs')).length,3)
+  fs.writeFileSync(source,'replacement')
+  pin()
+  assert.deepEqual(contents(),['manual','updated','replacement'])
+  assert.equal(end.attachments[0],manual)
+  assert.equal(end.attachments[1].reviewSource.versionId,'v2')
+  assert.equal(end.attachments[2].reviewSource.cardId,b.cardId)
+  assert.equal(fs.readdirSync(path.join(f.store.taskDir(f.office.id,end.id),'inputs')).length,3)
 })

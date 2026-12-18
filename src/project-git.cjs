@@ -142,7 +142,7 @@ async function commonDirectory(root,signal) {
 async function headCommit(root,signal) {
   return (await git(root,['rev-parse','HEAD'],signal)).trim();
 }
-async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=false,snapshot=false,reviewed}={}) {
+async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=false,snapshot=false,reviewed,rework}={}) {
   if (snapshot && await current(folder,signal)===branch) await releaseBranch(root,localRoot,folder,branch);
   const active=await current(folder,signal);
   if (active===branch) return active;
@@ -160,6 +160,11 @@ async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=f
     return '';
   })).trim();
   const diverged=common!==head && common!==tip;
+  if (rework && head!==tip && common!==head && head.startsWith(rework.delivery.gitCommit) &&
+      (diverged || await acceptedCommit(folder,rework.versionId,head)===head)) {
+    await prepareRevision(folder,branch,tip,rework,signal);
+    return '';
+  }
   if (diverged && (!reviewed || holder || allowDetached)) {
     throw new Error('История рабочей папки разошлась с веткой '+branch+'. Сверьте коммиты в '+folder+'.');
   }
@@ -169,7 +174,7 @@ async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=f
   if (ahead && (await changes(folder,[],signal)).length) {
     throw new Error('В рабочей папке карточки есть отдельные коммиты и незакоммиченные правки. Сохраните правки перед переносом коммитов в '+branch+': '+folder+'.');
   }
-  const target=diverged ? await reviewedTarget(folder,tip,reviewed.versionId,reviewed.delivery) : head;
+  const target=diverged ? await reviewedTarget(folder,tip,reviewed) : head;
   if (diverged) reviewed.validate();
   try {
     await git(folder,['switch','--no-overwrite-ignore',...(detached ? ['--detach',tip] : ['--no-guess',branch])],signal);
@@ -373,36 +378,88 @@ async function acceptedCommit(root,versionId,tip) {
   const out=await git(root,['log','-1','--format=%H','--fixed-strings','--grep=MinionHub-Result: '+versionId,tip,'--']);
   return out.trim();
 }
-// Only a single verified delivery may follow advances made by sibling cards.
-// Build the combined tree without touching either checkout or leaving a merge in progress.
-async function reviewedTarget(folder,tip,versionId,delivery) {
+async function diffFiles(folder,a,b) {
+  return (await git(folder,['diff-tree','--no-commit-id','--no-renames','--name-only','-r','-z',a,b])).split('\0').filter(Boolean);
+}
+
+// Validate the whole detached commit, including files that the branch already contains.
+// Only the accepted input version pinned by this card can authorize a subsequent edit.
+async function reviewedChanges(folder,tip,{versionId,delivery,snapshot,inputs=[]}) {
   const head=await headCommit(folder);
   const parent=(await git(folder,['show','-s','--format=%P',head])).trim();
   if (!tip || !/^[a-f0-9]{40,64}$/.test(parent) || !head.startsWith(delivery.gitCommit) ||
       await acceptedCommit(folder,versionId,head)!==head || !(await reachableCommit(folder,parent,tip))) {
     throw new Error('Коммит карточки не продолжает историю выбранной ветки. Сверьте историю.');
   }
-  const diff=async (a,b)=>(await git(folder,['diff-tree','--no-commit-id','--no-renames','--name-only','-r','-z',a,b])).split('\0').filter(Boolean);
-  const files=await diff(parent,head);
+  const files=await diffFiles(folder,parent,head);
   const manifest=new Map(delivery.gitFiles.map(entry=>[entry.file,entry]));
   for (const file of files) {
-    if (!manifest.has(file) || !await matchesCommittedFile(folder,head,manifest.get(file))) {
+    const entry=manifest.get(file);
+    if (!entry) throw new Error('Файл отсутствует в проверенной версии: '+file);
+    let source=snapshot?.(entry);
+    // Some generated files have no archive. Only use working bytes if the reviewed stamp still matches.
+    if (!source && /^(file|executable):/.test(entry.stamp) && await fileStamp(folder,file)===entry.stamp) {
+      source=path.join(folder,file);
+    }
+    if (!await matchesCommittedFile(folder,head,entry,source)) {
       throw new Error('Состав коммита отличается от проверенной версии: '+file);
     }
   }
-  if (parent===tip) return head;
-  const changed=new Set(await diff(parent,tip));
-  const conflict=files.find(file=>changed.has(file));
-  if (conflict) throw new Error('В общей ветке изменён тот же файл: '+conflict+'. Сверьте обе версии перед приёмкой.');
-  const tree=(await git(folder,['merge-tree','--write-tree',tip,head])).trim();
-  const combined=await diff(tip,tree);
-  if (combined.length!==files.length || combined.some((file,i)=>file!==files[i])) {
-    throw new Error('Объединение затрагивает файлы вне проверенного результата.');
+  if (parent===tip) return {head,parent,files,conflicts:[]};
+  const changed=new Set(await diffFiles(folder,parent,tip));
+  const different=new Set(await diffFiles(folder,tip,head));
+  const pending=files.filter(file=>different.has(file));
+  const conflicts=new Set(pending.filter(file=>changed.has(file)));
+  for (const input of inputs) {
+    if (!conflicts.size) break;
+    const receipt=await reachableCommit(folder,input.commit,tip);
+    if (!receipt || await acceptedCommit(folder,input.versionId,receipt)!==receipt) continue;
+    const later=new Set(await diffFiles(folder,receipt,tip));
+    for (const {file} of input.files) if (!later.has(file)) conflicts.delete(file);
   }
-  for (const file of files) {
-    if (!await matchesCommittedFile(folder,tree,manifest.get(file))) throw new Error('При объединении изменился файл: '+file);
+  return {head,parent,files:pending.filter(file=>!conflicts.has(file)),conflicts:[...conflicts]};
+}
+
+// Overlay only approved paths on the current tip. Git copies the exact modes and blobs
+// (including deletions and LFS pointers) without running merge drivers or touching a checkout.
+async function combinedTree(folder,tip,{head,files}) {
+  const tmp=await fs.promises.mkdtemp(path.join(os.tmpdir(),'minion-review-'));
+  const index=args=>git(folder,args,undefined,undefined,path.join(tmp,'index'));
+  try {
+    await index(['read-tree',tip]);
+    if (files.length) await index(['--literal-pathspecs','restore','--staged','--source='+head,'--',...files]);
+    const tree=(await index(['write-tree'])).trim();
+    const combined=await diffFiles(folder,tip,tree);
+    const different=new Set(await diffFiles(folder,tree,head));
+    if (combined.length!==files.length || combined.some((file,i)=>file!==files[i] || different.has(file))) {
+      throw new Error('Объединение затрагивает файлы вне проверенного результата.');
+    }
+    return tree;
+  } finally { await fs.promises.rm(tmp,{recursive:true,force:true}); }
+}
+
+async function reviewedTarget(folder,tip,reviewed) {
+  const plan=await reviewedChanges(folder,tip,reviewed);
+  if (plan.parent===tip) return plan.head;
+  if (plan.conflicts.length) throw new Error('В общей ветке изменён тот же файл: '+plan.conflicts[0]+'. Отправьте карточку на доработку для сверки версий.');
+  const tree=await combinedTree(folder,tip,plan);
+  return (await git(folder,['commit-tree',tree,'-p',tip,'-p',plan.head,'-m','MinionHub-Result: '+reviewed.versionId])).trim();
+}
+
+// Reopen a reviewed delivery as local edits on top of the new base, never on the shared ref.
+async function prepareRevision(folder,branch,tip,rework,signal) {
+  const plan=await reviewedChanges(folder,tip,rework);
+  const tree=await combinedTree(folder,tip,plan);
+  const target=(await git(folder,['commit-tree',tree,'-p',tip,'-p',plan.head,'-m','MinionHub revision workspace'],signal)).trim();
+  if (await current(folder,signal) || await headCommit(folder,signal)!==plan.head ||
+      await branchTip(folder,branch,signal)!==tip || (await changes(folder,[],signal)).length) {
+    throw new Error('Рабочая папка или ветка изменилась. Сохраните местные правки до доработки.');
   }
-  return (await git(folder,['commit-tree',tree,'-p',tip,'-p',head,'-m','MinionHub-Result: '+versionId])).trim();
+  // Keep the previous committed version reachable even after the checkout reflog expires.
+  await git(folder,['update-ref','refs/minionhub/revisions/'+plan.head,plan.head],signal);
+  await git(folder,['switch','--detach','--no-overwrite-ignore',target],signal);
+  await git(folder,['reset','--mixed','--no-refresh',tip]);
+  rework.prepared={previousCommit:plan.head,base:tip,conflicts:plan.conflicts,files:plan.files};
 }
 
 // Build a tree from the accepted archive without staging anything in the user's index.
@@ -421,8 +478,7 @@ async function commitArtifacts(root,branch,versionId,title,base,artifacts,valida
         await index(['update-index','--add','--cacheinfo',mode,oid,file]);
       }
       const tree=(await index(['write-tree'])).trim();
-      const diff=async(a,b)=>(await git(root,['diff-tree','--no-commit-id','--no-renames','--name-only','-r','-z',a,b])).split('\0').filter(Boolean);
-      const changed=await diff(tip,tree);
+      const changed=await diffFiles(root,tip,tree);
       if (changed.some(file=>!entries.has(file))) throw new Error('Путь результата пересекается с другим файлом проекта.');
       const rows=(await git(root,['--literal-pathspecs','ls-tree','-r','-z',tree,'--',...entries.keys()])).split('\0').filter(Boolean);
       if (rows.length!==entries.size || rows.some(row=>{
@@ -438,7 +494,7 @@ async function commitArtifacts(root,branch,versionId,title,base,artifacts,valida
       // An old archive without a base may only add files. Never replace a sibling's work.
       if (base!==tip) {
         if (base && !await reachableCommit(root,base,tip)) throw new Error('История ветки изменилась после начала работы над карточкой.');
-        const touched=base ? new Set(await diff(base,tip)) : new Set((await git(root,
+        const touched=base ? new Set(await diffFiles(root,base,tip)) : new Set((await git(root,
           ['--literal-pathspecs','ls-tree','--name-only','-r','-z',tip,'--',...changed])).split('\0'));
         const conflict=changed.find(file=>touched.has(file));
         if (conflict) throw new Error('В общей ветке изменён тот же файл: '+conflict+'. Сверьте версии перед приёмкой.');
@@ -471,12 +527,12 @@ async function advanceCheckout(root,branch,tip,target,validate) {
   }
 }
 
-async function publishReviewed(root,folder,branch,versionId,delivery,validate) {
+async function publishReviewed(root,folder,branch,reviewed) {
   return mutate(root,async()=>{
     const tip=await branchTip(root,branch);
-    const target=await reviewedTarget(folder,tip,versionId,delivery);
+    const target=await reviewedTarget(folder,tip,reviewed);
     if ((await changes(folder)).length) throw new Error('В рабочем дереве карточки остались незакоммиченные изменения.');
-    await advanceCheckout(root,branch,tip,target,validate);
+    await advanceCheckout(root,branch,tip,target,reviewed.validate);
     if (await branchTip(root,branch)!==target) throw new Error('Git не подтвердил перенос коммита в ветку.');
     return target;
   });
@@ -528,4 +584,4 @@ async function read(root,op,paths=[],signal) {
   if (op==='diff' || op==='staged') return (await git(root,['diff','--no-ext-diff','--no-textconv',...(op==='staged'?['--cached']:[]),'--',...paths],signal)).slice(0,32000);
   throw new Error('Неизвестная операция Git.');
 }
-module.exports={git,mutate,registeredTrees,draftFields,commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,commitArtifacts,publishReviewed,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
+module.exports={git,mutate,registeredTrees,draftFields,commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,commitArtifacts,publishReviewed,reviewedChanges,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
