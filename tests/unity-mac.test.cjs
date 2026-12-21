@@ -45,6 +45,8 @@ function fixture(t) {
   });
   const events = new EventEmitter();
   const spawn = t.mock.method(cp, 'spawn', (exe, args, opts) => {
+    // Covers all six Editor operations and both standalone GPU passes.
+    assert.equal(args.filter(arg => arg === '-disableAudio').length, 1);
     const child = new EventEmitter();
     child.kill = () => setImmediate(() => child.emit('close', null));
     const output = opts.env.MINIONHUB_OUTPUT;

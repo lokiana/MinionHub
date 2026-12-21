@@ -2,11 +2,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const cp = require('node:child_process');
+const { snapshot, spawnUnity } = require('./unity-runner.cjs');
 const { addAbortListener } = require('node:events');
 
 const unityTestTool = {
   name: 'office_unity_tests',
-  description: 'Run Unity Test Framework in the bound Windows project using the matching installed desktop Editor. Call the tool directly. The office applies the agent’s approval setting. Use one fixture/test name or one assembly for a focused run. No shell commands.',
+  description: 'Run Unity Test Framework with audio output muted in a disposable copy of the bound Windows project using the matching installed desktop Editor. Call the tool directly. The office applies the agent’s approval setting. Use one fixture/test name or one assembly for a focused run. No shell commands.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['platform'], properties: {
     platform: { type: 'string', enum: ['EditMode', 'PlayMode'] },
     testFilter: { type: 'string', description: 'One positive test name, fixture or namespace.' },
@@ -128,7 +129,7 @@ function execute(binary, project, args, signal, temp) {
     // UPM resolves its machine-wide upmconfig.toml through ALLUSERSPROFILE.
     const commonProfile = process.env.ALLUSERSPROFILE || process.env.ProgramData;
     if (commonProfile) env.ALLUSERSPROFILE = commonProfile;
-    const child = cp.spawn(binary, argv, { cwd: project, env, windowsHide: true, shell: false, stdio: 'ignore' });
+    const child = spawnUnity(binary, argv, { cwd: project, env, windowsHide: true, shell: false, stdio: 'ignore' });
     let stopReason, offset = 0, recent = '', refused = false, collision = false, disposed = false;
     let packageFailure = false, compilerError = '';
     function stop(reason) {
@@ -174,7 +175,7 @@ function execute(binary, project, args, signal, temp) {
 }
 // Different offices may share a project and the same per-user licensing client.
 let queue = Promise.resolve();
-async function runUnityTests({ project, args, signal, approvalMode, onApproval, onStart }) {
+async function runUnityTests({ project, args, signal, approvalMode, onApproval, onStart, excluded }) {
   signal?.throwIfAborted();
   validateScope(args);
   args = { ...args };
@@ -189,7 +190,7 @@ async function runUnityTests({ project, args, signal, approvalMode, onApproval, 
     const scope = args.testFilter || args.assembly || 'все тесты';
     const prompt = ['Запустить тесты Unity под вашей учётной записью Windows?', 'Редактор: ' + binary,
       'Проект: ' + root, 'Проверка: ' + args.platform + ' · ' + scope,
-      'Редактор загрузит проект и выполнит его код с правами текущего пользователя.'].join('\n');
+      'Редактор откроет временную копию без звука и выполнит код проекта с правами текущего пользователя.'].join('\n');
     const request = {kind:'unity',operation:args.platform,version,versionChanged:false};
     if (typeof onApproval !== 'function' || await waitForSignal(Promise.resolve(onApproval(prompt,request)), signal) !== true) {
       signal?.throwIfAborted();
@@ -205,9 +206,16 @@ async function runUnityTests({ project, args, signal, approvalMode, onApproval, 
     if (fs.realpathSync.native(binary) !== binary || editorStamp(binary) !== stamp) throw new Error('Перед запуском изменился файл редактора Unity.');
     checkProjectLock(root);
     onStart?.();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'MinionHub-Unity-'));
-    try { return await execute(binary, root, args, signal, dir); }
-    finally { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'MinionHub-Unity-'));
+    try {
+      const copy = path.join(dir, 'Project');
+      await snapshot({ project: root, excluded, signal }, copy);
+      signal?.throwIfAborted();
+      if (editorVersion(copy) !== version || editorVersion(root) !== version)
+        throw new Error('Перед запуском изменилась версия проекта Unity.');
+      if (editorStamp(binary) !== stamp) throw new Error('Перед запуском изменился файл редактора Unity.');
+      return await execute(binary, copy, args, signal, dir);
+    } finally { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
   });
   queue = run.catch(() => {});
   // A cancelled card waiting behind another office can return immediately. Its

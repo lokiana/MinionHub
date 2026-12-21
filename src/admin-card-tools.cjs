@@ -1,7 +1,9 @@
 'use strict';
 
+const fs=require('node:fs');
+const path=require('node:path');
 const {createHash}=require('node:crypto');
-const {AWAITING_APPROVAL,required}=require('./store.cjs');
+const {AWAITING_APPROVAL,required,checkDraftWorkspace,releaseDraftWorkspace}=require('./store.cjs');
 const {resultVersions}=require('./results.cjs');
 const {readCard,cardTools}=require('./card-context.cjs');
 const ProjectGit=require('./project-git.cjs');
@@ -20,10 +22,10 @@ const readTool={
 };
 const {stages}=require('./card-control.cjs');
 const ReviewQueue=require('./review-queue.cjs');
-const actions=['schedule','move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
+const actions=['reset_workspace','schedule','move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
 const manageTool={
   name:'office_manage_card',
-  description:'Apply one requested intervention immediately after reading the card overview. schedule puts a draft or queued card in To Do after all afterReview cards pass review. It can resume a held queue entry when explicitly requested. Use [] for immediate dispatch. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. For revise/restart only, optionally replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
+  description:'Apply one requested intervention immediately after reading the card overview. reset_workspace discards only the managed Git worktree and worker context of an idle draft without results, keeping inputs, dependencies and pause. Only on explicit user request to discard working files. schedule puts a draft or queued card in To Do after each afterReview card passes review or its current delivery is accepted by the user. It can resume a held queue entry when explicitly requested. Use [] for immediate dispatch. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. For revise/restart only, optionally replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
   inputSchema:{type:'object',additionalProperties:false,required:['cardId','operation'],properties:{
     afterReview:{type:'array',items:string},cardId:string,operation:{type:'string',enum:actions},status:{type:'string',enum:stages},hold:{type:'boolean'},instruction:{type:'string',description:'Specific guidance or answer, optional for move, pause, retry_git and accept.'},
     questionId:string,assignedAgentId:string,reviewerId:string,title:string,description:string,criteria:{type:'array',items:string}
@@ -84,7 +86,7 @@ function acceptanceRequest(latest,agent,cardId) {
   throw new Error('Для приёмки нужна прямая команда «Прими '+cardId+'» или «Перенеси '+cardId+' в Готово» в последнем сообщении.');
 }
 
-function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
+function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmGit}) {
   const viewed=new Map();
   const bound=store.project(officeId);
   function check(office) {
@@ -153,15 +155,55 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
     const participants=scheduler.participants.filter(row=>row.officeId===officeId && row.taskId===task.id && row.status==='running' && !row.endedAt)
       .map(({name,agentId,kind,model,action,activity,updatedAt})=>({name,agentId,kind,model,action,activity,updatedAt}));
     return JSON.stringify({...base,...JSON.parse(readCard(task,{})),...summary(task,office),agents,participants,
-      attempts:task.attempts,canSteer:!!job?.steer,
+      gitBranch:task.gitBranch,hasWorkspace:!!task.managedWorktreeId,attempts:task.attempts,canSteer:!!job?.steer,
       afterReview:task.afterReview?.map(d=>d.cardId),waitingForReview:ReviewQueue.readiness(office,task).waiting,
       projectModels,pendingPermissions,dutyAdmin:{enabled,active:!!scheduler.duty.active(office),adminId:assigned,actions,
         decisions:office.dutyLog?.filter(row=>row.taskId===task.id).slice(-5)||[]},
       paused:office.paused,pauseReason:office.pauseReason,question:currentQuestion(task),
       revision:task.comments.find(c=>c.id===(task.pendingFeedback||task.revisionRequest))?.text,
       latestReview:task.comments.findLast(c=>c.source==='review')?.text,requestedReviewerId:task.requestedReviewerId,
-      versionId:version?.id,gitCommit:task.humanDecision?.gitCommit || delivery?.gitCommit,gitFiles:delivery?.gitFiles?.slice(0,100).map(({file,mixed})=>({file,mixed})),
+      versionId:version?.id,acceptedVersionId:task.status==='Done' ? task.humanDecision?.versionId : undefined,gitCommit:task.humanDecision?.gitCommit || delivery?.gitCommit,gitFiles:delivery?.gitFiles?.slice(0,100).map(({file,mixed})=>({file,mixed})),
       relatedCards:office.tasks.filter(t=>task.relatedIds?.includes(t.id)).map(t=>t.cardId),contextTarget:task.contextTarget});
+  }
+
+  async function resetWorkspace(office,task,agent) {
+    const branch=task.gitBranch, managedId=task.managedWorktreeId;
+    const validate=()=>{
+      check(office);
+      checkDraftWorkspace(task);
+      if (!managedId || !branch || (task.branchWorkspace!==branch && task.worktreeBranch!==branch) ||
+          store.state.offices.some(o=>o.tasks.some(t=>t!==task && t.managedWorktreeId===managedId))) {
+        throw Error('Нет отдельной рабочей папки этой карточки.');
+      }
+      if (!office.tasks.includes(task) || scheduler.running.has(officeId+'/'+task.id) ||
+          scheduler.accepting.has(task) || scheduler.moving.has(task) ||
+          scheduler.activeModelRuns.some(run=>run.taskId===task.id) || viewed.get(task)!==snapshot(task)) {
+        throw Error('Карточка занята или изменилась. Прочитайте её заново.');
+      }
+    };
+    validate();
+    const command=latest.trim().toLowerCase().replace(/[.!]+$/u,'').replace(/\s+/gu,' ');
+    const direct=['очисти рабочую папку ','удали рабочую папку ','очисти рабочие файлы ','discard workspace ']
+      .some(prefix=>command===prefix+task.cardId.toLowerCase());
+    if ((!direct || agent.approvalMode==='ask') && !await confirmGit?.('Удалить изолированную рабочую папку '+task.cardId+' ('+branch+') со всеми незакоммиченными файлами и сбросить контекст исполнителя? Отменить удаление нельзя. Основная папка, ветки и вложения сохранятся.')) {
+      throw Error('Очистка не подтверждена. Прямая команда — «Очисти рабочую папку '+task.cardId+'».');
+    }
+    validate();
+    await ProjectGit.mutate(bound,async()=>{
+      await ProjectGit.discardCardWorktree({root:store.materialProject(officeId),localRoot:store.localRoot,
+        officeId,taskId:task.id,branch,managedId,signal,validate:()=>{
+          validate();
+          // Persist the unbound draft before deleting files. A failed save must leave Git intact.
+          store.saveFields(task,releaseDraftWorkspace(task));
+        }});
+      const dir=store.workDir(officeId,task.id);
+      for (const name of ['git-draft.json','worker-context.json']) fs.rmSync(path.join(dir,name),{force:true});
+      store.updateTaskMessages(task,()=>store.addInstruction(task,'Удалена рабочая папка карточки для ветки '+branch+'.',
+        {agent,operation:'reset_workspace'}));
+    });
+    viewed.delete(task);
+    scheduler.onChange();
+    return JSON.stringify({operation:'reset_workspace',cardId:task.cardId,status:task.status,held:!!task.held,gitBranch:branch,hasWorkspace:false});
   }
 
   async function manage(office,task,args) {
@@ -173,6 +215,7 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
     if (scheduler.accepting.has(task) || ProjectGit.busy(bound) || (task.pendingFeedback && !['pause','move'].includes(operation)) || job?.controller.signal.aborted) {
       throw new Error('Уже выполняется сохранение или изменение этой карточки.');
     }
+    if (operation==='reset_workspace') return resetWorkspace(office,task,agent);
     const gate=ReviewQueue.readiness(office,task);
     const launch=operation==='schedule' || operation==='revise' || operation==='restart' ||
       (operation==='move' && !args.hold && ['To Do','In Progress',REVIEW].includes(args.status));
@@ -181,14 +224,14 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal}) {
     if (gate.reason && launch && operation!=='schedule') throw Error(gate.reason);
     if (operation==='schedule') {
       if (gate.reason && task.afterReview.some(d=>!args.afterReview?.includes(d.cardId)))
-        throw Error('Нельзя снять ожидание незавершённого ревью. '+gate.reason);
+        throw Error('Нельзя пропустить предыдущий этап. '+gate.reason);
       if (!['Created','To Do'].includes(task.status) || job || task.activeAgentId || task.gitHandoff || task.needsDecision)
         throw Error('Настроить порядок можно только для свободной карточки в черновиках или очереди.');
       store.updateTaskMessages(task,()=>{
         ReviewQueue.setDependencies(office,task,args.afterReview);
         store.queueTask(task,agent.name);
         task.blocked=ReviewQueue.readiness(office,task).reason;
-        store.addInstruction(task,task.afterReview.length ? 'Запуск после ревью · '+task.afterReview.map(d=>d.cardId).join(', ') : 'Запуск без ожидания предыдущих этапов.',{agent,operation});
+        store.addInstruction(task,task.afterReview.length ? 'Запуск после ревью или приёмки · '+task.afterReview.map(d=>d.cardId).join(', ') : 'Запуск без ожидания предыдущих этапов.',{agent,operation});
       });
       viewed.delete(task);
       scheduler.onChange();

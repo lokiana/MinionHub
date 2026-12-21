@@ -26,15 +26,17 @@ function setDependencies(office,task,labels,batch=[]) {
   delete task.reviewInputs;
 }
 
-// Only the last review of the current delivery counts. A manual transfer to
-// Awaiting Approval, an escalation or a previous version cannot satisfy the gate.
+// Explicit acceptance of this delivery supersedes an interrupted or negative review.
+// A column change alone or a decision about an older version does not qualify.
 function reviewedVersion(task) {
   if (!task || !['Awaiting Approval','Done'].includes(task.status) || task.activeAgentId ||
       task.held || task.needsDecision || task.pendingFeedback || task.gitHandoff) return;
   const delivery=task.comments.findLastIndex(c=>c.result);
   if (delivery<0) return;
+  const versionId=task.comments[delivery].id;
+  if (task.status==='Done' && task.humanDecision?.versionId===versionId) return versionId;
   const review=task.comments.slice(delivery+1).findLast(c=>c.source==='review');
-  if (review?.outcome==='complete' && !review.manualDecision && !review.checks?.some(c=>c.status!=='passed')) return task.comments[delivery].id;
+  if (review?.outcome==='complete' && !review.manualDecision && !review.checks?.some(c=>c.status!=='passed')) return versionId;
 }
 
 function canTransfer(task,file) {
@@ -52,7 +54,7 @@ function readiness(office,task) {
     if (versionId) inputs.push({...entry,versionId});
     else waiting.push(source?.cardId || entry.cardId+' (удалена)');
   }
-  return {inputs,waiting,reason:waiting.length?'Ожидает успешного ревью · '+waiting.join(', '):''};
+  return {inputs,waiting,reason:waiting.length?'Ожидает ревью или вашей приёмки · '+waiting.join(', '):''};
 }
 
 // Pin the delivery for this run, rework and independent review, even if a newer

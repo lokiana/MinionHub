@@ -61,6 +61,21 @@ function finish(mock, threadId, items) {
   mock.send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-' + threadId, status: 'completed', items } } });
 }
 
+test('native sandbox retries with a new approvalId are handled independently on the same item', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const started = once(mock.events, 'turn/start');
+  const run = mock.bridge.run({ ...input, onApproval: () => assert.fail('native permission escalation') });
+  const [{ threadId }] = await started;
+  for (const [id, approvalId] of [[901, null], [902, 'retry-id']]) {
+    mock.send({ id, method: 'item/commandExecution/requestApproval',
+      params: { threadId, turnId: 'turn-' + threadId, itemId: 'command-1', approvalId } });
+    assert.deepEqual((await mock.reply(id)).result, { decision: 'decline' });
+  }
+  finish(mock, threadId, []);
+  await run;
+});
+
 test('a failed request gives recovery advice and suppresses only identical retries within the turn', async t=>{
   const mock=harness();
   t.after(()=>mock.bridge.shutdown());

@@ -124,7 +124,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
   });
   const writableTools=admin && !consultation ? adminTools.filter(item=>project || item.name!=='office_copy_file_to_project') : [];
   const controls=admin && adminId && scheduler && !consultation &&
-    adminCardTools({store,officeId,adminId,scheduler,latest,signal});
+    adminCardTools({store,officeId,adminId,scheduler,latest,signal,confirmGit});
   function resolvePath(relative) {
     if (!project || store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта недоступна.');
     return resolveProjectPath({path:relative},project,protectedRoots);
@@ -169,7 +169,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
             if (args.kind==='output') {
               verifyTransfer=()=>{
                 if (!current.tasks.includes(task) || !ReviewQueue.canTransfer(task,record))
-                  throw Error('Передача результата доступна только после успешного ревью текущей версии '+task.cardId+'. Используйте schedule с afterReview для следующего этапа.');
+                  throw Error('Передача результата доступна только после успешного ревью или вашей приёмки текущей версии '+task.cardId+'. Используйте schedule с afterReview для следующего этапа.');
               };
               verifyTransfer();
             }

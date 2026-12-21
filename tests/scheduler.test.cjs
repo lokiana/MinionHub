@@ -3892,3 +3892,68 @@ test('dispatch replaces obsolete reviewed attachments atomically and keeps manua
   assert.equal(end.attachments[2].reviewSource.cardId,b.cardId)
   assert.equal(fs.readdirSync(path.join(f.store.taskDir(f.office.id,end.id),'inputs')).length,3)
 })
+
+test('user acceptance interrupting review starts the next card with exactly the accepted files',async t=>{
+  const started=Promise.withResolvers()
+  const f=fixture(t,async opts=>{
+    if (!opts.writable) {
+      started.resolve()
+      await new Promise(resolve=>opts.signal.addEventListener('abort',resolve,{once:true}))
+      opts.signal.throwIfAborted()
+    }
+    const data=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.equal(data.cardId,next.cardId)
+    assert.equal(data.reviewedInputs[0].versionId,'current')
+    return accepted()
+  })
+  const source=f.card(),next=f.card(),paused=f.card()
+  const queue=require('../src/review-queue.cjs')
+  for (const item of [next,paused]) queue.setDependencies(f.office,item,[source.cardId])
+  f.scheduler.hold(paused,'Остановлено вручную.')
+  const file=path.join(f.project,'result.txt')
+  for (const id of ['old','current']) {
+    fs.writeFileSync(file,id)
+    f.store.addOutput(f.office.id,source.id,file,'result.txt').batchId=id
+    source.comments.push({id,author:'Worker',result:{batchId:id}})
+  }
+  source.status='Review / Testing'
+  source.latestBatch='current'
+  const tick=f.scheduler.tick()
+  await waitForParallel(started.promise)
+  assert.deepEqual((await adminChat(f,next).read()).waitingForReview,[source.cardId])
+  await f.scheduler.route(f.office,source,{status:'Done',versionId:'current'})
+  await tick
+  assert.equal(source.comments.some(c=>c.source==='review'),false)
+  assert.equal((await adminChat(f,source).read()).acceptedVersionId,'current')
+  assert.deepEqual((await adminChat(f,next).read()).waitingForReview,[])
+  await f.scheduler.tick()
+  assert.equal(next.status,'Review / Testing',next.blocked)
+  assert.equal(next.attachments.length,1)
+  assert.equal(fs.readFileSync(f.store.file(f.office.id,next.id,next.attachments[0].id,'input'),'utf8'),'current')
+  assert.equal(paused.held,true)
+  assert.equal(paused.attachments.length,0)
+})
+
+test('only a matching final human decision overrides a negative review',()=>{
+  const queue=require('../src/review-queue.cjs')
+  const source={id:'s',cardId:'Source',status:'Done',comments:[
+    {id:'v1',result:{batchId:'old'}},
+    {id:'v2',result:{batchId:'current'}},
+    {source:'review',outcome:'changes',manualDecision:true,checks:[{status:'failed'}]}
+  ]}
+  const ready=()=>queue.readiness({tasks:[source]},{afterReview:[{id:'s'}]}).inputs.map(i=>i.versionId)
+  assert.deepEqual(ready(),[])
+  source.humanDecision={versionId:'v1'}
+  assert.deepEqual(ready(),[])
+  source.humanDecision={versionId:'v2'}
+  assert.deepEqual(ready(),['v2'])
+  assert.equal(queue.canTransfer(source,{batchId:'old'}),false)
+  assert.equal(queue.canTransfer(source,{batchId:'current'}),true)
+  for(const flag of ['held','gitHandoff','pendingFeedback','activeAgentId','needsDecision']) {
+    source[flag]=true
+    assert.deepEqual(ready(),[])
+    delete source[flag]
+  }
+  source.status='Awaiting Approval'
+  assert.deepEqual(ready(),[])
+})

@@ -34,6 +34,7 @@ function fixture(t) {
   const captures = [];
   function useEditor(action) {
     t.mock.method(cp, 'spawn', (exe, argv, options) => {
+      assert.equal(argv.filter(arg => arg === '-disableAudio').length, 1);
       const child = new EventEmitter();
       child.kill = () => setImmediate(() => child.emit('close', null));
       const request = { exe, argv, options, child, log: argv[argv.indexOf('-logFile') + 1], xml: argv[argv.indexOf('-testResults') + 1] };
@@ -71,16 +72,21 @@ test('requires approval with editor, project and scope, rejects shell arguments 
   }
   assert.equal(captures.length, 0);
 });
-test('auto starts the matched editor for the bound project without prompting, with fresh XML and a stale lock', windows, async t => {
+test('auto uses a silent disposable copy with fresh XML and skips a stale lock', windows, async t => {
   const { project, binary, run, useEditor, captures } = fixture(t);
   fs.writeFileSync(path.join(project, 'Temp', 'UnityLockfile'), '');
   useEditor(({ exe, argv, options, xml, child }) => {
     assert.equal(exe, binary);
     assert.equal(options.shell, false);
-    assert.equal(options.cwd, project);
+    const copy = path.join(path.dirname(xml), 'Project');
+    assert.equal(options.cwd, copy);
+    assert.notEqual(copy, project);
+    assert.equal(isUnityProject(copy), true);
+    assert.equal(fs.existsSync(path.join(copy, 'Temp')), false);
+    fs.writeFileSync(path.join(copy, 'Assets', 'Generated.cs'), 'temporary');
     assert.equal(options.env.OPENAI_API_KEY, undefined);
     assert.equal(options.env.ALLUSERSPROFILE, process.env.ALLUSERSPROFILE || process.env.ProgramData);
-    assert.deepEqual(argv.slice(0, 6), ['-batchmode', '-projectPath', project, '-runTests', '-testPlatform', 'PlayMode']);
+    assert.deepEqual(argv.slice(0, 7), ['-disableAudio', '-batchmode', '-projectPath', copy, '-runTests', '-testPlatform', 'PlayMode']);
     assert.deepEqual(argv.slice(-2), ['-assemblyNames', 'Arena.Tests']);
     assert(!argv.includes('-quit') && !xml.startsWith(project));
     fs.writeFileSync(xml, passed);
@@ -90,6 +96,7 @@ test('auto starts the matched editor for the bound project without prompting, wi
   await assert.rejects(run({ platform: 'PlayMode', project: 'another' }, auto));
   assert.equal(captures.length, 0);
   assert.match(await run({ platform: 'PlayMode', assembly: 'Arena.Tests' }, auto), /успешно 1/);
+  assert.equal(fs.existsSync(path.join(project, 'Assets', 'Generated.cs')), false);
   assert.equal(captures.length, 1);
   assert.equal(fs.existsSync(path.dirname(captures[0].xml)), false);
 });

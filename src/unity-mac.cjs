@@ -7,12 +7,14 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const { editorVersion, readVersionMarker, unityTestTool, validateScope, readReport, editorStamp, waitForSignal } = require('./unity.cjs');
 
+const { inside, snapshot, spawnUnity } = require('./unity-runner.cjs');
 const GPU = require('./gpu-report.cjs');
+const { verifyMacSignature } = require('./unity-mac-signature.cjs');
 const versionPattern = /^\d{1,4}\.\d{1,3}\.\d{1,4}[abfp]\d{1,4}(?:c\d{1,3})?$/;
 const operations = ['Import', 'EditMode', 'PlayMode', 'Graphics', 'GPUProfile', 'ProjectCheck'];
 const unityMacTool = {
   name: 'office_unity_check',
-  description: 'Run one macOS Unity check using the office approval settings on a fresh disposable copy including current card changes. Import checks compilation. Graphics renders the scene main camera or a built-in Metal probe and returns a PNG and metrics. GPUProfile builds a macOS Metal Development Player and runs two passes for GPU/CPU timing, memory, rendering and instancing counters. The default is the first enabled scene. Use capture for an optional local Xcode Metal trace. ProjectCheck calls only MinionHub.ProjectCheck.Run in trusted project Editor code. It must write Application.unityVersion to success.txt under MINIONHUB_OUTPUT on success, optionally metrics.csv (16 KiB) and preview.png (4 MiB), then call EditorApplication.Exit(0). MINIONHUB_SCENE supplies the optional scene. No shell or custom arguments.',
+  description: 'Run one macOS Unity check with audio output muted using the office approval settings on a fresh disposable copy including current card changes. Import checks compilation. Graphics renders the scene main camera or a built-in Metal probe and returns a PNG and metrics. GPUProfile builds a macOS Metal Development Player and runs two passes for GPU/CPU timing, memory, rendering and instancing counters. The default is the first enabled scene. Use capture for an optional local Xcode Metal trace. ProjectCheck calls only MinionHub.ProjectCheck.Run in trusted project Editor code. It must write Application.unityVersion to success.txt under MINIONHUB_OUTPUT on success, optionally metrics.csv (16 KiB) and preview.png (4 MiB), then call EditorApplication.Exit(0). MINIONHUB_SCENE supplies the optional scene. No shell or custom arguments.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['operation'], properties: {
     operation: { type: 'string', enum: operations },
     version: { type: 'string', description: 'Defaults to ProjectVersion.txt. Specify an installed version only for an intended migration of the copy.' },
@@ -64,69 +66,18 @@ async function resolveEditor(version, signal) {
   }
   const stamp = editorStamp(binary);
   const exec = (file, argv, options) => new Promise((resolve, reject) => {
-    cp.execFile(file, argv, options, (err, stdout) => err ? reject(err) : resolve(stdout));
+    cp.execFile(file, argv, options, (err, stdout, stderr) => err ? reject(Object.assign(err, { stdout, stderr })) : resolve(stdout));
   });
   const opts = { signal, timeout: 90000, env: { PATH: '/usr/bin:/bin' } };
   const plist = path.join(contents, 'Info.plist');
   const stdout = await exec('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', plist], opts);
   if (stdout.trim().split(/\s+/).at(-1) !== version) throw new Error('Версия установленного редактора Unity не совпадает.');
   try {
-    await exec('/usr/bin/codesign', ['--verify', '-R=anchor apple generic and certificate leaf[subject.OU] = "9QW8UQUTAA" and identifier "com.unity3d.UnityEditor5.x"', binary], opts);
+    const checkModule = await verifyMacSignature(binary, version, exec, opts);
+    return { binary, stamp, checkModule };
   } catch (error) {
     signal?.throwIfAborted();
     throw new Error('macOS не подтвердила подпись Unity Technologies у редактора ' + version + '.', { cause: error });
-  }
-  return { binary, stamp };
-}
-
-function inside(root, file) {
-  const rel = path.relative(root, file);
-  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
-}
-
-// Copy-on-write on APFS. Never hard-link writable files to a checkout.
-// Direct code and branch FX already live in project. Scoped code replaces
-// entire selected paths (including deletions). Art deliveries merge by path.
-async function snapshot({ project, scoped, deliverables, excluded = [], signal }, dest) {
-  const skip = new Set(['.git', '.hg', '.svn', 'library', 'temp', 'logs', 'obj', 'usersettings', '.vs', '.idea']);
-  const sources = ['Assets', 'Packages', 'ProjectSettings'];
-  const selected = scoped?.paths.map(p => path.join(scoped.root, p.rel));
-  const replaced = scoped?.paths.map(p => path.join(project, p.rel));
-  async function copy(root, from, overlay) {
-    signal?.throwIfAborted();
-    const rel = path.relative(root, from);
-    if (!inside(root, from) || (!overlay && excluded.some(dir => inside(dir, from))) || inside(dest, from)) return;
-    if (path.basename(from).toLowerCase() === '.git' || (!rel.includes(path.sep) && skip.has(rel.toLowerCase()))) return;
-    if (overlay === 'scoped' && !selected.some(p => inside(p, from) || inside(from, p))) return;
-    if (!overlay && replaced?.some(p => inside(p, from))) return;
-    const stat = await fsp.lstat(from);
-    if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()) || await fsp.realpath(from) !== from)
-      throw new Error('Для проверки Unity нужны обычные файлы без ссылок: ' + rel);
-    const to = path.join(dest, rel);
-    if (stat.isDirectory()) {
-      await fsp.mkdir(to, { recursive: true });
-      for (const name of await fsp.readdir(from)) await copy(root, path.join(from, name), overlay);
-    } else {
-      await fsp.copyFile(from, to, fs.constants.COPYFILE_FICLONE);
-      if (!(stat.mode & 0o200)) await fsp.chmod(to, (stat.mode & 0o777) | 0o600);
-    }
-  }
-  await fsp.mkdir(dest);
-  for (const name of await fsp.readdir(project)) await copy(project, path.join(project, name));
-  const extra = scoped?.root || deliverables;
-  if (extra) {
-    if (await fsp.realpath(extra) !== extra) throw new Error('Изменилась рабочая папка карточки Unity.');
-    for (const name of await fsp.readdir(extra)) {
-      if (scoped || sources.includes(name)) await copy(extra, path.join(extra, name), scoped ? 'scoped' : 'art');
-    }
-  }
-  const manifest = path.join(dest, 'Packages/manifest.json');
-  if (fs.existsSync(manifest)) {
-    const { dependencies } = JSON.parse((await fsp.readFile(manifest, 'utf8')).replace(/^\uFEFF/, ''));
-    for (const value of Object.values(dependencies || {})) {
-      if (/^file:/i.test(value) && !inside(dest, path.resolve(dest, 'Packages', decodeURIComponent(value.slice(5)))))
-        throw new Error('Локальный пакет за пределами копии Unity. Перенесите его внутрь проекта.');
-    }
   }
 }
 
@@ -143,7 +94,7 @@ function launch(binary, argv, project, output, scene, signal, player, profileId)
   }
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = cp.spawn(binary, argv, { cwd: project, env, stdio: 'ignore', shell: false });
+    const child = spawnUnity(binary, argv, { cwd: project, env, stdio: 'ignore', shell: false });
     let reason, force;
     function stop(error) {
       if (reason) return;
@@ -269,7 +220,7 @@ async function runCopy(options) {
     resolution:args.resolution||'1920x1080',capture:args.capture===true,cardId:options.cardId} : null;
   if (profile && (!options.profileRoot || !path.isAbsolute(options.profileRoot)))
     throw new Error('Не задана папка локальных профилей Unity.');
-  const { binary, stamp } = await resolveEditor(version, signal);
+  const { binary, stamp, checkModule } = await resolveEditor(version, signal);
   signal?.throwIfAborted();
   if (options.fullAccess !== true || options.approvalMode !== 'auto') {
     const prompt = ['Запустить Unity в сеансе macOS?', 'Редактор: ' + binary, 'Проект: ' + project,
@@ -318,6 +269,7 @@ async function runCopy(options) {
       await fsp.copyFile(path.join(__dirname, 'UnityCheck.cs'), path.join(editor, 'MinionHubEditorCheck.cs'), fs.constants.COPYFILE_EXCL);
       argv.push('-executeMethod', 'MinionHub.EditorCheck.' + operation, '-quit');
     }
+    checkModule?.();
     if (editorStamp(binary) !== stamp) throw new Error('Изменился файл редактора Unity.');
     signal?.throwIfAborted();
     onStart?.(profile?'Unity · сборка macOS Development Player':'Unity · ' + operation);

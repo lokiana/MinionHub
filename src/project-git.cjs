@@ -223,6 +223,27 @@ async function checkTree(root,folder,branch,trees,signal,localRoot) {
   }
   return folder;
 }
+// Never accept a checkout path from the model or use a remembered folder belonging to another card.
+async function discardCardWorktree({root,localRoot,officeId,taskId,branch,managedId,signal,validate}) {
+  const folder=cardDirectory(root,localRoot,officeId,taskId,checkName(branch));
+  if (path.basename(folder)!==managedId || !managedFolder(localRoot,folder) || !path.relative(root,folder)) {
+    throw new Error('Рабочая папка не принадлежит этой карточке.');
+  }
+  const trees=await registeredTrees(root,signal);
+  await checkTree(root,folder,branch,trees,signal,localRoot);
+  const admin=(await git(folder,['rev-parse','--absolute-git-dir'],signal)).trim();
+  if (['locked','index.lock','HEAD.lock','MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','BISECT_START','rebase-apply','rebase-merge','sequencer'].some(name=>fs.existsSync(path.join(admin,name)))) {
+    throw new Error('Рабочая папка занята операцией Git.');
+  }
+  const head=await headCommit(folder,signal);
+  if (!(await git(root,['branch','--contains',head,'--format=%(refname)'],signal)).trim()) {
+    throw new Error('В рабочей папке есть коммиты вне локальных веток. Очистка отменена.');
+  }
+  validate();
+  // Once removal begins, finish housekeeping even if the chat is closed.
+  await git(root,['worktree','remove','--force','--',folder],undefined,600000);
+  fs.rmSync(folder+'.branch',{force:true});
+}
 async function branchFolder(root,branch,signal,trees) {
   checkName(branch);
   const registered=(trees || await registeredTrees(root,signal)).find(tree=>tree.branch===branch);
@@ -584,4 +605,4 @@ async function read(root,op,paths=[],signal) {
   if (op==='diff' || op==='staged') return (await git(root,['diff','--no-ext-diff','--no-textconv',...(op==='staged'?['--cached']:[]),'--',...paths],signal)).slice(0,32000);
   throw new Error('Неизвестная операция Git.');
 }
-module.exports={git,mutate,registeredTrees,draftFields,commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,commitArtifacts,publishReviewed,reviewedChanges,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
+module.exports={git,mutate,registeredTrees,draftFields,commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,commitArtifacts,publishReviewed,reviewedChanges,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,discardCardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};

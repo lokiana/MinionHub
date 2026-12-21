@@ -1,8 +1,8 @@
 'use strict';
 
 const path = require('node:path');
-const {createHash, randomUUID} = require('node:crypto');
-const {readJSON,saveJSON} = require('./store.cjs');
+const {createHash} = require('node:crypto');
+const {readJSON,saveJSON,resetAgentFields} = require('./store.cjs');
 const {lookupThread,copyThread} = require('./codex-home.cjs');
 
 // Early 1.4 builds did not hash skills. Only reuse those conversations when
@@ -75,10 +75,7 @@ function resetContext(store,office,task,agentId) {
   if (!office.agents.some(a=>a.id===agentId)) throw new Error('Агент не найден.');
   // Rotate the namespace atomically. Even a crash before the next start
   // cannot reattach a previous thread or a cached worker snapshot.
-  store.saveFields(task,{contextResets:{...task.contextResets,[agentId]:{
-    id:randomUUID(), time:new Date().toISOString(),
-    comment:task.comments.at(-1)?.id, advice:task.advice?.at(-1)?.id
-  }}});
+  store.saveFields(task,resetAgentFields(task,agentId));
   const file=path.join(store.workDir(office.id,task.id),'codex-threads.json');
   const index=readJSON(file,()=>({}));
   const retained=Object.entries(index).filter(([,v])=>v.agentId!==agentId);

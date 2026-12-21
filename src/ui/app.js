@@ -2639,7 +2639,7 @@ function taskDialog(o,t) {
         ${!t.held && (t.activeAgentId||t.runPhase||['To Do','In Progress',internalReviewStage].includes(t.status))?button('Остановить','task-pause','pause','small danger'):''}
         ${button('Переместить…','task-route','arrow','small')}${controls}
       </div>
-      ${t.afterReview?.length?`<details class="task-dependencies"><summary>Запуск после ревью · ${t.afterReview.length}</summary>
+      ${t.afterReview?.length?`<details class="task-dependencies"><summary>Запуск после ревью или приёмки · ${t.afterReview.length}</summary>
         <ul class="follow-up-links">${t.afterReview.map(dep=>{
           const source=o.tasks.find(card=>card.id===dep.id);
           return `<li>${source?button(source.cardId+' · '+source.title,'task','link','task-link',{id:source.id}):esc(dep.cardId+' · удалена')}</li>`;

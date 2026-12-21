@@ -32,6 +32,28 @@ function resultRelativePath(file) {
 }
 const newId = () => randomUUID();
 const stamp = () => new Date().toISOString();
+function resetAgentFields(task,agentId) {
+  return {contextResets:{...task.contextResets,[agentId]:{
+    id:newId(),time:stamp(),comment:task.comments.at(-1)?.id,advice:task.advice?.at(-1)?.id
+  }}};
+}
+function releaseDraftWorkspace(task) {
+  const fields={};
+  for (const key of ['gitBase','worktreeBranch','branchWorkspace','managedWorktreeId']) {
+    if (Object.hasOwn(task,key)) fields[key]='';
+  }
+  // The next run must not replay a prompt containing the old checkout's paths.
+  if (task.workerId && (task.managedWorktreeId || task.branchWorkspace || task.worktreeBranch)) {
+    Object.assign(fields,resetAgentFields(task,task.workerId));
+  }
+  return fields;
+}
+function checkDraftWorkspace(task) {
+  if (task.status!=='Created' || task.activeAgentId || task.contextTarget || task.gitHandoff ||
+      task.pendingFeedback || task.needsDecision || task.outputs?.length || task.comments.some(c=>c.result)) {
+    throw new Error('Для смены рабочей папки нужен свободный черновик без результата и привязки к другой задаче. Проверьте '+task.cardId+'.');
+  }
+}
 const clean = value => typeof value === 'string' ? value.trim() : '';
 function required(value, label) {
   const text = clean(value);
@@ -1378,9 +1400,10 @@ class Store {
           ['cardId','title','description','criteria','gitBranch'].some(field=>task[field]!==before[field])) {
         throw new Error('Карточка «'+before.cardId+'» изменилась. Правки серии не сохранены. Повторите запрос.');
       }
-      if (changes.gitBranch && (task.contextTarget || task.managedWorktreeId || task.branchWorkspace ||
-          task.worktreeBranch || task.comments.some(c=>c.result))) {
-        throw new Error('Нельзя менять ветку карточки «'+task.cardId+'» с подготовленной рабочей папкой, результатом или привязкой к другой задаче.');
+      if (changes.gitBranch && changes.gitBranch!==task.gitBranch) {
+        ProjectGit.checkName(changes.gitBranch);
+        checkDraftWorkspace(task);
+        changes={...changes,...releaseDraftWorkspace(task)};
       }
       return {task,changes,original:{...task}};
     }).filter(({changes})=>Object.keys(changes).length);
@@ -1519,10 +1542,7 @@ class Store {
       refs: [...new Set((input.refs || []).filter(clean).map(ref => normalizeRef(ref, this.project(officeId))))],
       relatedIds: selection(input.relatedIds, office.tasks.filter(t => t !== existing).map(t => t.id)) };
     if (existing?.gitCreateIfMissing && (gitBranch!==existing.gitBranch || !values.gitCreate)) values.gitCreateIfMissing=false;
-    if (existing?.gitBase && gitBranch!==existing.gitBranch) values.gitBase='';
-    if (existing?.worktreeBranch && (gitBranch!==existing.gitBranch || values.gitCreate)) values.worktreeBranch='';
-    if (existing?.branchWorkspace && (gitBranch!==existing.gitBranch || values.gitCreate)) values.branchWorkspace='';
-    if (existing?.managedWorktreeId && (gitBranch!==existing.gitBranch || values.gitCreate)) values.managedWorktreeId='';
+    if (existing && (gitBranch!==existing.gitBranch || values.gitCreate)) Object.assign(values,releaseDraftWorkspace(existing));
     const task = existing || { id: newId(), status: 'Created', createdAt: stamp(),
       attempts: 0, attachments: [], outputs: [], comments: [] };
     if (context.contextTarget) {
@@ -1793,4 +1813,5 @@ class Store {
     }
   }
 }
-module.exports = { Store, readJSON, saveJSON, required, isUnder, normalizeRef, CLARIFICATION, AWAITING_APPROVAL, materialCategories, isProtectedTag, agentInstructionLimit };
+module.exports = { Store, readJSON, saveJSON, required, isUnder, normalizeRef, CLARIFICATION, AWAITING_APPROVAL, materialCategories, isProtectedTag, agentInstructionLimit,
+  resetAgentFields,releaseDraftWorkspace,checkDraftWorkspace };

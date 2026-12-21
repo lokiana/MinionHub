@@ -331,3 +331,97 @@ test('admin queues a parallel batch after review, rolls back cycles and saves th
   assert.equal(a.afterReview[0].id,first.id);
   assert.equal(end.status,'To Do');
 });
+
+async function startedDraft(t) {
+  const f=editing(t);
+  const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim();
+  git('init','-q','-b','main');
+  git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','Initial');
+  git('branch','Models');
+  git('branch','next');
+  const task=f.office.tasks[0];
+  const prepare=()=>f.scheduler.prepareWorktree({task,office:f.office,agent:f.artist,controller:new AbortController(),isolated:true},f.project);
+  const folder=await prepare();
+  task.workerId=f.artist.id;
+  f.scheduler.hold(task,'Остановлено вручную');
+  task.gitBase='main';
+  task.afterReview=[{id:f.office.tasks[1].id,cardId:f.office.tasks[1].cardId}];
+  fs.writeFileSync(path.join(folder,'draft.txt'),'partial');
+  f.scheduler.session(f.office,task,f.artist,'work').opened('old',{});
+  for (const edit of f.plan.edits) Object.assign(edit,{gitBranch:'next',replacements:[]});
+  f.drafts=structuredClone(f.office.tasks);
+  return {...f,task,folder,prepare,git};
+}
+
+test('admin retargets all paused drafts after context reset without carrying old checkout changes',async t=>{
+  const f=await startedDraft(t);
+  f.scheduler.resetContext(f.office,f.task,f.artist.id);
+  const before=structuredClone(f.task);
+  assert.match(await editChatDrafts(f),/7 из 7/);
+  const persisted=new Store(f.store.dataRoot,f.store.localRoot).office(f.office.id);
+  assert.ok(persisted.tasks.every(t=>t.gitBranch==='next'));
+  const task=persisted.tasks[0];
+  assert.ok(!task.managedWorktreeId && !task.worktreeBranch && !task.branchWorkspace && !task.gitBase);
+  assert.equal(task.held,true);
+  assert.deepEqual(task.afterReview,before.afterReview);
+  const next=await f.prepare();
+  assert.notEqual(next,f.folder);
+  assert.equal(fs.existsSync(path.join(next,'draft.txt')),false);
+  assert.equal(fs.readFileSync(path.join(f.folder,'draft.txt'),'utf8'),'partial');
+  assert.equal(f.git('branch','--show-current'),'main');
+});
+
+test('branch batch fails atomically on delivered cards and does not reuse an old session on success',async t=>{
+  const f=await startedDraft(t);
+  const last=f.office.tasks.at(-1);
+  last.comments.push({id:'v',result:{}});
+  await assert.rejects(editChatDrafts(f),/без результата/);
+  assert.deepEqual(f.task,f.drafts[0]);
+  last.comments.pop();
+  await editChatDrafts(f);
+  assert.equal(f.scheduler.session(f.office,f.task,f.artist,'work').threadId,undefined);
+});
+
+test('admin discards only a confirmed owned checkout and rebuilds it without the old worker context',async t=>{
+  const f=await startedDraft(t);
+  const {store,office,task,folder,artist,scheduler}=f;
+  const chat=(latest,confirmGit)=>chatProjectTools({store,officeId:office.id,admin:true,adminId:f.admin.id,scheduler,latest,confirmGit,signal:f.chatOptions.signal});
+  const clear=async tools=>{
+    await tools.call('office_read_card',{cardId:task.cardId,section:'overview'});
+    return JSON.parse(await tools.call('office_manage_card',{operation:'reset_workspace',cardId:task.cardId}));
+  };
+  const dir=store.workDir(office.id,task.id);
+  for(const name of ['git-draft.json','worker-context.json']) fs.writeFileSync(path.join(dir,name),'{}');
+  const input=path.join(f.project,'model-1.png');
+  store.addFile(office.id,task.id,input,'model.png',false);
+  const command='Очисти рабочую папку '+task.cardId;
+  await assert.rejects(clear(chat('Смени ветку')),/не подтверждена/);
+  await assert.rejects(clear(chat(command+'1',()=>false)),/не подтверждена/);
+  const original=task.managedWorktreeId;
+  task.managedWorktreeId='a'.repeat(32);
+  await assert.rejects(clear(chat(command)),/не принадлежит/);
+  task.managedWorktreeId=original;
+  task.comments.push({id:'v',result:{}});
+  await assert.rejects(clear(chat(command)),/без результата/);
+  task.comments.pop();
+  const save=store.save;
+  store.save=()=>{throw Error('disk full')};
+  await assert.rejects(clear(chat(command)),/disk full/);
+  store.save=save;
+  assert.equal(task.managedWorktreeId,original);
+  assert.equal(fs.existsSync(folder),true);
+  const result=await clear(chat(command));
+  assert.equal(result.held,true);
+  assert.equal(result.status,'Created');
+  assert.equal(task.gitBranch,'Models');
+  assert.equal(task.attachments.length,1);
+  assert.deepEqual(task.afterReview,f.drafts[0].afterReview);
+  assert.equal(scheduler.session(office,task,artist,'work').threadId,undefined);
+  assert.equal(fs.existsSync(folder),false);
+  assert.equal(fs.existsSync(folder+'.branch'),false);
+  for(const name of ['git-draft.json','worker-context.json']) assert.equal(fs.existsSync(path.join(dir,name)),false);
+  assert.equal(fs.readFileSync(input,'utf8'),'input 0');
+  assert.equal(f.git('rev-parse','Models'),f.git('rev-parse','main'));
+  assert.equal(await f.prepare(),folder);
+  assert.equal(fs.existsSync(path.join(folder,'draft.txt')),false);
+});
