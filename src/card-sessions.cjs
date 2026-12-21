@@ -71,11 +71,18 @@ function sessionFor(store,office,task,agent,channel,account,run) {
   };
 }
 
-function resetContext(store,office,task,agentId) {
-  if (!office.agents.some(a=>a.id===agentId)) throw new Error('Агент не найден.');
+function resetContext(store,office,task,agentId,directive) {
+  const target=office.agents.find(a=>a.id===agentId);
+  if (!target) throw new Error('Агент не найден.');
   // Rotate the namespace atomically. Even a crash before the next start
   // cannot reattach a previous thread or a cached worker snapshot.
-  store.saveFields(task,resetAgentFields(task,agentId));
+  if (directive) {
+    store.updateTaskMessages(task,()=>{
+      const note=store.addInstruction(task,'Сброшен контекст агента «'+target.name+'». Рабочие файлы сохранены.',directive);
+      note.resetAgentId=agentId;
+      Object.assign(task,resetAgentFields(task,agentId));
+    });
+  } else store.saveFields(task,resetAgentFields(task,agentId));
   const file=path.join(store.workDir(office.id,task.id),'codex-threads.json');
   const index=readJSON(file,()=>({}));
   const retained=Object.entries(index).filter(([,v])=>v.agentId!==agentId);

@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { CodexBridge, normalizeWeeklyLimit } = require('../src/codex.cjs');
 
-function harness({ commandGate, monoProvider = () => null } = {}) {
+function harness({ commandGate, monoProvider = () => null, confirmIsolation = true } = {}) {
   const child = new EventEmitter(), events = new EventEmitter(), calls = [], replies = new Map();
   let sequence = 0;
   child.stdout = new PassThrough();
@@ -27,7 +27,8 @@ function harness({ commandGate, monoProvider = () => null } = {}) {
         initialize: {}, 'account/read': { account: { type: 'chatgpt', planType: 'plus', email:'artist@example.org' } },
         'account/logout': {},
         'config/read': { config: { mcp_servers: { unrelated: {} } } },
-        'thread/start': { thread: { id: 'thread-' + (++sequence) } },
+        'thread/start': { thread: { id: 'thread-' + (++sequence) },
+          ...(confirmIsolation && params.isolatedDynamicTools && { isolatedDynamicTools: true }) },
         'thread/resume': { thread:{ id:params.threadId },model:params.model,serviceTier:params.serviceTier },
         'turn/start': { turn: { id: 'turn-' + params.threadId } }, 'thread/unsubscribe': { status: 'unsubscribed' },
         'turn/steer': {turnId:params.expectedTurnId},
@@ -684,6 +685,7 @@ test('a durable card resumes by id with current permissions and tier, without re
     const [turn]=await started;
     const method=resume?'thread/resume':'thread/start';
     const params=mock.calls.find(c=>c.method===method).params;
+    assert.equal(params.isolatedDynamicTools,undefined);
     assert.equal(params.permissions,resume?'office_read':'office_write');
     assert.equal(params.config.features.plugins,false);
     assert.equal(params.config.features.multi_agent,false);
@@ -704,6 +706,68 @@ test('a durable card resumes by id with current permissions and tier, without re
   }
 });
 
+test('branch classification has no tools even when command approval or delegation is configured', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const started = once(mock.events, 'turn/start');
+  const run = mock.bridge.run({ ...input, branchPlanning: true, allowSubagents: true, subagentModel: 'child',
+    dynamicTools: [{ name: 'office_read_git' }], onTool: () => assert.fail('unexpected branch tool') });
+  const [{ threadId }] = await started;
+  const start = mock.calls.find(c => c.method === 'thread/start').params;
+  assert.equal(start.isolatedDynamicTools, true);
+  assert.equal(start.ephemeral, true);
+  assert.deepEqual(start.environments, []);
+  assert.equal(start.permissions, 'office_read');
+  assert.equal(start.dynamicTools, undefined);
+  assert.match(start.developerInstructions, /branch operation/);
+  mock.send({ id: 920, method: 'item/tool/call', params: { threadId, tool: 'office_command', arguments: { command: ['pwd'] } } });
+  assert.equal((await mock.reply(920)).result.success, false);
+  assert.ok(!mock.calls.some(c => c.method === 'command/exec'));
+  finish(mock, threadId, []);
+  await run;
+});
+
+test('only the correction pass of an admin chat isolates the supplied tools and keeps attachments and schema', async t => {
+  const mock = harness();
+  t.after(() => mock.bridge.shutdown());
+  const outputSchema = { type: 'object', properties: { cards: { type: 'array' } } };
+  const images = [path.resolve('example.png')];
+  const calls = [];
+  for (const repair of [false, true]) {
+    const started = once(mock.events, 'turn/start');
+    const run = mock.bridge.run({ cwd: input.cwd, prompt: 'batch', images, outputSchema, chatOnly: true, adminChat: true,
+      adminPlanRepair: repair, dynamicTools: [{ name: 'office_read_card', inputSchema: { type: 'object' } }],
+      onTool: name => { calls.push(name); return 'details'; } });
+    const [turn] = await started;
+    const start = mock.calls.findLast(c => c.method === 'thread/start').params;
+    assert.equal(start.isolatedDynamicTools, repair ? true : undefined);
+    assert.deepEqual(start.dynamicTools.map(tool => tool.name), ['office_read_card']);
+    assert.deepEqual(turn.outputSchema, outputSchema);
+    assert.deepEqual(turn.input[1], { type: 'localImage', path: images[0] });
+    if (repair) {
+      assert.match(start.developerInstructions, /correcting the rejected batch/);
+      for (const [id, tool] of [[930, 'office_manage_card'], [931, 'office_read_card']]) {
+        mock.send({ id, method: 'item/tool/call', params: { threadId: turn.threadId, tool, arguments: {} } });
+        assert.equal((await mock.reply(id)).result.success, id === 931);
+      }
+    }
+    finish(mock, turn.threadId, []);
+    await run;
+  }
+  assert.deepEqual(calls, ['office_read_card']);
+});
+
+test('an older server cannot receive an isolated prompt without confirming isolation', async t => {
+  const mock = harness({ confirmIsolation: false });
+  t.after(() => mock.bridge.shutdown());
+  await assert.rejects(mock.bridge.run({ cwd: input.cwd, prompt: 'private evidence', chatOnly: true, dutyAdmin: true }),
+    /не подтвердил изоляцию/);
+  assert.equal(mock.calls.filter(c => c.method === 'thread/start').length, 1);
+  assert.equal(mock.calls.filter(c => c.method === 'thread/unsubscribe').length, 1);
+  assert.ok(!mock.calls.some(c => c.method === 'turn/start'));
+  assert.ok(!JSON.stringify(mock.calls).includes('private evidence'));
+});
+
 test('duty consultations cannot execute commands and context overflow preserves the gateway error type', async t=>{
   const mock=harness();
   t.after(()=>mock.bridge.shutdown());
@@ -711,6 +775,9 @@ test('duty consultations cannot execute commands and context overflow preserves 
   const run=mock.bridge.run({cwd:input.cwd,prompt:'question',chatOnly:true,dutyAdmin:true,writable:false});
   const [{threadId}]=await started;
   const settings=mock.calls.find(c=>c.method==='thread/start').params;
+  assert.equal(settings.isolatedDynamicTools,true);
+  assert.ok(settings.baseInstructions.trim());
+  assert.match(settings.developerInstructions,/technical blocker/);
   assert.equal(settings.permissions,'office_read');
   assert.equal(settings.config.features.shell_tool,false);
   assert.equal(settings.dynamicTools,undefined);

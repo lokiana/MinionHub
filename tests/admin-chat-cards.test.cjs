@@ -45,6 +45,7 @@ test('general chat repairs a one-card proposal and saves all seven with referenc
   f.bridge.run=async options=>{
     retries++;
     assert.equal(f.office.tasks.length,0);
+    assert.equal(options.adminPlanRepair,true);
     assert.ok(options.outputSchema.properties.cards.items.required.includes('assignedAgentId'));
     assert.ok(options.dynamicTools.some(tool=>tool.name==='office_find_references'));
     assert.ok(!options.dynamicTools.some(tool=>tool.name==='office_manage_card'));
@@ -172,6 +173,7 @@ test('one-by-one follow-up repairs a single reported target and preserves indivi
   f.bridge.run=async options=>{
     retries++;
     assert.ok(options.outputSchema.properties.edits.items.required.includes('replacements'));
+    assert.equal(options.adminPlanRepair,true);
     assert.ok(!options.dynamicTools.some(tool=>tool.name==='office_manage_card'));
     assert.deepEqual(f.office.tasks,f.drafts);
     return {text:JSON.stringify(f.plan)};

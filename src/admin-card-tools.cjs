@@ -22,13 +22,13 @@ const readTool={
 };
 const {stages}=require('./card-control.cjs');
 const ReviewQueue=require('./review-queue.cjs');
-const actions=['reset_workspace','schedule','move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
+const actions=['edit','reset_context','reset_workspace','schedule','move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
 const manageTool={
   name:'office_manage_card',
-  description:'Apply one requested intervention immediately after reading the card overview. reset_workspace discards only the managed Git worktree and worker context of an idle draft without results, keeping inputs, dependencies and pause. Only on explicit user request to discard working files. schedule puts a draft or queued card in To Do after each afterReview card passes review or its current delivery is accepted by the user. It can resume a held queue entry when explicitly requested. Use [] for immediate dispatch. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. For revise/restart only, optionally replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
+  description:'Apply one requested intervention immediately after reading the card overview. edit replaces only supplied title, description or criteria in place. Provide the full updated value of each changed field. Use criteria=[] to clear custom criteria. For a held card in any column it keeps the pause and status. For a live worker or reviewer it also delivers the new assignment immediately, without a restart. reset_context needs agentId from contextAgents and an explicit request to forget that agent’s conversation on an idle card. It keeps all files. reset_workspace discards only the managed Git worktree and worker context of an idle draft without results, keeping inputs, dependencies and pause. Only on explicit user request to discard working files. schedule puts a draft or queued card in To Do after each afterReview card passes review or its current delivery is accepted by the user. It can resume a held queue entry when explicitly requested. Use [] for immediate dispatch. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. revise/restart may also replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
   inputSchema:{type:'object',additionalProperties:false,required:['cardId','operation'],properties:{
-    afterReview:{type:'array',items:string},cardId:string,operation:{type:'string',enum:actions},status:{type:'string',enum:stages},hold:{type:'boolean'},instruction:{type:'string',description:'Specific guidance or answer, optional for move, pause, retry_git and accept.'},
-    questionId:string,assignedAgentId:string,reviewerId:string,title:string,description:string,criteria:{type:'array',items:string}
+    afterReview:{type:'array',items:string},cardId:string,operation:{type:'string',enum:actions},status:{type:'string',enum:stages},hold:{type:'boolean'},instruction:{type:'string',description:'Omit for edit and reset_context. Specific guidance or answer for other actions, optional for move, pause, retry_git and accept.'},
+    questionId:string,agentId:{type:'string',description:'Only for reset_context. Exact ID from contextAgents.'},assignedAgentId:string,reviewerId:string,title:string,description:string,criteria:{type:'array',items:string}
   }}
 };
 
@@ -43,6 +43,18 @@ function requestedResume(latest,task) {
 
 function currentQuestion(task) {
   return task.comments.find(c=>c.id===task.clarification?.commentId)?.questions?.find(q=>!q.answerId);
+}
+
+function contextAgents(office,task) {
+  const ids=new Set([task.assignedAgentId,task.workerId,task.reviewerId,task.activeAgentId,
+    ...(task.modelRuns||[]).map(run=>run.agentId),...(task.advice||[]).map(item=>item.agentId),
+    ...task.comments.map(c=>c.agentId)]);
+  return office.agents.filter(a=>ids.has(a.id)).map(({id,name,role})=>({id,name,role}));
+}
+
+function liveAssignment(task,job) {
+  return !!job?.steer && !!job.activeRun && !!job.assignmentFor && job.agent.id===task.activeAgentId &&
+    !job.controller.signal.aborted && !job.editingAssignment && !task.held;
 }
 
 // Progress events and read receipts may arrive while the admin is considering a card.
@@ -156,6 +168,8 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
       .map(({name,agentId,kind,model,action,activity,updatedAt})=>({name,agentId,kind,model,action,activity,updatedAt}));
     return JSON.stringify({...base,...JSON.parse(readCard(task,{})),...summary(task,office),agents,participants,
       gitBranch:task.gitBranch,hasWorkspace:!!task.managedWorktreeId,attempts:task.attempts,canSteer:!!job?.steer,
+      canEditInPlace:liveAssignment(task,job) || (!!task.held && !job && !task.activeAgentId),
+      contextAgents:contextAgents(office,task),adviceBusy:scheduler.adviceBusy(office,task),
       afterReview:task.afterReview?.map(d=>d.cardId),waitingForReview:ReviewQueue.readiness(office,task).waiting,
       projectModels,pendingPermissions,dutyAdmin:{enabled,active:!!scheduler.duty.active(office),adminId:assigned,actions,
         decisions:office.dutyLog?.filter(row=>row.taskId===task.id).slice(-5)||[]},
@@ -206,15 +220,82 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
     return JSON.stringify({operation:'reset_workspace',cardId:task.cardId,status:task.status,held:!!task.held,gitBranch:branch,hasWorkspace:false});
   }
 
+  async function editInPlace(office,task,agent,job,args) {
+    if (Object.keys(args).some(k=>!['cardId','operation','title','description','criteria'].includes(k)))
+      throw Error('Для правки на месте укажите только название, описание или критерии.');
+    const changes=edits(office,task,args);
+    if (!Object.keys(changes).length) throw Error('Укажите поля для изменения.');
+    for (const key of Object.keys(changes)) if (changes[key]===task[key]) delete changes[key];
+    const changedFields=Object.keys(changes);
+    const receipt={operation:'edit',cardId:task.cardId,status:task.status,held:!!task.held,changedFields,delivered:false};
+    if (!liveAssignment(task,job) && (!task.held || job || task.activeAgentId))
+      throw Error('Для правки на месте нужна пауза или активный сеанс исполнителя или ревьюера. Прочитайте карточку заново.');
+    viewed.delete(task);
+    if (!changedFields.length) return JSON.stringify(receipt);
+
+    const labels={title:'название',description:'задание',criteria:'критерии приёмки'};
+    const note='Изменены поля карточки — '+changedFields.map(k=>labels[k]).join(', ')+'.';
+    const save=()=>store.updateTaskMessages(task,()=>{
+      const comment=store.addInstruction(task,note,{agent,operation:'edit',changes});
+      if (job) comment.steeredTo=job.agent.id;
+    });
+    if (!job) {
+      save();
+    } else {
+      const run=job.activeRun;
+      const original=[task.title,task.description,task.criteria];
+      const assignment=job.assignmentFor(changes);
+      job.editingAssignment=true;
+      try {
+        await job.steer('Админ по поручению пользователя обновляет карточку '+task.cardId+'. '+note+
+          ' Продолжайте текущую работу без перезапуска. Используйте эту редакцию вместо прежнего задания и критериев в пределах текущей роли и прав. '+
+          (job.review?'Проверьте все пункты criteriaByNumber с новой нумерацией. ':'')+JSON.stringify(assignment));
+        // Progress and discussion may change during turn/steer. Never overwrite
+        // another edit or apply the acknowledgement to a replacement turn.
+        check(office);
+        if (!office.tasks.includes(task) || scheduler.running.get(officeId+'/'+task.id)!==job ||
+            job.activeRun!==run || job.controller.signal.aborted || task.activeAgentId!==job.agent.id ||
+            task.status!==receipt.status || task.held || task.pendingFeedback || scheduler.moving.has(task) ||
+            scheduler.accepting.has(task) || [task.title,task.description,task.criteria].some((v,i)=>v!==original[i]))
+          throw Error('Агент получил уточнение, но карточка или сеанс изменились. Поля не перезаписаны. Проверьте карточку.');
+        try { save(); }
+        catch (error) {
+          throw Error('Агент получил уточнение, но не удалось сохранить поля карточки. '+error.message,{cause:error});
+        }
+        receipt.delivered=true;
+        receipt.agentId=job.agent.id;
+        try { job.refreshAssignment(changes); }
+        catch (error) {
+          receipt.warning='Изменения сохранены и переданы агенту, но не удалось обновить сохранённую копию задания. '+error.message;
+        }
+      } finally {
+        delete job.editingAssignment;
+      }
+    }
+    scheduler.onChange();
+    return JSON.stringify(receipt);
+  }
+
   async function manage(office,task,args) {
     const agent=check(office);
     const job=scheduler.running.get(officeId+'/'+task.id);
     const {operation}=args;
     if (!latest?.trim() || !actions.includes(operation)) throw new Error('Нужно поручение пользователя в чате офиса.');
     if (viewed.get(task)!==snapshot(task,job)) throw new Error('Сначала прочитайте актуальную карточку через office_read_card.');
-    if (scheduler.accepting.has(task) || ProjectGit.busy(bound) || (task.pendingFeedback && !['pause','move'].includes(operation)) || job?.controller.signal.aborted) {
+    if (scheduler.accepting.has(task) || scheduler.moving.has(task) || ProjectGit.busy(bound) || (task.pendingFeedback && !['pause','move'].includes(operation)) || job?.controller.signal.aborted) {
       throw new Error('Уже выполняется сохранение или изменение этой карточки.');
     }
+    if (operation==='edit') return editInPlace(office,task,agent,job,args);
+    if (operation==='reset_context') {
+      if (Object.keys(args).some(k=>!['cardId','operation','agentId'].includes(k)))
+        throw Error('Сброс контекста выполняется отдельно от других действий.');
+      const target=contextAgents(office,task).find(a=>a.id===args.agentId);
+      if (!target) throw Error('Выберите одного агента из списка контекстов этой карточки.');
+      scheduler.resetContext(office,task,target.id,{agent,operation});
+      viewed.delete(task);
+      return JSON.stringify({operation,cardId:task.cardId,agentId:target.id,status:task.status,held:!!task.held});
+    }
+    if (args.agentId!==undefined) throw Error('Параметр agentId применяется только для сброса контекста.');
     if (operation==='reset_workspace') return resetWorkspace(office,task,agent);
     const gate=ReviewQueue.readiness(office,task);
     const launch=operation==='schedule' || operation==='revise' || operation==='restart' ||

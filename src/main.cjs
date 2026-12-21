@@ -666,7 +666,6 @@ async function action(win, referenceEditor, name, data = {}) {
   }
   const task = store.task(office.id, data.taskId);
   if (name==='task.resetContext') {
-    if (quickChatRuns.has(office.id+'/'+task.id+'/advice')) throw new Error('Дождитесь ответа в чате карточки.');
     return scheduler.resetContext(office,task,data.agentId);
   }
   if (name==='task.advice') {
@@ -788,6 +787,7 @@ async function boot() {
   nativeTheme.themeSource = appTheme();
   accounts = new ChatAccounts({localRoot, createBridge:createCodexBridge, onChange:changed});
   scheduler = new Scheduler({ store, getBridge:office => accounts.runner(office),
+    adviceBusy:(office,task)=>quickChatRuns.has(office.id+'/'+task.id+'/advice'),
     getModels:office => accounts.forOffice(office)?.models || [], onChange: changed,
     getAccount:office => {
       const session=accounts.forOffice(office);

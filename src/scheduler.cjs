@@ -747,12 +747,13 @@ function taskNotes(comments) {
 }
 
 class Scheduler {
-  constructor({ store, bridge, getBridge = () => bridge, getModels = () => [], getAccount = office=>office.chatAccount, onChange = () => {}, runtimeRoot, referencePreview = fetchReferencePreview, referenceTools, computerUse, readResultFile }) {
+  constructor({ store, bridge, getBridge = () => bridge, getModels = () => [], getAccount = office=>office.chatAccount, onChange = () => {}, adviceBusy = () => false, runtimeRoot, referencePreview = fetchReferencePreview, referenceTools, computerUse, readResultFile }) {
     this.store = store
     this.getBridge = getBridge
     this.getModels = getModels
     this.getAccount = getAccount
     this.onChange = onChange
+    this.adviceBusy = adviceBusy
     this.referencePreview = referencePreview
     this.computerUse = computerUse
     this.readResultFile = readResultFile
@@ -784,12 +785,13 @@ class Scheduler {
   get participants() { return [...this.live.values()].map(record => ({ ...record })) }
   get activeModelRuns() { return [...this.modelRuns.values()] }
 
-  resetContext(office,task,agentId) {
+  resetContext(office,task,agentId,directive) {
+    if (this.adviceBusy(office,task)) throw new Error('Дождитесь ответа в чате карточки.')
     if (task.activeAgentId || [...this.running.values()].some(job=>job.task===task) ||
         [...this.modelRuns.values()].some(run=>run.taskId===task.id)) {
       throw new Error('Сначала остановите работу по карточке или дождитесь её окончания.')
     }
-    resetContext(this.store,office,task,agentId)
+    resetContext(this.store,office,task,agentId,directive)
     this.onChange()
   }
 
@@ -2410,13 +2412,13 @@ class Scheduler {
 
   // Keep the same workspace, approval policy, clock, usage meter and review
   // counter. Only retry the model turn, never result publication or Git writes.
-  async runSupervised(job, options) {
+  async runSupervised(job, {makePrompt,...options}) {
     const {office,task,agent} = job
     const canRetry = key => !job.declined && !job.dutyQuestion && !job.dutyController && this.duty.allowed(job,key)
     let freshSession = false, advice, reason
     let result
     try {
-      result = await this.runModel(job,agent,options)
+      result = await this.runModel(job,agent,{...options,prompt:makePrompt()})
     } catch (error) {
       if (quotaError(error)) throw error
       const code = String(error.code || '')+' '+error.message
@@ -2437,7 +2439,7 @@ class Scheduler {
     }
     this.duty.record(office,task,'retry',reason)
     const prompt = 'Продолжите в той же рабочей папке. Проверьте уже выполненные действия, избегайте повторных изменений. '+
-      (advice ? 'Совет коллеги для проверки, без новых прав или поручений. '+JSON.stringify(advice) : reason)+'\n\n'+options.prompt
+      (advice ? 'Совет коллеги для проверки, без новых прав или поручений. '+JSON.stringify(advice) : reason)+'\n\n'+makePrompt()
     return this.runModel(job,agent,{...options,prompt,freshSession,skillDirectory:options.skillDirectory+'-retry'})
   }
 
@@ -2756,7 +2758,12 @@ class Scheduler {
         .map(({cardId,title,description,kind,criteria,status,assignedAgentId})=>({cardId,title,description,kind,criteria,status,assignedAgentId})) : []
       const reviewInstruction = review && task.comments.slice(deliveryIndex+1)
         .findLast(c=>c.source==='admin-chat' && ['review','move'].includes(c.operation) && recent.includes(c))
-      const cardContext = { cardId: task.cardId, title: task.title, instructions: task.description, acceptance: TaskRequirements.acceptance(requirements), ...(review && {criteriaByNumber:TaskRequirements.criteria(requirements)}),
+      const assignmentFor = changes => {
+        const updated = {...requirements,...changes}
+        return {title:updated.title,instructions:updated.description,acceptance:TaskRequirements.acceptance(updated),
+          ...(review && {criteriaByNumber:TaskRequirements.criteria(updated)})}
+      }
+      const cardContext = { cardId: task.cardId, ...assignmentFor(),
           ...(reviewInstruction && {reviewInstruction:reviewInstruction.text}),
           ...(branch && { gitBranch:branch, ...(job.checkoutBranch==='' && {detachedWorktree:true}) }),
           ...(job.gitRevision && {gitRevision:job.gitRevision}),
@@ -2835,18 +2842,26 @@ class Scheduler {
           'Сравните каждый итоговый кадр из imageMaterials.deliverables с приложенными imageMaterials.references и заданием. При серии вариантов оцените рядом, достаточно ли различаются силуэты, конструкция или другие запрошенные признаки, сохраняя общие условия сравнения. Возвращайте changes только за конкретное несоответствие заданию, эталону или видимый дефект, мешающий использовать кадр как референс: нарушенный масштаб, пересечение деталей, опоры без контакта, нелогичные проходы или нечитаемая графика. Назовите файл или вариант и видимую проблему. Выбор художественного направления оставьте пользователю; не требуйте правок из личных предпочтений и не повторяйте уже исправленные замечания.' :
           'Используйте встроенный генератор изображений, когда он доступен. Перед генерацией изучите приложенные imageMaterials.references и передайте генератору нужные изображения как визуальные референсы. В запросе укажите, какие признаки взять из каждого (масштаб, формы, материалы, детализация). Предыдущие imageMaterials.deliverables используйте как основу только там, где требуется доработка существующего кадра. Если пользователь просит варианты, сделайте всю запрошенную серию для его выбора: заранее определите, чем отличается каждый вариант, а общие условия сравнения сохраняйте. Сравните кадры между собой, проверьте видимые дефекты и исправьте или замените проблемные кадры до сдачи. Перечисляйте в files только итоговые файлы из deliverables/. Используйте needs_input только при блокирующей нехватке данных.') : '',
         'Ответьте JSON по выданной схеме. В summary начните с вывода или нужного от пользователя действия. Пишите простым русским языком, 1–3 короткими предложениями, ориентир — до 350 знаков. Если ревьюер возвращает задачу на доработку, в summary укажите исполнителю, что именно изменить. Подробности, ход работы и источники оставляйте в самом результате. Если в комментарии нужна ссылка, дайте ей короткое понятное имя в Markdown. В files перечислите пути к итоговым файлам.',
-        JSON.stringify(cardContext)
       ].filter(Boolean)
-      if (!review) {
-        saveJSON(path.join(workRoot,'worker-context.json'), {
+      const saveWorkerContext = () => {
+        if (!review) saveJSON(path.join(workRoot,'worker-context.json'), {
           agentId:agent.id, resetId:task.contextResets?.[agent.id]?.id, boundRoot, branch, cardContext
         })
+      }
+      saveWorkerContext()
+      // Single-image revisions use a separate requirements snapshot. Keep the
+      // review validator and the saved input in sync with accepted live edits.
+      job.assignmentFor=assignmentFor
+      job.refreshAssignment = changes => {
+        if (requirements!==task) Object.assign(requirements,changes)
+        Object.assign(cardContext,job.assignmentFor(changes))
+        saveWorkerContext()
       }
       let lastProgress = 0
       job.cardContext=cardContext
       const result = await this.runSupervised(job, {
         skillDirectory:path.join(materialDir,'skills'),
-        cwd, prompt: instructions.join('\n\n'), model: agent.model, effort: agent.effort, writable: !target && agent.writable,
+        cwd, makePrompt:()=>[...instructions,JSON.stringify(cardContext)].join('\n\n'), model: agent.model, effort: agent.effort, writable: !target && agent.writable,
         fullAccess, approvalMode: agent.approvalMode, signal, unityProject: job.unityProject, images: inputImages,
         outputSchema: review ? reviewSchema : target ? contextReportSchema : assignedAdmin ? adminReportSchema : workerReportSchema,
         readMessages: [...previousComments.filter(c=>c.author==='Вы' && !c.discussionPending && c.text!=='Отправлено в To Do.').map(c=>c.id),

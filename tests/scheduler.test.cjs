@@ -2625,6 +2625,192 @@ test('direct text reaches the current card turn once, other recipients and late 
   assert.equal(task.modelRuns[0].liveUpdate,undefined)
 })
 
+test('admin edits held cards in all columns without moving, requeuing or discarding results',async t=>{
+  const f=fixture(t)
+  for(const status of require('../src/card-control.cjs').stages) {
+    const card=f.card({criteria:'Исходный пункт'})
+    card.status=status
+    f.scheduler.hold(card,'Пользователь остановил работу')
+    const before={status,held:card.held,blocked:card.blocked,queuedAt:card.queuedAt,attempts:card.attempts}
+    const chat=adminChat(f,card,'Обнови задание и критерии без запуска')
+    assert.ok((await chat.read()).canEditInPlace)
+    const result=await chat.manage('edit',{description:'Новое задание',criteria:['1. Сохранить экспорт','Сохранить экспорт','• Пример']})
+    assert.equal(result.delivered,false)
+    assert.deepEqual(result.changedFields,['description','criteria'])
+    assert.equal(card.title,'Тестовая задача')
+    assert.equal(card.criteria,'Сохранить экспорт\nПример')
+    assert.equal(card.comments.at(-1).operation,'edit')
+    assert.equal(card.comments.at(-1).source,'admin-chat')
+    for (const [k,v] of Object.entries(before)) assert.equal(card[k],v)
+    await chat.read()
+    await chat.manage('edit',{title:'Новый заголовок',criteria:[]})
+    assert.equal(card.criteria,'')
+    assert.equal(card.description,'Новое задание')
+    assert.equal(card.held,true)
+  }
+  const reloaded=new Store(f.store.dataRoot,f.store.localRoot).office(f.office.id)
+  assert.ok(reloaded.tasks.every(task=>task.title==='Новый заголовок' && task.held))
+  assert.equal(f.calls.length,0)
+})
+
+test('admin refuses in-place edits on a queued, stale or invalid card and rolls back a failed save',async t=>{
+  const f=fixture(t),card=f.card(),chat=adminChat(f,card)
+  assert.equal((await chat.read()).canEditInPlace,false)
+  await assert.rejects(chat.manage('edit',{title:'Новое'}),/пауз/)
+  f.scheduler.hold(card,'Стоп')
+  await chat.read()
+  card.title='Изменено вручную'
+  await assert.rejects(chat.manage('edit',{title:'Затереть'}),/прочитайте/)
+  for(const args of [{},{criteria:[7]},{title:' '},{description:'x'.repeat(12001)},{assignedAgentId:'other',description:'new'}]){
+    await chat.read()
+    await assert.rejects(chat.manage('edit',args))
+  }
+  const comments=card.comments.slice()
+  await chat.read()
+  const save=t.mock.method(f.store,'save',()=>{throw Error('disk full')})
+  await assert.rejects(chat.manage('edit',{title:'Новое'}),/disk full/)
+  save.mock.restore()
+  assert.deepEqual(card.comments,comments)
+  assert.equal(card.title,'Изменено вручную')
+  assert.ok(card.held)
+})
+
+test('admin delivers edits to the live worker and reviewer with updated criteria and no restart',async t=>{
+  const turns=[Promise.withResolvers(),Promise.withResolvers()]
+  const release=[Promise.withResolvers(),Promise.withResolvers()]
+  const sent=[]
+  const f=fixture(t,async(opts,n)=>{
+    opts.onSteerReady(async text=>sent.push(text))
+    turns[n-1].resolve()
+    opts.signal.addEventListener('abort',()=>release[n-1].reject(opts.signal.reason),{once:true})
+    return release[n-1].promise
+  })
+  const card=f.card({criteria:'Исходный пункт'})
+  const chat=adminChat(f,card,'Обнови задание и критерии на ходу')
+  const work=f.scheduler.tick()
+  await turns[0].promise
+  const active=await chat.read()
+  assert.equal(active.canEditInPlace,true)
+  assert.equal(active.activeAgentId,card.workerId)
+  const result=await chat.manage('edit',{title:'Новый план',description:'Проверь таблицу',criteria:['Два столбца']})
+  assert.equal(result.delivered,true)
+  assert.equal(result.agentId,active.activeAgentId)
+  assert.equal(card.activeAgentId,active.activeAgentId)
+  assert.equal(card.comments.at(-1).steeredTo,card.workerId)
+  assert.match(sent[0],/Проверь таблицу/)
+  assert.match(sent[0],/Два столбца/)
+  assert.equal(JSON.parse((await chat.read('agent')).text).instructions,card.description)
+  assert.equal(f.calls[0].signal.aborted,false)
+  release[0].resolve(accepted())
+  await work
+  assert.equal(card.status,'Review / Testing',card.blocked)
+  assert.equal(JSON.parse((await chat.read('agent')).text).title,'Новый план')
+  const review=f.scheduler.tick()
+  await turns[1].promise
+  assert.equal((await chat.read()).activeAgentId,card.reviewerId)
+  const reviewed=await chat.manage('edit',{criteria:['Два столбца','Заголовок']})
+  assert.equal(reviewed.agentId,card.reviewerId)
+  assert.deepEqual(JSON.parse(sent[1].slice(sent[1].indexOf('{'))).criteriaByNumber,['Два столбца','Заголовок'])
+  const context=JSON.parse((await chat.read('agent')).text)
+  assert.deepEqual(context.criteriaByNumber,['Два столбца','Заголовок'])
+  release[1].resolve(passedReview({...f.calls[1],prompt:JSON.stringify(context)}))
+  await review
+  assert.equal(card.status,'Awaiting Approval',card.blocked)
+  assert.equal(f.calls.length,2)
+  assert.equal(sent.length,2)
+})
+
+test('a supervised retry uses the latest assignment after a live edit',async t=>{
+  const f=fixture(t,async(opts,n)=>{
+    if(n===1) {
+      opts.onSteerReady(async()=>{})
+      const chat=adminChat(f,card,'Уточни задание')
+      await chat.read()
+      await chat.manage('edit',{description:'Проверь CSV',criteria:['Два столбца']})
+      throw Object.assign(Error('too long'),{code:'CONTEXT_WINDOW_EXCEEDED'})
+    }
+    return accepted()
+  })
+  const card=f.card()
+  enableDuty(f,'context')
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,2,card.blocked)
+  const restarted=JSON.parse(f.calls[1].prompt.split('\n\n').at(-1))
+  assert.equal(restarted.instructions,'Проверь CSV')
+  assert.equal(restarted.acceptance,'Два столбца')
+})
+
+test('failed or concurrent live delivery cannot overwrite card fields',async t=>{
+  const ready=Promise.withResolvers(),release=Promise.withResolvers()
+  let steer
+  const f=fixture(t,async opts=>{
+    opts.onSteerReady(text=>steer(text))
+    ready.resolve()
+    opts.signal.addEventListener('abort',()=>release.reject(opts.signal.reason),{once:true})
+    return release.promise
+  })
+  const card=f.card(),chat=adminChat(f,card)
+  const work=f.scheduler.tick()
+  await ready.promise
+  await chat.read()
+  await assert.rejects(chat.manage('reset_context',{agentId:card.workerId}),/остановите/)
+  steer=async()=>{throw Error('turn closed')}
+  await assert.rejects(chat.manage('edit',{title:'Новое'}),/turn closed/)
+  assert.equal(card.title,'Тестовая задача')
+  const ack=Promise.withResolvers()
+  steer=()=>ack.promise
+  await chat.read()
+  const editing=chat.manage('edit',{title:'Новое'})
+  const second=adminChat(f,card)
+  await second.read()
+  await assert.rejects(second.manage('edit',{title:'Второе'}),/пауз|изменение/)
+  card.title='Ручная правка'
+  ack.resolve()
+  await assert.rejects(editing,/не перезаписаны/)
+  assert.equal(card.title,'Ручная правка')
+  assert.ok(!card.comments.some(c=>c.operation==='edit'))
+  release.resolve(accepted())
+  await work
+})
+
+test('admin resets only the selected context on an idle card and keeps files, versions, history and pause',async t=>{
+  let busy=true
+  const f=fixture(t,null,{adviceBusy:()=>busy})
+  const card=f.card(),office=f.office
+  const worker=office.agents.find(a=>a.role==='worker'), reviewer=office.agents.find(a=>a.role==='reviewer')
+  Object.assign(card,{workerId:worker.id,reviewerId:reviewer.id,gitBranch:'topic',managedWorktreeId:'keep'})
+  markReviewed(card)
+  f.scheduler.hold(card,'Остановлено')
+  const dir=f.store.workDir(office.id,card.id)
+  const file=path.join(dir,'important.txt')
+  fs.writeFileSync(file,'keep me')
+  const session=(agent,channel)=>f.scheduler.session(office,card,agent,channel)
+  session(worker,'work').opened('previous',{})
+  session(worker,'advice').opened('advice',{})
+  session(reviewer,'review').opened('review',{})
+  const chat=adminChat(f,card,'Сбрось контекст исполнителя '+card.cardId)
+  const overview=await chat.read()
+  assert.ok(overview.contextAgents.some(a=>a.id===worker.id))
+  assert.ok(overview.adviceBusy)
+  await assert.rejects(chat.manage('reset_context',{agentId:'missing'}),/Выберите/)
+  await assert.rejects(chat.manage('reset_context',{agentId:worker.id}),/ответа/)
+  assert.equal(session(worker,'work').threadId,'previous')
+  busy=false
+  await chat.read()
+  await chat.manage('reset_context',{agentId:worker.id})
+  assert.equal(session(worker,'work').threadId,undefined)
+  assert.equal(session(worker,'advice').threadId,undefined)
+  assert.equal(session(reviewer,'review').threadId,'review')
+  assert.equal(card.managedWorktreeId,'keep')
+  assert.equal(card.gitBranch,'topic')
+  assert.equal(fs.readFileSync(file,'utf8'),'keep me')
+  assert.ok(card.held)
+  assert.equal(card.status,'To Do')
+  assert.equal(card.comments.at(-1).resetAgentId,worker.id)
+  assert.ok(card.comments.some(c=>c.id==='delivery'))
+  assert.ok(card.comments.some(c=>c.id==='review'))
+})
+
 test('admin steers live work, restarts a stuck agent and preserves guidance on reassignment',async t=>{
   const ready=Promise.withResolvers()
   let sent

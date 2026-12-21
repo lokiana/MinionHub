@@ -104,7 +104,7 @@ async function prepareBatch(context,prepare) {
   catch (error) {
     // Re-plan once before any write. Never replay side effects or escalate a draft into a queued job.
     projectTools.checkAdmin(office);
-    const retry=await bridge.run({...chatOptions,
+    const retry=await bridge.run({...chatOptions,adminPlanRepair:true,
       dynamicTools:chatOptions.dynamicTools.filter(tool=>/^office_(list|find|read|inspect)_/.test(tool.name)),
       prompt:chatOptions.prompt+'\nNo cards were saved. Correct the entire '+plan.action+' batch. Validation error: '+
         JSON.stringify(error.message)+'\nPrevious proposal (reference only): '+JSON.stringify(plan)});
