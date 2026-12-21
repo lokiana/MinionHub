@@ -2,7 +2,7 @@
 
 const {resultVersions}=require('./results.cjs');
 
-function setDependencies(office,task,labels,batch=[]) {
+function resolveDependencies(office,task,labels,batch=[]) {
   if (!Array.isArray(labels) || labels.some(s=>typeof s!=='string' || !s.trim())) throw Error('Укажите номера предыдущих карточек.');
   const sources=new Set();
   for (const label of labels) {
@@ -22,7 +22,11 @@ function setDependencies(office,task,labels,batch=[]) {
       if (next) pending.push(next);
     }
   }
-  task.afterReview=[...sources].map(({id,cardId})=>({id,cardId}));
+  return [...sources].map(({id,cardId})=>({id,cardId}));
+}
+
+function setDependencies(office,task,labels,batch) {
+  task.afterReview=resolveDependencies(office,task,labels,batch);
   delete task.reviewInputs;
 }
 
@@ -68,4 +72,4 @@ function deliveries(office,task) {
   });
 }
 
-module.exports={setDependencies,readiness,deliveries,canTransfer};
+module.exports={resolveDependencies,setDependencies,readiness,deliveries,canTransfer};

@@ -135,7 +135,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
   const git=controls && project ? adminGit({root:project,store,officeId,scheduler,signal,latest,protectedRoots,
     check:controls.check,otherChatBusy,confirmGit}) : null;
   const enabledTools=[...available.map(item=>controls && item.name===controls.readTool.name?controls.readTool:item),
-    ...writableTools,...(controls?[controls.manageTool,controls.clearTool]:[]),...(git?.tools||[]),...(skills?.tools||[])];
+    ...writableTools,...(controls?[controls.manageTool,controls.clearTool,controls.replanTool]:[]),...(git?.tools||[]),...(skills?.tools||[])];
   const enabledNames=new Set(enabledTools.map(tool=>tool.name));
   function card(office, id) {
     const key = String(id || '').trim().toLowerCase();
@@ -279,6 +279,15 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
         return JSON.stringify({cards:matches.slice(start,start+40).map(task=>({cardId:task.cardId,title:task.title,status:task.status,kind:task.kind,
           ...(controls && controls.summary(task,current))})),
           nextOffset:start+40<matches.length?start+40:null});
+      }
+      if (controls && name===controls.replanTool.name) {
+        if (!Array.isArray(args.cards) || !args.cards.length || Object.keys(args).some(k=>k!=='cards'))
+          throw Error('Укажите список карточек с новыми зависимостями.');
+        return controls.replan(current,args.cards.map(row=>{
+          if (typeof row?.cardId!=='string' || Object.keys(row).some(k=>!['cardId','afterReview'].includes(k)))
+            throw Error('Для перепланирования укажите только cardId и afterReview.');
+          return {task:card(current,row.cardId),afterReview:row.afterReview};
+        }));
       }
       if (controls && name===controls.clearTool.name) {
         if (!Array.isArray(args.cardIds) || Object.keys(args).some(k=>k!=='cardIds')) throw Error('Укажите список карточек.');

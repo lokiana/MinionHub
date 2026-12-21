@@ -2558,7 +2558,7 @@ test('only an enabled chat admin can change inspected current-office work',async
   const chat=adminChat(f,card)
   for (const extra of [{admin:false},{consultation:{task:card,project:f.project}}]) {
     const restricted=adminChat(f,card,undefined,extra)
-    assert.ok(!restricted.tools.tools.some(t=>t.name==='office_manage_card'))
+    assert.ok(!restricted.tools.tools.some(t=>['office_manage_card','office_replan_cards'].includes(t.name)))
     await assert.rejects(restricted.manage('revise'),/недоступен/)
   }
   const change={instruction:'Сократи до страницы',description:'Краткий отчёт',criteria:['Одна страница']}
@@ -3932,6 +3932,111 @@ test('admin cannot schedule a cycle and a missing predecessor never silently rel
   await f.scheduler.tick()
   assert.match(a.blocked,/удалена/)
   assert.equal(f.calls.length,0)
+})
+
+test('admin replans five cards in place after a merged unfinished step, preserving holds and the queue',async t=>{
+  const f=fixture(t)
+  const queue=require('../src/review-queue.cjs')
+  const [base,merged,other,a,b,c,d,e]=Array.from({length:8},()=>f.card())
+  for (const task of [base,merged,other,a,b]) Object.assign(task,{held:true,blocked:'Личная приёмка'})
+  const rows=[[a,base,other],[b,base,a,other],[c,base,a],[d,base,b,c],[e,base,b,d,other]]
+  const cards=rows.map(([task,...sources])=>{
+    const afterReview=sources.map(t=>t.cardId)
+    queue.setDependencies(f.office,task,[...afterReview,merged.cardId])
+    if (!task.held) task.blocked=queue.readiness(f.office,task).reason
+    task.queuedAt='2026-01-02T03:04:05.000Z'
+    return {cardId:task.cardId,afterReview}
+  })
+  const chat=adminChat(f,a,'перепланируй')
+  for (const {cardId} of cards) await chat.read('overview',{cardId})
+  const receipt=JSON.parse(await chat.tools.call('office_replan_cards',{cards}))
+  assert.deepEqual(receipt.cards.map(row=>row.held),[true,true,false,false,false])
+  assert.deepEqual(receipt.cards.map(row=>row.waitingForReview),cards.map(row=>row.afterReview))
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,0)
+  const reopened=new Store(f.store.dataRoot,f.store.localRoot)
+  for (const [i,[task]] of rows.entries()) {
+    const saved=reopened.task(f.office.id,task.id)
+    assert.equal(saved.status,'To Do')
+    assert.equal(saved.queuedAt,'2026-01-02T03:04:05.000Z')
+    assert.equal(!!saved.held,i<2)
+    assert.equal(saved.blocked,i<2?'Личная приёмка':queue.readiness(f.office,task).reason)
+    assert.deepEqual(saved.afterReview.map(d=>d.cardId),cards[i].afterReview)
+    assert.equal(saved.comments.at(-1).operation,'replan')
+  }
+  assert.ok(merged.held)
+  assert.equal(merged.status,'To Do')
+})
+
+test('admin replan validates the final graph, rolls back the batch and pauses newly unblocked work',async t=>{
+  const f=fixture(t)
+  const a=f.card(),b=f.card()
+  a.status='Created'
+  b.afterReview=[{id:a.id,cardId:a.cardId}]
+  const chat=adminChat(f,a,'Поменяй порядок этапов')
+  const apply=(first=[b.cardId],second=[])=>chat.tools.call('office_replan_cards',{cards:[
+    {cardId:a.cardId,afterReview:first},{cardId:b.cardId,afterReview:second}]})
+  await chat.read()
+  await assert.rejects(apply(),/актуальную/)
+  await chat.read('overview',{cardId:b.cardId})
+  b.description='Изменено'
+  await assert.rejects(apply(),/актуальную/)
+  await chat.read('overview',{cardId:b.cardId})
+  const before=structuredClone([a,b])
+  await assert.rejects(apply([b.cardId],[a.cardId]),/Циклическая/)
+  await assert.rejects(apply([],['missing']),/предыдущую/)
+  assert.deepEqual([a,b],before)
+  const save=f.store.save
+  f.store.save=()=>{throw Error('disk full')}
+  try { await assert.rejects(apply(),/disk full/) } finally { f.store.save=save }
+  assert.deepEqual([a,b],before)
+  const receipt=JSON.parse(await apply())
+  assert.equal(receipt.cards[1].autoHeld,true)
+  assert.equal(a.status,'Created')
+  assert.equal(a.afterReview[0].id,b.id)
+  assert.ok(b.held)
+  assert.deepEqual(b.afterReview,[])
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,0)
+  await assert.rejects(apply(),/актуальную/)
+})
+
+test('admin replan keeps pinned inputs on a retry and refreshes only changed dependency lists',async t=>{
+  const f=fixture(t)
+  const a=f.card(),b=f.card()
+  a.held=true
+  a.afterReview=[{id:b.id,cardId:b.cardId}]
+  a.reviewInputs=[{...a.afterReview[0],versionId:'saved'}]
+  const chat=adminChat(f,a,'Перепланируй')
+  const apply=async afterReview=>{
+    await chat.read()
+    return JSON.parse(await chat.tools.call('office_replan_cards',{cards:[{cardId:a.cardId,afterReview}]})).cards[0]
+  }
+  const count=a.comments.length
+  assert.equal((await apply([b.cardId])).changed,false)
+  assert.equal(a.reviewInputs[0].versionId,'saved')
+  assert.equal(a.comments.length,count)
+  assert.equal((await apply([])).changed,true)
+  assert.equal(a.reviewInputs,undefined)
+  assert.equal(a.held,true)
+})
+
+test('admin replan refuses busy cards, duplicates and extra operations',async t=>{
+  const f=fixture(t)
+  const a=f.card()
+  const chat=adminChat(f,a,'Перепланируй')
+  const row={cardId:a.cardId,afterReview:[]}
+  const apply=(...cards)=>chat.tools.call('office_replan_cards',{cards})
+  await chat.read()
+  await assert.rejects(apply(row,row),/один раз/)
+  await assert.rejects(apply({...row,hold:false}),/только/)
+  a.activeAgentId='worker'
+  await assert.rejects(apply(row),/свободная/)
+  delete a.activeAgentId
+  a.status='Review / Testing'
+  await chat.read()
+  await assert.rejects(apply(row),/черновик/)
+  assert.equal(a.afterReview,undefined)
 })
 
 test('a held rig cannot be handed a draft, started early or resumed by a review event',async t=>{

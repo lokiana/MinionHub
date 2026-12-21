@@ -749,14 +749,19 @@ class Store {
     return comment;
   }
   updateTaskMessages(task, update) {
-    const before = { ...task };
-    task.comments = task.comments.slice();
+    this.updateMessageBatch([task], update);
+  }
+  updateMessageBatch(tasks, update) {
+    const snapshots = tasks.map(task => [task, { ...task }]);
     try {
+      for (const task of tasks) task.comments = task.comments.slice();
       update();
       this.save();
     } catch (error) {
-      for (const field of Object.keys(task)) if (!Object.hasOwn(before, field)) delete task[field];
-      Object.assign(task, before);
+      for (const [task, before] of snapshots) {
+        for (const field of Object.keys(task)) if (!Object.hasOwn(before, field)) delete task[field];
+        Object.assign(task, before);
+      }
       throw error;
     }
   }

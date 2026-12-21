@@ -743,6 +743,7 @@ test('only the correction pass of an admin chat isolates the supplied tools and 
     assert.equal(start.isolatedDynamicTools, repair ? true : undefined);
     assert.match(start.developerInstructions,/create up to 100 cards in one user request/);
     assert.match(start.developerInstructions,/supersedes any lower creation limit/);
+    assert.match(start.developerInstructions,/office_replan_cards.*перепланируй.*manually held cards/);
     assert.deepEqual(start.dynamicTools.map(tool => tool.name), ['office_read_card']);
     assert.deepEqual(turn.outputSchema, outputSchema);
     assert.deepEqual(turn.input[1], { type: 'localImage', path: images[0] });

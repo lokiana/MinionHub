@@ -24,6 +24,14 @@ const {stages}=require('./card-control.cjs');
 const ReviewQueue=require('./review-queue.cjs');
 const Cleanup=require('./card-cleanup.cjs');
 const {sinceReset}=require('./card-sessions.cjs');
+const replanTool={
+  name:'office_replan_cards',
+  description:'Only on a direct user request to replan. Replace dependencies in place for one or more idle drafts or To Do cards, including manually paused cards. Read every target overview first. Send the complete new afterReview IDs for each target together, including unchanged prerequisites. Can remove unfinished or obsolete predecessors. Use [] for no predecessors. Atomic. Does not queue, resume, accept or copy files. An unblocked waiting card is paused if it would otherwise start immediately.',
+  inputSchema:{type:'object',additionalProperties:false,required:['cards'],properties:{
+    cards:{type:'array',minItems:1,items:{type:'object',additionalProperties:false,required:['cardId','afterReview'],
+      properties:{cardId:string,afterReview:{type:'array',items:string}}}}
+  }}
+};
 const clearTool={
   name:'office_clear_results',
   description:'Only on explicit request to delete previous generations or results. Read every card overview first. Submit all requested card IDs together. Requires local confirmation. Permanently clears all result versions, output files, their annotations and obsolete automatic copies, resets all agent conversations. Keeps manual inputs, assignments, agentContext, status, pause and Git files. Never starts agents.',
@@ -34,7 +42,7 @@ const clearTool={
 const actions=['edit','merge_branch','set_branch','reset_card_context','reset_context','reset_workspace','schedule','move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
 const manageTool={
   name:'office_manage_card',
-  description:'Apply one requested intervention immediately after reading the card overview. edit replaces only supplied title, description, criteria or agentContext in place. agentContext is the editable card brief for all agents, use an empty string to remove it. reset_card_context starts fresh conversations for all agents on a held card or idle draft, optionally replacing agentContext, retaining files and versions. Provide the full updated value of each changed field. Use criteria=[] to clear custom criteria. For a held card in any column it keeps the pause and status. For a live worker or reviewer it also delivers the new assignment immediately, without a restart. reset_context needs agentId from contextAgents and an explicit request to forget that agent’s conversation on an idle card. It keeps all files. merge_branch synchronizes the idle card worktree with its assigned branch and resolves text conflicts only on direct user request. No commit, push or dispatch. set_branch sets gitBranch on an idle undelivered card in any column before its own branch or worktree has been created. It does not run Git writes, queue or resume the card. reset_workspace discards only the managed Git worktree and worker context of an idle draft without results, keeping inputs, dependencies and pause. Only on explicit user request to discard working files. schedule puts a draft or queued card in To Do after each afterReview card passes review or its current delivery is accepted by the user. It can resume a held queue entry when explicitly requested. Use [] for immediate dispatch. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. revise/restart may also replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
+  description:'Apply one requested intervention immediately after reading the card overview. edit replaces only supplied title, description, criteria or agentContext in place. agentContext is the editable card brief for all agents, use an empty string to remove it. reset_card_context starts fresh conversations for all agents on a held card or idle draft, optionally replacing agentContext, retaining files and versions. Provide the full updated value of each changed field. Use criteria=[] to clear custom criteria. For a held card in any column it keeps the pause and status. For a live worker or reviewer it also delivers the new assignment immediately, without a restart. reset_context needs agentId from contextAgents and an explicit request to forget that agent’s conversation on an idle card. It keeps all files. merge_branch synchronizes the idle card worktree with its assigned branch and resolves text conflicts only on direct user request. No commit, push or dispatch. set_branch sets gitBranch on an idle undelivered card in any column before its own branch or worktree has been created. It does not run Git writes, queue or resume the card. reset_workspace discards only the managed Git worktree and worker context of an idle draft without results, keeping inputs, dependencies and pause. Only on explicit user request to discard working files. For in-place dependency edits use office_replan_cards. schedule puts a draft or queued card in To Do after each afterReview card passes review or its current delivery is accepted by the user. It can resume a held queue entry when explicitly requested. Use [] for immediate dispatch. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. revise/restart may also replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
   inputSchema:{type:'object',additionalProperties:false,required:['cardId','operation'],properties:{
     afterReview:{type:'array',items:string},cardId:string,operation:{type:'string',enum:actions},status:{type:'string',enum:stages},hold:{type:'boolean'},instruction:{type:'string',description:'Omit for edit and reset_context. Specific guidance or answer for other actions, optional for move, pause, retry_git and accept.'},
     questionId:string,agentId:{type:'string',description:'Only for reset_context. Exact ID from contextAgents.'},assignedAgentId:string,reviewerId:string,gitBranch:string,agentContext:string,title:string,description:string,criteria:{type:'array',items:string}
@@ -360,6 +368,47 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
     return JSON.stringify(receipt);
   }
 
+  function replan(office,rows) {
+    const agent=check(office);
+    if (!latest?.trim() || ProjectGit.busy(bound)) throw Error('Для перепланирования нужны поручение пользователя и свободный проект.');
+    const tasks=rows.map(row=>row.task);
+    if (new Set(tasks).size!==tasks.length) throw Error('Укажите каждую карточку один раз.');
+    for (const task of tasks) {
+      Cleanup.assertIdle(scheduler,office,task,{requirePause:false});
+      if (!['Created','To Do'].includes(task.status) || task.needsDecision || task.reworkPending)
+        throw Error(task.cardId+' · Перепланировать можно свободный черновик или карточку в очереди.');
+      if (viewed.get(task)!==snapshot(task)) throw Error(task.cardId+' · Прочитайте актуальную карточку через office_read_card.');
+    }
+    const cards=[];
+    store.updateMessageBatch(tasks,()=>{
+      // Remove all replaced edges first. A valid reversal may otherwise look cyclic halfway through.
+      const previous=tasks.map(task=>({links:task.afterReview || [],reason:ReviewQueue.readiness(office,task).reason}));
+      for (const task of tasks) task.afterReview=[];
+      for (const [i,{task,afterReview}] of rows.entries()) {
+        task.afterReview=ReviewQueue.resolveDependencies(office,task,afterReview);
+        const {links,reason}=previous[i];
+        const changed=links.length!==task.afterReview.length || links.some((link,j)=>link.id!==task.afterReview[j].id);
+        if (changed) delete task.reviewInputs;
+        const gate=ReviewQueue.readiness(office,task);
+        const autoHeld=task.status==='To Do' && !task.held && !!reason && !gate.reason;
+        if (autoHeld) {
+          task.held=true;
+          task.blocked='После перепланирования ожидание снято. Для запуска продолжите работу.';
+        } else if (!task.held && task.status==='To Do' && (!task.blocked || task.blocked===reason)) {
+          task.blocked=gate.reason;
+        }
+        const before=links.map(d=>d.cardId), current=task.afterReview.map(d=>d.cardId);
+        if (changed) store.addInstruction(task,'Зависимости изменены · '+(before.join(', ') || 'нет')+' → '+(current.join(', ') || 'нет')+
+          (autoHeld?' · '+task.blocked:''),{agent,operation:'replan'});
+        cards.push({cardId:task.cardId,status:task.status,held:!!task.held,autoHeld,changed,before,afterReview:current,
+          waitingForReview:gate.waiting,blocked:task.blocked});
+      }
+    });
+    for (const task of tasks) viewed.delete(task);
+    scheduler.onChange();
+    return JSON.stringify({cards});
+  }
+
   async function manage(office,task,args) {
     const agent=check(office);
     const job=scheduler.running.get(officeId+'/'+task.id);
@@ -411,11 +460,11 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
     const launch=operation==='schedule' || operation==='revise' || operation==='restart' ||
       (operation==='move' && !args.hold && ['To Do','In Progress',REVIEW].includes(args.status));
     if (launch && task.held && !requestedResume(latest,task))
-      throw Error('Ручная пауза. Для продолжения нужно прямое поручение пользователя с номером '+task.cardId+'.');
+      throw Error('Ручная пауза. Для продолжения нужно прямое поручение пользователя с номером '+task.cardId+'. Для изменения зависимостей без запуска используйте office_replan_cards.');
     if (gate.reason && launch && operation!=='schedule') throw Error(gate.reason);
     if (operation==='schedule') {
       if (gate.reason && task.afterReview.some(d=>!args.afterReview?.includes(d.cardId)))
-        throw Error('Нельзя пропустить предыдущий этап. '+gate.reason);
+        throw Error('Нельзя пропустить предыдущий этап. '+gate.reason+' Для перепланирования по поручению пользователя используйте office_replan_cards.');
       if (!['Created','To Do'].includes(task.status) || job || task.activeAgentId || task.gitHandoff || task.needsDecision)
         throw Error('Настроить порядок можно только для свободной карточки в черновиках или очереди.');
       store.updateTaskMessages(task,()=>{
@@ -508,7 +557,7 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
         task.comments.find(c=>c.id===version?.id)?.result?.gitCommit});
   }
 
-  return {readTool,manageTool,clearTool,clear,summary,read,manage,check,hasRead:task=>viewed.has(task)};
+  return {readTool,manageTool,clearTool,clear,replanTool,replan,summary,read,manage,check,hasRead:task=>viewed.has(task)};
 }
 
 module.exports={adminCardTools};
