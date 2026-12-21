@@ -30,7 +30,8 @@ function sessionFor(store,office,task,agent,channel,account,run) {
   skills.push(...roleSkills.map(s=>[s.id,s.name,s.description,s.body]));
   const profile=account?.home ? [account.id,account.email,account.home] : account;
   const keyFor=(identity,withSkills=true)=>createHash('sha256').update(JSON.stringify([
-    office.id, task.id, agent.id, agent.role, channel, identity, store.project(office.id),reset,...(withSkills?[skills]:[])
+    office.id, task.id, agent.id, agent.role, channel, identity, store.project(office.id),reset,...(withSkills?[skills]:[]),
+    ...(task.referenceEpoch?[task.referenceEpoch]:[])
   ])).digest('hex');
   const key=keyFor(profile);
   const read=()=>readJSON(file,()=>({}));

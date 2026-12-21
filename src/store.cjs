@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const ReviewQueue = require('./review-queue.cjs');
+const References = require('./reference-selection.cjs');
 const { resultVersions, followUpItems } = require('./results.cjs');
 const ProjectGit = require('./project-git.cjs');
 const Execution = require('./execution.cjs');
@@ -63,6 +64,15 @@ function required(value, label) {
   const text = clean(value);
   if (!text) throw new Error('Заполните поле «' + label + '».');
   return text;
+}
+function fileDigest(file) {
+  const digest=createHash('sha256'),buffer=Buffer.allocUnsafe(128*1024);
+  const fd=fs.openSync(file,'r');
+  try {
+    let count;
+    while ((count=fs.readSync(fd,buffer))>0) digest.update(buffer.subarray(0,count));
+    return digest.digest('hex');
+  } finally { fs.closeSync(fd); }
 }
 function fileRecord(source, name) {
   const info = fs.lstatSync(source);
@@ -363,6 +373,11 @@ class Store {
     const migratedSkills = this.migrateOfficeSkills();
     const migratedReviews = this.migrateReviewStatus();
     const migratedAdmin = this.migrateDiscussionAdmin();
+    for (const office of this.state.offices) {
+      const selected=office.tasks.filter(task=>References.migrate(task));
+      const stale=office.tasks.filter(task=>!task.activeAgentId && task.attachments?.some(file=>file.reviewSource));
+      if (selected.length || stale.length) this.syncReferenceFiles(office,selected,stale);
+    }
     if (legacy || migratedBranches || convertedImageProfiles || migratedSkills || migratedReviews || migratedAdmin || !fs.existsSync(this.stateFile)) this.save();
     for (const entry of [...(this.state.pendingDeletes || [])]) this.finishDeletion(entry);
   }
@@ -775,6 +790,70 @@ class Store {
     });
     return true;
   }
+  // Only copied inputs move out of the agent's material set. Original outputs
+  // and manually imported source files stay intact. Roll back with office.json.
+  syncReferenceFiles(office,sources,targets,update,detach) {
+    const removals=new Map(), moved=[];
+    for (const task of targets) {
+      const ids=new Set(detach || []);
+      for (const file of task.attachments || []) {
+        const origin=file.reviewSource;
+        if (!origin) continue;
+        const source=office.tasks.find(t=>t.id===origin.id);
+        if (source && !References.permitted(source,task,origin.versionId,origin.fileId)) ids.add(file.id);
+      }
+      if (!ids.size) continue;
+      let size;
+      do {
+        size=ids.size;
+        for (const file of task.attachments) if (ids.has(file.markupOf)) ids.add(file.id);
+      } while (size!==ids.size);
+      removals.set(task,ids);
+    }
+    if (!sources.length && !removals.size) return [];
+    try {
+      this.updateMessageBatch([...new Set([...sources,...removals.keys()])],()=>{
+        update?.();
+        for (const [task,ids] of removals) {
+          const removed=task.attachments.filter(file=>ids.has(file.id));
+          for (const file of removed) {
+            const input=this.ownedCardFile(office.id,task.id,file,'input');
+            if (!input) continue;
+            const destination=path.join(path.dirname(path.dirname(input)),'detached-'+newId()+'-'+file.id);
+            fs.renameSync(input,destination);
+            moved.push({input,destination});
+          }
+          task.attachments=task.attachments.filter(file=>!ids.has(file.id));
+          if (detach) task.excludedReviewFiles=[...(task.excludedReviewFiles || []),...removed.flatMap(f=>f.reviewSource?[f.reviewSource]:[])];
+          task.referenceEpoch=newId();
+        }
+      });
+    } catch (error) {
+      for (const {input,destination} of moved.reverse()) fs.renameSync(destination,input);
+      throw error;
+    }
+    return [...removals].map(([task,ids])=>({cardId:task.cardId,detached:ids.size}));
+  }
+  selectReferences(office,task,versionId,fileIds,update) {
+    const updated={...task};
+    References.apply(updated,versionId,fileIds);
+    const targets=office.tasks.filter(t=>!t.activeAgentId && t.attachments?.some(f=>f.reviewSource?.id===task.id &&
+      f.reviewSource.versionId===versionId));
+    // Validate dependent copies against the proposed version before saving it.
+    const proposed={...office,tasks:office.tasks.map(t=>t===task?updated:t)};
+    return this.syncReferenceFiles(proposed,[task],targets,()=>{
+      task.comments=updated.comments;
+      update?.();
+    });
+  }
+  detachInputs(office,task,ids,agent) {
+    if (!Array.isArray(ids) || !ids.length || new Set(ids).size!==ids.length ||
+        ids.some(id=>!task.attachments.some(f=>f.id===id))) throw Error('Укажите актуальные ID входных вложений этой карточки.');
+    const names=task.attachments.filter(f=>ids.includes(f.id)).map(f=>f.name);
+    return this.syncReferenceFiles(office,[task],[task],()=>{
+      this.addInstruction(task,'Откреплены вложения · '+names.join(', '),{agent,operation:'detach_inputs'});
+    },ids);
+  }
   sendComment(task, { text, replyToId, discuss = false }, markupIds = [], attachmentIds = []) {
     let target;
     if (replyToId) {
@@ -784,15 +863,19 @@ class Store {
     } else if (task.status === CLARIFICATION || task.clarificationCheck) {
       throw new Error('Сначала ответьте на текущий вопрос.');
     }
-    this.updateTaskMessages(task, () => {
+    const selection=References.fromMessage(task,{author:'Вы',text});
+    const office=this.state.offices.find(item=>item.tasks.includes(task));
+    const append=()=>{
       const comment = this.addComment(task, 'Вы', text, markupIds, attachmentIds);
+      if (selection) comment.referenceSelection=selection;
       if (replyToId) comment.replyToId = replyToId;
       if (discuss) {
-        const office = this.state.offices.find(item => item.tasks.includes(task));
         const recipients = this.discussionRecipients(office, task, comment.text, target);
         if (recipients.length) comment.discussionPending = recipients;
       }
-    });
+    };
+    if (selection) return this.selectReferences(office,task,selection.versionId,selection.fileIds,append);
+    this.updateTaskMessages(task,append);
   }
   discussionRecipients(office, task, text, target) {
     const agents = [...(office?.agents || [])].sort((a,b)=>b.name.length-a.name.length);
@@ -826,7 +909,7 @@ class Store {
     const latest = resultVersions(task).at(-1);
     const candidates = [
       ...(latest?.files || []).filter(file=>ReviewQueue.canTransfer(task,file)).map(file=>({file,kind:'output'})),
-      ...(task.attachments || []).map(file=>({file,kind:'input'}))
+      ...(latest?.referenceFileIds!=null ? [] : task.attachments || []).map(file=>({file,kind:'input'}))
     ];
     const materials = [];
     let total = 0;
@@ -894,6 +977,53 @@ class Store {
       throw error;
     }
   }
+  // The caller owns the state transaction and removes copied files on rollback.
+  copyAdminInputs(office,target,materials,copied) {
+    if (!office.tasks.includes(target) || target.activeAgentId) throw Error('Карточка занята или больше недоступна.');
+    const existing=[...(target.attachments || [])],added=[];
+    for (const {origin,file,versionId,source,name} of materials) {
+      let input=source,displayName=name,reviewSource;
+      if (origin) {
+        if (origin===target || !office.tasks.includes(origin) || !origin.outputs.some(f=>f.id===file.id) ||
+            resultVersions(origin).at(-1)?.id!==versionId || !ReviewQueue.canTransfer(origin,file,target))
+          throw Error('Версия результата или разрешение на передачу изменились.');
+        input=this.ownedCardFile(office.id,origin.id,file,'output');
+        displayName=file.name;
+        reviewSource={id:origin.id,cardId:origin.cardId,versionId,fileId:file.id,manual:true};
+      }
+      if (!input || !fs.lstatSync(input).isFile()) throw Error('Исходный файл недоступен.');
+      const size=fs.statSync(input).size;
+      const matching=existing.filter(f=>f.name===displayName && f.size===size);
+      const sha256=file?.sha256 || (matching.length && fileDigest(input));
+      if (matching.some(f=>{
+        const local=this.ownedCardFile(office.id,target.id,f,'input');
+        return local && fileDigest(local)===sha256;
+      })) continue;
+      const {record,destination}=this.copyCardFile(office.id,target.id,input,displayName,false);
+      copied.push(destination);
+      if (reviewSource) {
+        const hash=fileDigest(destination);
+        if (record.size!==file.size || (file.sha256 && hash!==file.sha256)) throw Error('Изменился исходный файл '+displayName+'.');
+        Object.assign(record,{reviewSource,relativePath:resultRelativePath(file),sha256:hash});
+      }
+      existing.push(record);
+      added.push(record);
+    }
+    target.attachments=existing;
+    return added;
+  }
+  attachAdminInputs(office,target,materials) {
+    if (!target.held && !['Created',CLARIFICATION].includes(target.status)) throw Error('Сначала поставьте карточку на паузу.');
+    const copied=[];
+    let added;
+    try {
+      this.updateTaskMessages(target,()=>{ added=this.copyAdminInputs(office,target,materials,copied); });
+      return added;
+    } catch (error) {
+      for (const destination of copied) fs.rmSync(destination,{force:true});
+      throw error;
+    }
+  }
   finishDiscussion(office, task, message, agent, response, drafts = [], failed = false, {attachment,requestId}={}) {
     const index = task.comments.findIndex(comment=>comment.id===message.id);
     message = task.comments[index];
@@ -912,20 +1042,7 @@ class Store {
     const copied=[];
     try {
       this.updateTaskMessages(task, () => {
-        if (target && !office.tasks.includes(target)) throw new Error('Карточка для вложений больше недоступна.');
-        const added=[];
-        if (target) {
-          const existing=[...(oldAttachments||[])];
-          for (const {name,source} of attachment.materials) {
-            const size=fs.statSync(source).size;
-            if (existing.some(file=>file.name===name && file.size===size)) continue;
-            const {record,destination}=this.copyCardFile(office.id,target.id,source,name,false);
-            copied.push(destination);
-            existing.push(record);
-            added.push(record);
-          }
-          target.attachments=existing;
-        }
+        const added=target?this.copyAdminInputs(office,target,attachment.materials,copied):[];
         const created = inputs.map(input=>{
           const draft=this.saveTask(office.id,input,false);
           createdIds.push(draft.id);
@@ -1370,6 +1487,13 @@ class Store {
       role: input.role, tags: selection(input.tags, office.tags), skillIds, model: clean(input.model),
       effort: clean(input.effort), serviceTier: Execution.option(input.serviceTier ?? existing?.serviceTier) || 'default', writable: input.writable === true, allowSubagents, subagentModel,
       ...(input.maxParallelTasks !== undefined && { maxParallelTasks: checkedTaskLimit(input.maxParallelTasks) }),
+      tripoOnly: input.role==='worker' && input.tags?.includes('3D') && (input.tripoOnly ?? existing?.tripoOnly)===true,
+      ...(input.role==='worker' && input.tags?.includes('3D') && {
+        tripoFormat:(input.tripoFormat ?? existing?.tripoFormat)==='glb'?'glb':'both',
+        tripoBlender:(input.tripoBlender ?? existing?.tripoBlender)!==false,
+        tripoUnity:(input.tripoUnity ?? existing?.tripoUnity)!==false,
+        tripoKeepOriginal:(input.tripoKeepOriginal ?? existing?.tripoKeepOriginal)!==false
+      }),
       fullAccess: input.writable === true && (input.fullAccess ?? existing?.fullAccess) === true,
       computerUse: input.role !== 'admin' && (input.computerUse ?? existing?.computerUse) === true,
       approvalMode: input.approvalMode === 'ask' ? 'ask' : 'auto',
@@ -1488,8 +1612,8 @@ class Store {
       }
       const batch=results.map(row=>row.task);
       for (const [i,{task,created}] of results.entries()) {
-        if (created && inputs[i].afterReview?.length) {
-          ReviewQueue.setDependencies(office,task,inputs[i].afterReview,batch);
+        if (created && (inputs[i].afterReview?.length || inputs[i].requireAcceptance?.length)) {
+          ReviewQueue.setDependencies(office,task,inputs[i].afterReview,batch,inputs[i].requireAcceptance);
           if (queueAuthor) task.blocked=ReviewQueue.readiness(office,task).reason;
         }
       }
@@ -1607,7 +1731,8 @@ class Store {
     return { version, number: versions.length };
   }
   followUpResult(task, versionId) {
-    return this.currentResult(task, versionId, ['Done']);
+    const {version,number}=this.currentResult(task, versionId, ['Done']);
+    return {version:References.forTransfer(version),number};
   }
   acceptResult(task, versionId, gitCommit) {
     this.currentResult(task, versionId, [AWAITING_APPROVAL, 'Done']);
@@ -1726,19 +1851,21 @@ class Store {
   // while rework and review reuse the exact same attachment IDs and contents.
   attachReviewInputs(office,task,inputs) {
     const current=task.attachments || [];
-    const attachments=current.filter(file=>!file.reviewSource);
-    const previous=new Map(current.filter(file=>file.reviewSource).map(file=>{
+    const attachments=current.filter(file=>!file.reviewSource || file.reviewSource.manual);
+    const previous=new Map(current.filter(file=>file.reviewSource && !file.reviewSource.manual).map(file=>{
       const {id,versionId,fileId}=file.reviewSource;
       return [JSON.stringify([id,versionId,fileId]),file];
     }));
     const created=[];
     const folder=ensure(path.join(this.taskDir(office.id,task.id),'inputs'));
     try {
-      for (const {source,version} of ReviewQueue.deliveries(office,{reviewInputs:inputs})) {
+      for (const {source,version} of ReviewQueue.deliveries(office,{reviewInputs:inputs,excludedReviewFiles:task.excludedReviewFiles})) {
         const files=version.files.length ? version.files : version.body && !version.summaryOnly
           ? [{name:'Результат '+source.cardId+'.md',id:null}] : [];
         for (const file of files) {
           const identity=JSON.stringify([source.id,version.id,file.id]);
+          if (attachments.some(f=>f.reviewSource?.manual && f.reviewSource.id===source.id &&
+              f.reviewSource.versionId===version.id && f.reviewSource.fileId===file.id)) continue;
           const prior=previous.get(identity);
           if (prior && fs.lstatSync(path.join(folder,key(prior.id)),{throwIfNoEntry:false})?.isFile()) {
             attachments.push(prior);

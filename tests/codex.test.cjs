@@ -744,6 +744,8 @@ test('only the correction pass of an admin chat isolates the supplied tools and 
     assert.match(start.developerInstructions,/create up to 100 cards in one user request/);
     assert.match(start.developerInstructions,/supersedes any lower creation limit/);
     assert.match(start.developerInstructions,/office_replan_cards.*перепланируй.*manually held cards/);
+    assert.match(start.developerInstructions,/сними ручную блокировку.*resume=true.*requireAcceptance/);
+    assert.doesNotMatch(start.developerInstructions,/resuming that card by number/);
     assert.deepEqual(start.dynamicTools.map(tool => tool.name), ['office_read_card']);
     assert.deepEqual(turn.outputSchema, outputSchema);
     assert.deepEqual(turn.input[1], { type: 'localImage', path: images[0] });
@@ -789,4 +791,48 @@ test('duty consultations cannot execute commands and context overflow preserves 
   assert.ok(!mock.calls.some(m=>m.method==='command/exec'));
   mock.send({method:'turn/completed',params:{threadId,turn:{status:'failed',error:{message:'too long',codexErrorInfo:'contextWindowExceeded'}}}});
   await assert.rejects(run,{code:'CONTEXT_WINDOW_EXCEEDED'});
+});
+
+test('Tripo-only modelling isolates Codex from shell, remote MCPs, delegation and implicit generators',async t=>{
+  const mock=harness();
+  t.after(()=>mock.bridge.shutdown());
+  const started=once(mock.events,'turn/start');
+  const run=mock.bridge.run({...input,tripoOnly:true,fullAccess:true,writable:true,allowSubagents:true,subagentModel:'child',
+    dynamicTools:[{name:'office_tripo_studio',inputSchema:{type:'object'}}],onTool:async name=>{
+      assert.equal(name,'office_tripo_studio');
+      return 'Studio';
+    }});
+  const [{threadId}]=await started;
+  const start=mock.calls.find(c=>c.method==='thread/start').params;
+  assert.equal(start.isolatedDynamicTools,true);
+  assert.equal(start.permissions,'office_read');
+  assert.equal(start.config.features.shell_tool,false);
+  assert.equal(start.config.mcp_servers.unrelated.enabled,false);
+  assert.deepEqual(start.dynamicTools.map(t=>t.name),['office_tripo_studio']);
+  let id=960;
+  for(const name of ['office_command','office_tripo','delegate_subtask','office_computer','office_tripo_studio']) {
+    mock.send({id,method:'item/tool/call',params:{threadId,tool:name,arguments:{}}});
+    assert.equal((await mock.reply(id++)).result.success,name==='office_tripo_studio');
+  }
+  finish(mock,threadId,[]);
+  await run;
+});
+
+for(const unityOnly of [true,false]) test('Tripo post-processing limits shell access to Blender-enabled profiles · '+unityOnly,async t=>{
+  const mock=harness();
+  t.after(()=>mock.bridge.shutdown());
+  const started=once(mock.events,'turn/start');
+  const run=mock.bridge.run({...input,tripoPost:true,tripoUnityOnly:unityOnly,unityProject:true,writable:!unityOnly,
+    dynamicTools:[{name:'office_unity_check',inputSchema:{type:'object'}}],onTool:async ()=>'OK'});
+  const [{threadId}]=await started;
+  const start=mock.calls.find(c=>c.method==='thread/start').params;
+  assert.equal(!!start.isolatedDynamicTools,unityOnly);
+  assert.equal(start.permissions,unityOnly?'office_read':'office_write');
+  assert.equal(start.config.features.image_generation,false);
+  assert.equal(start.config.features.shell_tool,false);
+  assert.equal(start.dynamicTools.some(t=>t.name==='office_command'),!unityOnly);
+  assert.equal(start.dynamicTools.some(t=>t.name==='office_unity_check'),true);
+  assert.match(start.developerInstructions,/Tripo models/);
+  finish(mock,threadId,[]);
+  await run;
 });

@@ -40,6 +40,10 @@ print("MINION_BLEND " + json.dumps({
 `;
 
 async function blenderExecutable() {
+  if (process.platform === 'darwin') {
+    const installed = '/Applications/Blender.app/Contents/MacOS/Blender';
+    if ((await fs.stat(installed).catch(()=>null))?.isFile()) return installed;
+  }
   if (process.platform !== 'win32') return 'blender';
   const installRoot = path.join(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files', 'Blender Foundation');
   const installs = await fs.readdir(installRoot,{withFileTypes:true}).catch(()=>[]);
@@ -67,4 +71,4 @@ async function inspectBlend(filename, signal) {
   }
 }
 
-module.exports = { inspectBlend };
+module.exports = { inspectBlend, blenderExecutable };

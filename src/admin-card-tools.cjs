@@ -24,12 +24,13 @@ const {stages}=require('./card-control.cjs');
 const ReviewQueue=require('./review-queue.cjs');
 const Cleanup=require('./card-cleanup.cjs');
 const {sinceReset}=require('./card-sessions.cjs');
+const requireAcceptance={type:'array',items:string,description:'Subset of afterReview requiring personal acceptance of the latest delivery. Omit to keep existing rules. [] explicitly clears personal requirements.'};
 const replanTool={
   name:'office_replan_cards',
-  description:'Only on a direct user request to replan. Replace dependencies in place for one or more idle drafts or To Do cards, including manually paused cards. Read every target overview first. Send the complete new afterReview IDs for each target together, including unchanged prerequisites. Can remove unfinished or obsolete predecessors. Use [] for no predecessors. Atomic. Does not queue, resume, accept or copy files. An unblocked waiting card is paused if it would otherwise start immediately.',
+  description:'Atomically replan idle drafts or To Do cards, or lift manual pauses on To Do cards. Read every target overview first. The user may identify a group by topic, title or range without listing IDs. Use exact IDs from the project. Omit afterReview to keep dependencies. To replace them provide the complete new list including unchanged prerequisites. Can remove obsolete unfinished predecessors. Set resume=true only on explicit request to lift the pause. It keeps all prerequisites and may start ready work. Otherwise holds remain and newly unblocked work pauses.',
   inputSchema:{type:'object',additionalProperties:false,required:['cards'],properties:{
-    cards:{type:'array',minItems:1,items:{type:'object',additionalProperties:false,required:['cardId','afterReview'],
-      properties:{cardId:string,afterReview:{type:'array',items:string}}}}
+    cards:{type:'array',minItems:1,items:{type:'object',additionalProperties:false,required:['cardId'],
+      properties:{cardId:string,afterReview:{type:'array',items:string},requireAcceptance,resume:{type:'boolean'}}}}
   }}
 };
 const clearTool={
@@ -39,23 +40,46 @@ const clearTool={
     cardIds:{type:'array',minItems:1,items:string}
   }}
 };
-const actions=['edit','merge_branch','set_branch','reset_card_context','reset_context','reset_workspace','schedule','move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
+const actions=['set_references','detach_inputs','edit','merge_branch','set_branch','reset_card_context','reset_context','reset_workspace','schedule','move','pause','steer','revise','restart','review','escalate','answer','retry_git','accept'];
 const manageTool={
   name:'office_manage_card',
-  description:'Apply one requested intervention immediately after reading the card overview. edit replaces only supplied title, description, criteria or agentContext in place. agentContext is the editable card brief for all agents, use an empty string to remove it. reset_card_context starts fresh conversations for all agents on a held card or idle draft, optionally replacing agentContext, retaining files and versions. Provide the full updated value of each changed field. Use criteria=[] to clear custom criteria. For a held card in any column it keeps the pause and status. For a live worker or reviewer it also delivers the new assignment immediately, without a restart. reset_context needs agentId from contextAgents and an explicit request to forget that agent’s conversation on an idle card. It keeps all files. merge_branch synchronizes the idle card worktree with its assigned branch and resolves text conflicts only on direct user request. No commit, push or dispatch. set_branch sets gitBranch on an idle undelivered card in any column before its own branch or worktree has been created. It does not run Git writes, queue or resume the card. reset_workspace discards only the managed Git worktree and worker context of an idle draft without results, keeping inputs, dependencies and pause. Only on explicit user request to discard working files. For in-place dependency edits use office_replan_cards. schedule puts a draft or queued card in To Do after each afterReview card passes review or its current delivery is accepted by the user. It can resume a held queue entry when explicitly requested. Use [] for immediate dispatch. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. revise/restart may also replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
+  description:'Apply one requested intervention immediately after reading the card overview. set_references saves the complete list of output fileIds for onward transfer from the latest versionId, preserving originals and acceptance. detach_inputs removes specific input fileIds from an idle card and prevents reattachment from those same dependency deliveries. Both require explicit user instructions. Neither starts agents. edit replaces only supplied title, description, criteria or agentContext in place. agentContext is the editable card brief for all agents, use an empty string to remove it. reset_card_context starts fresh conversations for all agents on a held card or idle draft, optionally replacing agentContext, retaining files and versions. Provide the full updated value of each changed field. Use criteria=[] to clear custom criteria. For a held card in any column it keeps the pause and status. For a live worker or reviewer it also delivers the new assignment immediately, without a restart. reset_context needs agentId from contextAgents and an explicit request to forget that agent’s conversation on an idle card. It keeps all files. merge_branch synchronizes the idle card worktree with its assigned branch and resolves text conflicts only on direct user request. No commit, push or dispatch. set_branch sets gitBranch on an idle undelivered card in any column before its own branch or worktree has been created. It does not run Git writes, queue or resume the card. reset_workspace discards only the managed Git worktree and worker context of an idle draft without results, keeping inputs, dependencies and pause. Only on explicit user request to discard working files. For in-place dependency edits use office_replan_cards. schedule puts a draft or queued card in To Do after each afterReview card passes review or its current delivery is accepted by the user. It can resume a held queue entry when explicitly requested. Use [] for immediate dispatch. move transfers any card from any column to status, with optional assignedAgentId for work or reviewerId for review. Set hold=true to prevent dispatch. Done accepts the latest saved delivery and commits it to its Git branch. pause stops work in place. steer sends instruction to the active worker/reviewer. revise queues a correction or resumes a failed card. restart interrupts a stuck run and queues a correction. revise/restart may also replace title, description, criteria or assignedAgentId. review rechecks the current delivery, optionally with reviewerId. escalate hands a disputed result to the user for a manual decision. answer needs the current questionId. retry_git retries a failed reviewed commit. accept requires explicit user acceptance of this card.',
   inputSchema:{type:'object',additionalProperties:false,required:['cardId','operation'],properties:{
-    afterReview:{type:'array',items:string},cardId:string,operation:{type:'string',enum:actions},status:{type:'string',enum:stages},hold:{type:'boolean'},instruction:{type:'string',description:'Omit for edit and reset_context. Specific guidance or answer for other actions, optional for move, pause, retry_git and accept.'},
+    versionId:string,fileIds:{type:'array',items:string,minItems:1},afterReview:{type:'array',items:string},requireAcceptance,cardId:string,operation:{type:'string',enum:actions},status:{type:'string',enum:stages},hold:{type:'boolean'},instruction:{type:'string',description:'Omit for edit and reset_context. Specific guidance or answer for other actions, optional for move, pause, retry_git and accept.'},
     questionId:string,agentId:{type:'string',description:'Only for reset_context. Exact ID from contextAgents.'},assignedAgentId:string,reviewerId:string,gitBranch:string,agentContext:string,title:string,description:string,criteria:{type:'array',items:string}
   }}
 };
 
 function requestedResume(latest,task) {
-  const text=latest.trim().toLowerCase();
-  const id=task.cardId.toLowerCase();
-  const offset=text.indexOf(id);
-  if (offset<0 || /[\p{L}\p{N}_-]/u.test((text[offset-1]||'')+(text[offset+id.length]||''))) return false;
-  if (/(?:^|\s)(?:не|не надо|нельзя|don't|do not)\s|после |когда |пока |[?]/iu.test(text)) return false;
-  return /(?:^|[\s,])(?:возобнови(?:те)?|продолжи(?:те)?|снимите с паузы|сними с паузы|сними паузу|запусти(?:те)?|resume|unpause)(?=$|[\s,.!])/iu.test(text);
+  const text=latest.trim().toLowerCase().replace(/\s+/gu,' ');
+  if (/[?]|(?:^|[\s,])(?:не (?:надо |нужно )?(?:сним|сн[ия]т|убир|убер|разблок|возобнов|продолж|запуск|запуст)|нельзя |don't |do not |never |когда |пока |если )/u.test(text)) return false;
+  const command=text.match(/(?:^|[\s,])(?:возобнови(?:те)?|продолжи(?:те)?|запусти(?:те)?|разблокируй(?:те)?|(?:сними(?:те)?|убери(?:те)?) (?:с (?:ручной )?паузы|(?:ручн(?:ую|ые) )?(?:пауз[уы]|блокировк[уи]))|resume|unpause|unblock|lift (?:the )?(?:manual )?holds?)(?=$|[\s,.!:])/u);
+  if (!command || /(?:^| )после /u.test(text.slice(command.index).split(/[,.;!]/u)[0])) return false;
+  // Topic-based selection is resolved by the Admin against inspected overviews.
+  // If explicit project numbers are present, respect the list and abbreviated ranges.
+  const parts=task.cardId.toLowerCase().match(/^(.+)-(\d+)$/u);
+  if (!parts) return false;
+  const prefix=RegExp.escape(parts[1])+'-';
+  const range=String.raw`\d+(?:\s*[-–—]\s*(?:${prefix})?\d+)?`;
+  const lists=text.matchAll(new RegExp(String.raw`(?<![\p{L}\p{N}_-])${prefix}${range}(?:(?:\s*,\s*|\s+(?:и|and)\s+)(?:${prefix})?${range})*`,'gu'));
+  let numbered=false, included=false;
+  for (const match of lists) {
+    const list=match[0];
+    const excluded=/(?:кроме|исключая|за исключением|except|excluding) (?:карточ(?:ек|ки) )?$/u.test(text.slice(0,match.index));
+    if (!excluded) numbered=true;
+    for (const [,start,end] of list.replaceAll(parts[1]+'-','').matchAll(/(\d+)(?:\s*[-–—]\s*(\d+))?/gu))
+      if (+parts[2]>=+start && +parts[2]<=+(end || start)) {
+        if (excluded) return false;
+        included=true;
+      }
+  }
+  return !numbered || included;
+}
+
+function dependencyInfo(task,gate) {
+  return {afterReview:(task.afterReview || []).map(d=>d.cardId),
+    requireAcceptance:(task.afterReview || []).filter(d=>d.requireAcceptance).map(d=>d.cardId),
+    waitingForReview:gate.waiting,waitingForAcceptance:gate.waitingForAcceptance};
 }
 
 function currentQuestion(task) {
@@ -192,12 +216,13 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
       gitBranch:task.gitBranch,hasWorkspace:!!(task.managedWorktreeId || task.worktreeBranch || task.branchWorkspace),attempts:task.attempts,canSteer:!!job?.steer,
       canEditInPlace:liveAssignment(task,job) || (!!task.held && !job && !task.activeAgentId),
       contextAgents:contextAgents(office,task),adviceBusy:scheduler.adviceBusy(office,task),
-      afterReview:task.afterReview?.map(d=>d.cardId),waitingForReview:ReviewQueue.readiness(office,task).waiting,
+      ...dependencyInfo(task,ReviewQueue.readiness(office,task)),
       projectModels,pendingPermissions,dutyAdmin:{enabled,active:!!scheduler.duty.active(office),adminId:assigned,actions,
         decisions:office.dutyLog?.filter(row=>row.taskId===task.id).slice(-5)||[]},
       paused:office.paused,pauseReason:office.pauseReason,question:currentQuestion(task),
       revision:task.comments.find(c=>c.id===(task.pendingFeedback||task.revisionRequest))?.text,
       latestReview:sinceReset(task).findLast(c=>c.source==='review')?.text,requestedReviewerId:task.requestedReviewerId,
+      referenceFileIds:version?.referenceFileIds,
       versionId:version?.id,acceptedVersionId:task.status==='Done' ? task.humanDecision?.versionId : undefined,gitCommit:task.humanDecision?.gitCommit || delivery?.gitCommit,gitFiles:delivery?.gitFiles?.slice(0,100).map(({file,mixed})=>({file,mixed})),
       relatedCards:office.tasks.filter(t=>task.relatedIds?.includes(t.id)).map(t=>t.cardId),contextTarget:task.contextTarget});
   }
@@ -373,35 +398,47 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
     if (!latest?.trim() || ProjectGit.busy(bound)) throw Error('Для перепланирования нужны поручение пользователя и свободный проект.');
     const tasks=rows.map(row=>row.task);
     if (new Set(tasks).size!==tasks.length) throw Error('Укажите каждую карточку один раз.');
-    for (const task of tasks) {
+    for (const {task,resume} of rows) {
       Cleanup.assertIdle(scheduler,office,task,{requirePause:false});
       if (!['Created','To Do'].includes(task.status) || task.needsDecision || task.reworkPending)
         throw Error(task.cardId+' · Перепланировать можно свободный черновик или карточку в очереди.');
+      if (resume && (task.status!=='To Do' || !requestedResume(latest,task)))
+        throw Error(task.cardId+' · Для снятия паузы в очереди нужно прямое поручение продолжить карточку или группу.');
       if (viewed.get(task)!==snapshot(task)) throw Error(task.cardId+' · Прочитайте актуальную карточку через office_read_card.');
     }
     const cards=[];
     store.updateMessageBatch(tasks,()=>{
       // Remove all replaced edges first. A valid reversal may otherwise look cyclic halfway through.
       const previous=tasks.map(task=>({links:task.afterReview || [],reason:ReviewQueue.readiness(office,task).reason}));
-      for (const task of tasks) task.afterReview=[];
-      for (const [i,{task,afterReview}] of rows.entries()) {
-        task.afterReview=ReviewQueue.resolveDependencies(office,task,afterReview);
+      for (const {task,afterReview} of rows) if (afterReview!==undefined) task.afterReview=[];
+      for (const [i,{task,afterReview,requireAcceptance,resume}] of rows.entries()) {
         const {links,reason}=previous[i];
-        const changed=links.length!==task.afterReview.length || links.some((link,j)=>link.id!==task.afterReview[j].id);
+        const next=afterReview===undefined ? links : ReviewQueue.resolveDependencies(office,task,afterReview);
+        task.afterReview=ReviewQueue.withAcceptance(office,next,requireAcceptance,links);
+        if (resume && links.some(link=>!task.afterReview.some(d=>d.id===link.id && (!link.requireAcceptance || d.requireAcceptance))))
+          throw Error(task.cardId+' · Снятие паузы сохраняет зависимости. Измените или уберите прежние условия отдельным перепланированием.');
+        const changed=links.length!==task.afterReview.length || links.some((link,j)=>link.id!==task.afterReview[j].id ||
+          !!link.requireAcceptance!==!!task.afterReview[j].requireAcceptance);
         if (changed) delete task.reviewInputs;
         const gate=ReviewQueue.readiness(office,task);
-        const autoHeld=task.status==='To Do' && !task.held && !!reason && !gate.reason;
-        if (autoHeld) {
+        const resumed=!!resume && !!task.held;
+        const autoHeld=!resume && task.status==='To Do' && !task.held && !!reason && !gate.reason;
+        if (resumed) {
+          task.held=false;
+          task.blocked=gate.reason;
+          task.progress=gate.reason?'':'Ожидает исполнителя';
+          store.addInstruction(task,'Ручная пауза снята. '+(gate.reason || 'Карточка в очереди.'),{agent,operation:'resume'});
+        } else if (autoHeld) {
           task.held=true;
           task.blocked='После перепланирования ожидание снято. Для запуска продолжите работу.';
         } else if (!task.held && task.status==='To Do' && (!task.blocked || task.blocked===reason)) {
           task.blocked=gate.reason;
         }
-        const before=links.map(d=>d.cardId), current=task.afterReview.map(d=>d.cardId);
-        if (changed) store.addInstruction(task,'Зависимости изменены · '+(before.join(', ') || 'нет')+' → '+(current.join(', ') || 'нет')+
+        const before=links.map(d=>d.cardId);
+        if (changed) store.addInstruction(task,'Зависимости изменены · '+ReviewQueue.describe(links)+' → '+ReviewQueue.describe(task.afterReview)+
           (autoHeld?' · '+task.blocked:''),{agent,operation:'replan'});
-        cards.push({cardId:task.cardId,status:task.status,held:!!task.held,autoHeld,changed,before,afterReview:current,
-          waitingForReview:gate.waiting,blocked:task.blocked});
+        cards.push({cardId:task.cardId,status:task.status,held:!!task.held,autoHeld,resumed,changed,before,
+          ...dependencyInfo(task,gate),blocked:task.blocked,paused:office.paused});
       }
     });
     for (const task of tasks) viewed.delete(task);
@@ -417,6 +454,21 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
     if (viewed.get(task)!==snapshot(task,job)) throw new Error('Сначала прочитайте актуальную карточку через office_read_card.');
     if (scheduler.accepting.has(task) || scheduler.moving.has(task) || ProjectGit.busy(bound) || (task.pendingFeedback && !['pause','move'].includes(operation)) || job?.controller.signal.aborted) {
       throw new Error('Уже выполняется сохранение или изменение этой карточки.');
+    }
+    if (operation==='detach_inputs' || operation==='set_references') {
+      const detach=operation==='detach_inputs';
+      if (Object.keys(args).some(k=>!['cardId','operation','fileIds',...(detach?[]:['versionId'])].includes(k)) ||
+          !Array.isArray(args.fileIds) || !args.fileIds.length || args.fileIds.some(id=>typeof id!=='string' || !id))
+        throw Error('Укажите точные ID файлов этой карточки.');
+      if (job || task.activeAgentId || scheduler.adviceBusy(office,task)) throw Error('Карточка занята. Дождитесь остановки.');
+      if (detach) Cleanup.assertIdle(scheduler,office,task,{requirePause:false});
+      else if (!args.versionId || resultVersions(task).at(-1)?.id!==args.versionId)
+        throw Error('Прочитайте актуальную версию результата.');
+      const cards=detach ? store.detachInputs(office,task,args.fileIds,agent) :
+        store.selectReferences(office,task,args.versionId,args.fileIds);
+      viewed.delete(task);
+      scheduler.onChange();
+      return JSON.stringify({operation,cardId:task.cardId,status:task.status,held:!!task.held,fileIds:args.fileIds,cards});
     }
     if (operation==='merge_branch') {
       if (Object.keys(args).some(key=>!['operation','cardId'].includes(key))) throw Error('Для слияния укажите только номер карточки.');
@@ -460,7 +512,7 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
     const launch=operation==='schedule' || operation==='revise' || operation==='restart' ||
       (operation==='move' && !args.hold && ['To Do','In Progress',REVIEW].includes(args.status));
     if (launch && task.held && !requestedResume(latest,task))
-      throw Error('Ручная пауза. Для продолжения нужно прямое поручение пользователя с номером '+task.cardId+'. Для изменения зависимостей без запуска используйте office_replan_cards.');
+      throw Error('Ручная пауза. Для продолжения нужно прямое поручение снять паузу с карточки или группы. Для изменения зависимостей без запуска используйте office_replan_cards.');
     if (gate.reason && launch && operation!=='schedule') throw Error(gate.reason);
     if (operation==='schedule') {
       if (gate.reason && task.afterReview.some(d=>!args.afterReview?.includes(d.cardId)))
@@ -468,14 +520,17 @@ function adminCardTools({store,officeId,scheduler,adminId,latest,signal,confirmG
       if (!['Created','To Do'].includes(task.status) || job || task.activeAgentId || task.gitHandoff || task.needsDecision)
         throw Error('Настроить порядок можно только для свободной карточки в черновиках или очереди.');
       store.updateTaskMessages(task,()=>{
-        ReviewQueue.setDependencies(office,task,args.afterReview);
+        const previous=task.afterReview || [];
+        ReviewQueue.setDependencies(office,task,args.afterReview,[],args.requireAcceptance);
+        if (previous.some(link=>link.requireAcceptance && !task.afterReview.some(d=>d.id===link.id && d.requireAcceptance)))
+          throw Error('Для изменения условия личной приёмки используйте office_replan_cards.');
         store.queueTask(task,agent.name);
         task.blocked=ReviewQueue.readiness(office,task).reason;
-        store.addInstruction(task,task.afterReview.length ? 'Запуск после ревью или приёмки · '+task.afterReview.map(d=>d.cardId).join(', ') : 'Запуск без ожидания предыдущих этапов.',{agent,operation});
+        store.addInstruction(task,task.afterReview.length ? 'Условия запуска · '+ReviewQueue.describe(task.afterReview) : 'Запуск без ожидания предыдущих этапов.',{agent,operation});
       });
       viewed.delete(task);
       scheduler.onChange();
-      return JSON.stringify({operation,cardId:task.cardId,status:task.status,afterReview:task.afterReview.map(d=>d.cardId),blocked:task.blocked});
+      return JSON.stringify({operation,cardId:task.cardId,status:task.status,...dependencyInfo(task,ReviewQueue.readiness(office,task)),blocked:task.blocked});
     }
     if (['move','pause','accept'].includes(operation)) {
       const pause=operation==='pause';

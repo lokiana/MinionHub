@@ -56,3 +56,29 @@ test('Admin transfers actual files between current project cards, instructions a
   assert.ok(!reader.tools.some(tool=>tool.name==='office_attach_file'));
   await assert.rejects(reader.call('office_attach_file',{...input,cardId:target.cardId}),/недоступен/);
 });
+
+test('Admin chat attaches an approved file to a paused worker without changing status or duplicating it',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'paused-input-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const store=new Store(path.join(root,'data'),path.join(root,'local'));
+  const office=store.state.offices[0];
+  const card=title=>store.task(office.id,store.saveTask(office.id,{title,description:'A',kind:'text',tags:['Текст']}).id);
+  const source=card('Source'),target=card('Target');
+  const input=path.join(root,'one.md');
+  fs.writeFileSync(input,'hello');
+  const file=store.addOutput(office.id,source.id,input,'one.md');
+  file.batchId='b';
+  source.comments.push({id:'selected',result:{batchId:'b'}});
+  Object.assign(source,{status:'Done',humanDecision:{versionId:'selected'}});
+  Object.assign(target,{status:'In Progress',held:true});
+  const tools=chatProjectTools({store,officeId:office.id,admin:true});
+  const args={cardId:target.cardId,sourceCardId:source.cardId,kind:'output',fileId:file.id};
+  target.activeAgentId='active';
+  await assert.rejects(tools.call('office_attach_file',args),/занята/);
+  delete target.activeAgentId;
+  await tools.call('office_attach_file',args);
+  assert.ok(JSON.parse(await tools.call('office_attach_file',args)).alreadyAttached);
+  assert.equal(target.attachments.length,1);
+  assert.ok(target.held);
+  assert.equal(target.status,'In Progress');
+});

@@ -91,6 +91,13 @@ function guard(job, onStop, allowExtension) {
 function toolFailure(tool, message, code) {
   const reason = String(message || '').trim();
   if (!reason || code === 'ABORT_ERR') return;
+  if (tool==='office_tripo_studio' || tool==='office_tripo' || tool==='office_tripo_deliver') {
+    const status=reason.match(/HTTP [0-9]{3}/)?.[0];
+    const stage=/загруз|передать вложение|размер или тип|20 МБ/.test(reason)?'загрузка изображения':
+      tool==='office_tripo_deliver'?'передача модели':/кредит/.test(reason)?'недостаточно кредитов':'запрос отклонён';
+    return {label:['Tripo',stage,status].filter(Boolean).join(' · '),
+      hint:'Проверьте ошибку текущего этапа и список задач Tripo. Сохраните выбранный режим и не дублируйте генерацию.'};
+  }
   if (code === 'UNITY_DENIED' || code === 'UNITY_LICENSE') return {
     label: code === 'UNITY_DENIED' ? 'Запуск Unity отклонён' : 'Недоступна лицензия Unity',
     hint: 'Больше не запускайте Unity в этой попытке. Завершите независимые шаги и укажите, какая обязательная проверка осталась недоступна.'

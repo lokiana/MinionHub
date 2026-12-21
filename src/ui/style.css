@@ -1362,6 +1362,12 @@ dialog.task-window { width: min(1280px,94vw); height: min(960px,84vh) }
 .image-revision-source { display: flex; align-items: center; gap: 12px }
 .image-revision-source .thumb-frame { flex: none; width: 88px; height: 74px }
 .image-revision-source p { margin-top: 5px }
+.reference-choices { display: grid; gap: 6px; min-width: 0 }
+.reference-choices .reference-choice { display: flex; align-items: center; gap: 12px; padding: 8px; border-radius: 8px; background: #80808012; cursor: pointer; overflow-wrap: anywhere }
+.reference-choice:has(:checked) { box-shadow: inset 0 0 0 1px #769cff }
+.reference-choice input { flex: none; width: 18px; height: 18px }
+.reference-choice .thumb-frame { flex: none; width: 90px; height: 72px }
+.reference-choice .thumb-frame img { width: 100%; height: 100%; object-fit: contain }
 .result-caption {
   display: flex;
   align-items: center;

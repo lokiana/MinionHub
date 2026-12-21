@@ -16,7 +16,7 @@ function publicIPv4(address) {
     !(a === 203 && b === 0 && c === 113);
 }
 
-async function readPublic(address, signal, redirects = 0, markdown = false) {
+async function readPublic(address, signal, redirects = 0, markdown = false, model = false) {
   const url = URL.parse(address);
   if (!url || url.protocol !== 'https:' || url.port || url.username || url.password || redirects > 3) return null;
   const addresses = await dns.lookup(url.hostname, { family: 4, all: true });
@@ -25,7 +25,7 @@ async function readPublic(address, signal, redirects = 0, markdown = false) {
   const ip = addresses[0].address;
   const response = await new Promise((resolve,reject)=>{
     const request = https.get(url, {
-      family:4, agent:false, signal, headers:{Accept:markdown?'text/markdown, text/plain':'image/*, text/html;q=0.8'},
+      family:4, agent:false, signal, headers:{Accept:model?'*/*':markdown?'text/markdown, text/plain':'image/*, text/html;q=0.8'},
       lookup(_host,options,callback) {
         if (options.all) callback(null,[{address:ip,family:4}]);
         else callback(null,ip,4);
@@ -35,17 +35,17 @@ async function readPublic(address, signal, redirects = 0, markdown = false) {
   });
   if ([301,302,303,307,308].includes(response.statusCode) && response.headers.location) {
     response.destroy();
-    return readPublic(new URL(response.headers.location,url).href,signal,redirects+1,markdown);
+    return readPublic(new URL(response.headers.location,url).href,signal,redirects+1,markdown,model);
   }
   const type = String(response.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
   const html = type==='text/html' || type==='application/xhtml+xml';
-  const supported = markdown ? ['text/plain','text/markdown','text/x-markdown'].includes(type) :
+  const supported = model ? !html : markdown ? ['text/plain','text/markdown','text/x-markdown'].includes(type) :
     html || /^image\/(?:png|jpeg|gif|webp)$/.test(type);
   if (response.statusCode!==200 || !supported) {
     response.destroy();
     return null;
   }
-  const limit=markdown?128*1024:html?htmlLimit:imageLimit;
+  const limit=model?256*1024*1024:markdown?128*1024:html?htmlLimit:imageLimit;
   if (!html && Number(response.headers['content-length'])>limit) {
     response.destroy();
     return null;
@@ -107,4 +107,9 @@ async function fetchMarkdown(url,signal) {
   return new TextDecoder('utf-8',{fatal:true}).decode(result.bytes);
 }
 
-module.exports={fetchReferencePreview,fetchMarkdown};
+async function downloadModel(url,signal) {
+  const file=await readPublic(url,signal,0,false,true);
+  return file?.bytes;
+}
+
+module.exports={fetchReferencePreview,fetchMarkdown,downloadModel,imageExtension};

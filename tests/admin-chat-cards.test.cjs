@@ -322,6 +322,7 @@ test('admin queues a parallel batch after review, rolls back cycles and saves th
   cards[1].afterReview=[cards[0].title];
   cards[2].afterReview=[cards[0].title];
   cards[3].afterReview=[cards[1].title,cards[2].title];
+  cards[3].requireAcceptance=[cards[2].title];
   const schedule=()=>createChatCards({...f,latest:'Поставь цепочку в очередь',plan:{action:'queue',requestedCount:4,cards}});
   cards[0].afterReview=[cards[3].title];
   await assert.rejects(schedule(),/Циклическая/);
@@ -330,6 +331,7 @@ test('admin queues a parallel batch after review, rolls back cycles and saves th
   assert.match(await schedule(),/после ревью/);
   const [first,a,b,end]=new Store(f.store.dataRoot,f.store.localRoot).office(f.office.id).tasks;
   assert.deepEqual(end.afterReview.map(d=>d.id),[a.id,b.id]);
+  assert.deepEqual(end.afterReview.map(d=>!!d.requireAcceptance),[false,true]);
   assert.equal(a.afterReview[0].id,first.id);
   assert.equal(end.status,'To Do');
 });

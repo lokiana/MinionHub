@@ -5,6 +5,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {required}=require('./store.cjs');
+const ReviewQueue=require('./review-queue.cjs');
 const ProjectGit=require('./project-git.cjs');
 const Requirements=require('./ui/task-requirements.js');
 
@@ -15,6 +16,7 @@ const kinds=['text','image','3d','code','fx'];
 const cardSchema=object({
   title:string,description:string,kind:{type:'string',enum:kinds},criteria,
   afterReview:{type:'array',items:string,description:'Wait until each predecessor has a successful review or user acceptance of its current version. Use existing card IDs or exact titles of cards in this batch. Empty for independent cards.'},
+  requireAcceptance:{type:'array',items:string,description:'Subset of afterReview requiring personal acceptance of the latest version by the user. Use [] for normal review or acceptance.'},
   assignedAgentId:{type:'string',description:'Exact executor ID or empty for automatic routing.'},
   gitBranch:{type:'string',description:'Explicit local branch name or empty.'},createIfMissing:{type:'boolean'},
   references:{type:'array',description:'Image inputs. Use a project-relative path OR boardId and layerId. Empty strings for unused fields.',
@@ -81,7 +83,7 @@ async function prepareCards(plan,context) {
     const {description,gitBranch}=ProjectGit.draftFields(required(card.description,'Описание задачи'),card.gitBranch,latest);
     const attachments=[];
     for (const ref of card.references) attachments.push(await referenceFile(ref,context));
-    inputs.push({title,afterReview:card.afterReview,description:description.slice(0,5000),execution:{mode:'base'},
+    inputs.push({title,afterReview:card.afterReview,requireAcceptance:card.requireAcceptance,description:description.slice(0,5000),execution:{mode:'base'},
       kind:card.kind,criteria:[...new Set((card.criteria||[]).flatMap(Requirements.criterionLines))].join('\n'),
       tags:[Requirements.definition(card.kind).tag],contextDisabled:true,assignedAgentId,gitBranch,
       gitCreate:!!gitBranch && card.createIfMissing,attachments});
@@ -126,7 +128,7 @@ async function createChatCards(context) {
   const created=results.filter(row=>row.created).length;
   const lines=results.map(({task,created})=>{
     const executor=office.agents.find(a=>a.id===task.assignedAgentId);
-    return '- '+[task.cardId,task.title,executor?.name,task.gitBranch,task.afterReview?.length && 'после ревью или приёмки '+task.afterReview.map(d=>d.cardId).join(', '), !created && 'уже существовала, без изменений'].filter(Boolean).join(' · ');
+    return '- '+[task.cardId,task.title,executor?.name,task.gitBranch,task.afterReview?.length && ReviewQueue.describe(task.afterReview), !created && 'уже существовала, без изменений'].filter(Boolean).join(' · ');
   });
   return (queueAuthor?'Создано и поставлено в очередь':'Создано черновиков')+' — '+created+
     (created<results.length?'. Уже существовало — '+(results.length-created):'')+'.\n\n'+lines.join('\n');

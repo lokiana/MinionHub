@@ -1,8 +1,9 @@
 'use strict';
 
 const {resultVersions}=require('./results.cjs');
+const References=require('./reference-selection.cjs');
 
-function resolveDependencies(office,task,labels,batch=[]) {
+function sourcesFor(office,labels,batch) {
   if (!Array.isArray(labels) || labels.some(s=>typeof s!=='string' || !s.trim())) throw Error('Укажите номера предыдущих карточек.');
   const sources=new Set();
   for (const label of labels) {
@@ -11,6 +12,11 @@ function resolveDependencies(office,task,labels,batch=[]) {
     if (matches.length!==1) throw Error('Не удалось однозначно определить предыдущую карточку «'+label+'».');
     sources.add(matches[0]);
   }
+  return sources;
+}
+
+function resolveDependencies(office,task,labels,batch=[]) {
+  const sources=sourcesFor(office,labels,batch);
   const seen=new Set(), pending=[...sources];
   while (pending.length) {
     const current=pending.pop();
@@ -25,40 +31,61 @@ function resolveDependencies(office,task,labels,batch=[]) {
   return [...sources].map(({id,cardId})=>({id,cardId}));
 }
 
-function setDependencies(office,task,labels,batch) {
-  task.afterReview=resolveDependencies(office,task,labels,batch);
+// Personal acceptance is a property of the link, not of the source card.
+function withAcceptance(office,links,required,previous=[],batch=[]) {
+  const ids=new Set((required===undefined ? previous.filter(d=>d.requireAcceptance) :
+    [...sourcesFor(office,required,batch)]).map(d=>d.id));
+  if (required!==undefined && [...ids].some(id=>!links.some(d=>d.id===id)))
+    throw Error('Для личной приёмки укажите только карточки из списка зависимостей afterReview.');
+  return links.map(({id,cardId})=>({id,cardId,...(ids.has(id) && {requireAcceptance:true})}));
+}
+
+function setDependencies(office,task,labels,batch,required) {
+  const links=resolveDependencies(office,task,labels,batch);
+  task.afterReview=withAcceptance(office,links,required,task.afterReview,batch);
   delete task.reviewInputs;
+}
+
+function describe(links) {
+  return links.map(d=>d.cardId+(d.requireAcceptance?' (только личная приёмка)':' (после ревью или приёмки)')).join(', ') || 'нет';
 }
 
 // Explicit acceptance of this delivery supersedes an interrupted or negative review.
 // A column change alone or a decision about an older version does not qualify.
-function reviewedVersion(task) {
+function reviewedVersion(task,requireAcceptance=false) {
   if (!task || !['Awaiting Approval','Done'].includes(task.status) || task.activeAgentId ||
       task.held || task.needsDecision || task.pendingFeedback || task.gitHandoff) return;
   const delivery=task.comments.findLastIndex(c=>c.result);
   if (delivery<0) return;
   const versionId=task.comments[delivery].id;
   if (task.status==='Done' && task.humanDecision?.versionId===versionId) return versionId;
+  if (requireAcceptance) return;
   const review=task.comments.slice(delivery+1).findLast(c=>c.source==='review');
   if (review?.outcome==='complete' && !review.manualDecision && !review.checks?.some(c=>c.status!=='passed')) return versionId;
 }
 
-function canTransfer(task,file) {
-  const versionId=reviewedVersion(task);
-  if (!versionId) return false;
+function canTransfer(task,file,target) {
+  const versionId=reviewedVersion(task,target?.afterReview?.some(d=>d.id===task.id && d.requireAcceptance));
+  if (!versionId || !References.permitted(task,target,versionId,file.id)) return false;
   const result=task.comments.find(c=>c.id===versionId)?.result;
   return !!result?.batchId && file.batchId===result.batchId;
 }
 
 function readiness(office,task) {
-  const waiting=[], inputs=[];
+  const waiting=[], waitingForAcceptance=[], reviews=[], inputs=[];
   for (const entry of task.afterReview || []) {
     const source=office.tasks.find(t=>t.id===entry.id);
-    const versionId=reviewedVersion(source);
+    const versionId=reviewedVersion(source,entry.requireAcceptance);
     if (versionId) inputs.push({...entry,versionId});
-    else waiting.push(source?.cardId || entry.cardId+' (удалена)');
+    else {
+      const label=source?.cardId || entry.cardId+' (удалена)';
+      waiting.push(label);
+      (entry.requireAcceptance ? waitingForAcceptance : reviews).push(label);
+    }
   }
-  return {inputs,waiting,reason:waiting.length?'Ожидает ревью или вашей приёмки · '+waiting.join(', '):''};
+  const reason=[reviews.length && 'Ожидает ревью или вашей приёмки · '+reviews.join(', '),
+    waitingForAcceptance.length && 'Ожидает личной приёмки · '+waitingForAcceptance.join(', ')].filter(Boolean).join('. ');
+  return {inputs,waiting,waitingForAcceptance,reason};
 }
 
 // Pin the delivery for this run, rework and independent review, even if a newer
@@ -68,8 +95,8 @@ function deliveries(office,task) {
     const source=office.tasks.find(t=>t.id===id);
     const version=source && resultVersions(source).find(v=>v.commentId===versionId);
     if (!version) throw Error('Недоступна проверенная версия '+cardId+'. Проверьте очередь.');
-    return {source,version};
+    return {source,version:References.forTransfer(version,task)};
   });
 }
 
-module.exports={resolveDependencies,setDependencies,readiness,deliveries,canTransfer};
+module.exports={resolveDependencies,withAcceptance,setDependencies,describe,readiness,deliveries,canTransfer};

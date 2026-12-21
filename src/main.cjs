@@ -14,6 +14,7 @@ const { Store, required, CLARIFICATION, materialCategories, isProtectedTag, agen
 const { resultVersions } = require('./results.cjs');
 const ProjectGit = require('./project-git.cjs');
 const { Scheduler } = require('./scheduler.cjs');
+const { TripoBridge } = require('./tripo-bridge.cjs');
 const { createComputerUse } = require('./computer-use.cjs');
 const macDesktop = process.platform === 'darwin' ? require('./computer-mac.cjs') : null;
 const { CodexBridge } = require('./codex.cjs');
@@ -157,7 +158,7 @@ function addSpellingMenu(window) {
 function snapshot() {
   return { base, computerUseAvailable: !!macDesktop, version: app.getVersion(), theme: appTheme(), userAvatar: store.state.userAvatar, accounts: accounts.snapshot(), approvals: scheduler.approvals,
     participants: scheduler.participants, activeModelRuns: scheduler.activeModelRuns, skills: store.state.skills,
-    offices: store.state.offices.map(office => ({ ...office, duty:scheduler.duty.config(office),
+    offices: store.state.offices.map(office => ({ ...office, duty:scheduler.duty.config(office),tripo:scheduler.tripo.info(office),
       gpuAvailable:isMac && !!editorVersion(store.project(office.id)),gpuProgress:gpuProjects.jobs.get(office.id)?.progress,
       agents:office.agents.map(agent=>({...agent,roleSkills:require('./role-skills.cjs').roleSkills(agent).map(s=>s.name)})),
       agentCapacity:Object.fromEntries(scheduler.agentCapacity(office)), projectPath: store.project(office.id), accountReady: !!accounts.forOffice(office),
@@ -633,6 +634,10 @@ async function action(win, referenceEditor, name, data = {}) {
     return true;
   }
   if (name === 'office.duty') return scheduler.duty.configure(office,data);
+  if (name === 'tripo.cancel') return scheduler.tripo.cancelLogin(office);
+  if (name === 'tripo.configure') return scheduler.tripo.configure(office,data);
+  if (name === 'tripo.balance') return scheduler.tripo.refresh(office);
+  if (name === 'tripo.disconnect') return scheduler.tripo.forget(office,data.mode);
   if (name === 'office.pause') {
     office.paused = data.paused === true;
     delete office.pauseReason;
@@ -697,6 +702,10 @@ async function action(win, referenceEditor, name, data = {}) {
   if (name === 'task.sendMarkup') return store.sendMarkupFeedback(office.id,task,data.text,data.images);
   if (name === 'task.sendDiscussionFiles') return store.sendDiscussionFiles(office.id,task,{ ...data, discuss: true });
   if (name === 'task.accept') return scheduler.acceptResult(office, task, data.versionId);
+  if (name === 'task.selectReferences') {
+    if (!Array.isArray(data.fileIds) || !data.fileIds.length) throw Error('Выберите хотя бы один файл.');
+    return store.selectReferences(office,task,data.versionId,data.fileIds);
+  }
   if (name === 'task.retryGitHandoff') return scheduler.retryGitHandoff(office,task);
   if (name === 'task.reviseImage') return store.requestImageRevision(office.id,task,data);
   if (name === 'task.previewModel') {
@@ -792,6 +801,7 @@ async function boot() {
   nativeTheme.themeSource = appTheme();
   accounts = new ChatAccounts({localRoot, createBridge:createCodexBridge, onChange:changed});
   scheduler = new Scheduler({ store, getBridge:office => accounts.runner(office),
+    tripo:new TripoBridge({store,openBrowser:url=>openBrowser(url,'tripo-login'),safeStorage:require('electron').safeStorage,onChange:changed}),
     adviceBusy:(office,task)=>quickChatRuns.has(office.id+'/'+task.id+'/advice'),
     getModels:office => accounts.forOffice(office)?.models || [], onChange: changed,
     getAccount:office => {
@@ -1017,6 +1027,7 @@ if (single && checkComputer) {
     if (quitting) return;
     quitting = true;
     processEvent('quit-start',{relaunch:relaunchOnQuit});
+    scheduler?.tripo.close();
     clearTimeout(restartTimer);
     fs.unwatchFile(updateSignal);
     clearInterval(accountTimer);

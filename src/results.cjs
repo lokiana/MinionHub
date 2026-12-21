@@ -11,8 +11,9 @@ function resultVersions(task) {
   let candidate
   for (const comment of task.comments || []) {
     if (comment.result) {
-      const { batchId, request, body, summaryOnly, imageBase } = comment.result
+      const { batchId, request, body, summaryOnly, imageBase, referenceFileIds } = comment.result
       versions.push({ id: comment.id, commentId: comment.id, time: comment.time, author: comment.author,
+        ...(referenceFileIds!=null && {referenceFileIds}),
         request, body, summaryOnly, ...(imageBase && { imageBase }), capturedAt: comment.result.capturedAt, files: batches.get(batchId) || [] })
       batches.delete(batchId)
     } else if (candidate && comment.author === 'Офис' && comment.text.startsWith('Агент проверяет результат:')) {

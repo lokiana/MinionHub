@@ -8,6 +8,7 @@ const { downloadDroppedImage } = require('./dropped-image.cjs');
 const { projectTools, referenceBoardTools, readProject, resolveProjectPath } = require('./scheduler.cjs');
 const ProjectGit = require('./project-git.cjs');
 const ReviewQueue=require('./review-queue.cjs');
+const AdminAttachments=require('./admin-attachments.cjs');
 const { resultVersions } = require('./results.cjs');
 const { inspectBlend } = require('./blend-inspection.cjs');
 const { adminGit } = require('./admin-git.cjs');
@@ -44,7 +45,7 @@ const sourceProperties={
   url:{type:'string',description:'Direct HTTP(S) image URL.'}
 };
 const adminTools=[
-  tool('office_attach_file','Attach one existing card file, project file or downloaded image to a card in this project. Supply exactly one source: sourceCardId+fileId+kind, path, or url.',
+  tool('office_attach_file','Attach one existing card file, project file or downloaded image to a draft, clarification or idle paused card in this project. Preserves pause and status. Supply exactly one source: sourceCardId+fileId+kind, path, or url.',
     {...sourceProperties,cardId:string},['cardId']),
   tool('office_add_reference_image','Add an image from an existing card file, project file or direct image URL to a reference board in this project. SVG is converted to PNG.',
     {...sourceProperties,boardId:string},['boardId']),
@@ -160,7 +161,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
         try {
           if(store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта изменилась.');
           if([Boolean(args.sourceCardId || args.fileId),Boolean(args.path),Boolean(args.url)].filter(Boolean).length!==1) throw new Error('Укажите один источник файла.');
-          let source,displayName;
+          let source,displayName,origin;
           let verifyTransfer=()=>{};
           if(args.sourceCardId || args.fileId) {
             const task=card(current,args.sourceCardId);
@@ -168,7 +169,11 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
             const record=(args.kind==='input'?task.attachments:task.outputs)?.find(file=>file.id===args.fileId);
             if(!record) throw new Error('Файл отсутствует в карточке текущего проекта.');
             if (args.kind==='output') {
+              origin={origin:task,file:record,versionId:resultVersions(task).at(-1)?.id};
               verifyTransfer=()=>{
+                const target=name==='office_attach_file' && card(current,args.cardId);
+                if (target && target.afterReview?.some(d=>d.id===task.id && d.requireAcceptance) && !ReviewQueue.canTransfer(task,record,target))
+                  throw Error('Для этой зависимости нужна личная приёмка текущей версии '+task.cardId+'.');
                 if (!current.tasks.includes(task) || !ReviewQueue.canTransfer(task,record))
                   throw Error('Передача результата доступна только после успешного ревью или вашей приёмки текущей версии '+task.cardId+'. Используйте schedule с afterReview для следующего этапа.');
               };
@@ -191,8 +196,11 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
           verifyTransfer();
           if(name==='office_attach_file') {
             const target=card(current,args.cardId);
-            const file=store.addFile(officeId,target.id,source,displayName,false);
-            return JSON.stringify({cardId:target.cardId,file:fileInfo(file,'input')});
+            controls?.check(current);
+            AdminAttachments.checkIdle(scheduler,current,target);
+            const [file]=store.attachAdminInputs(current,target,[origin || {source,name:displayName}]);
+            return JSON.stringify({cardId:target.cardId,held:!!target.held,status:target.status,
+              ...(file?{file:fileInfo(file,'input')}:{alreadyAttached:true})});
           }
           if(name==='office_add_reference_image') {
             referenceLibrary.board(current,args.boardId);
@@ -284,9 +292,11 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
         if (!Array.isArray(args.cards) || !args.cards.length || Object.keys(args).some(k=>k!=='cards'))
           throw Error('Укажите список карточек с новыми зависимостями.');
         return controls.replan(current,args.cards.map(row=>{
-          if (typeof row?.cardId!=='string' || Object.keys(row).some(k=>!['cardId','afterReview'].includes(k)))
-            throw Error('Для перепланирования укажите только cardId и afterReview.');
-          return {task:card(current,row.cardId),afterReview:row.afterReview};
+          if (typeof row?.cardId!=='string' || Object.keys(row).some(k=>!['cardId','afterReview','requireAcceptance','resume'].includes(k)) ||
+              (row.resume!==undefined && typeof row.resume!=='boolean') ||
+              (row.afterReview===undefined && row.requireAcceptance===undefined && !row.resume))
+            throw Error('Для перепланирования укажите только cardId и условия afterReview, requireAcceptance или resume.');
+          return {...row,task:card(current,row.cardId)};
         }));
       }
       if (controls && name===controls.clearTool.name) {
@@ -298,11 +308,13 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
       if (controls && name===controls.manageTool.name) return controls.manage(current,task,args);
       if (name==='office_read_card') {
         const latest=resultVersions(task).at(-1);
+        let variant=0;
         const overview={cardId:task.cardId,title:task.title,status:task.status,kind:task.kind,
           description:brief(task.description,12000),criteria:brief(task.criteria,4000),refs:task.refs,
           discussion:sinceReset(task).slice(-16).map(({author,text})=>({author,text:brief(text,1000)})),
           files:[...(task.attachments||[]).map(file=>fileInfo(file,'input')),
-            ...(latest?.files||[]).map(file=>fileInfo(file,'output'))].slice(0,120),
+            ...(latest?.files||[]).map(file=>({...fileInfo(file,'output'),relativePath:file.relativePath,
+              ...(/\.(png|jpe?g|webp|gif|bmp|avif|svg|tiff?)$/i.test(file.relativePath||file.name) && {variant:++variant})}))].slice(0,120),
           result:brief(latest?.body,8000)};
         return controls?controls.read(current,task,args,overview):JSON.stringify(overview);
       }

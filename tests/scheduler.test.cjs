@@ -4039,6 +4039,129 @@ test('admin replan refuses busy cards, duplicates and extra operations',async t=
   assert.equal(a.afterReview,undefined)
 })
 
+test('admin lifts topic holds and sets personal gates atomically while other links allow review',async t=>{
+  const f=fixture(t)
+  const [concept,tech,strict,ready,other]=Array.from({length:5},()=>f.card())
+  const file=path.join(f.project,'art.md')
+  fs.writeFileSync(file,'concept')
+  const record=f.store.addOutput(f.office.id,concept.id,file,'art.md')
+  for (const task of [concept,tech]) {
+    task.status='Awaiting Approval'
+    markReviewed(task)
+  }
+  for (const task of [strict,ready,other]) {
+    f.scheduler.hold(task,'Остановлено вручную.')
+    task.afterReview=[concept,tech].map(({id,cardId})=>({id,cardId}))
+    task.queuedAt='saved'
+  }
+  f.office.paused=true
+  const chat=adminChat(f,strict,'По карточкам, относящимся к герою, сними ручную блокировку, для концепта оставь только ручное принятие')
+  const apply=async(...cards)=>JSON.parse(await chat.tools.call('office_replan_cards',{cards}))
+  const one={cardId:strict.cardId,resume:true,requireAcceptance:[concept.cardId]}
+  const two={cardId:ready.cardId,resume:true}
+  await chat.read()
+  await assert.rejects(apply(one,two),/актуальную/)
+  await chat.read('overview',two)
+  await assert.rejects(apply(one,{...two,requireAcceptance:[other.cardId]}),/из списка зависимостей/)
+  assert.ok(strict.held && ready.held)
+  assert.equal(strict.afterReview[0].requireAcceptance,undefined)
+  const {cards}=await apply(one,two)
+  assert.ok(cards.every(row=>row.resumed && !row.held && row.paused))
+  assert.deepEqual(cards[0].waitingForAcceptance,[concept.cardId])
+  assert.deepEqual(cards[1].waitingForReview,[])
+  assert.match(strict.blocked,/личной приёмки/)
+  assert.equal(ready.queuedAt,'saved')
+  assert.equal(ready.blocked,'')
+  assert.equal(other.held,true)
+  const restored=new Store(f.store.dataRoot,f.store.localRoot).task(f.office.id,strict.id)
+  assert.ok(!restored.held)
+  assert.equal(restored.afterReview[0].requireAcceptance,true)
+  assert.equal(restored.afterReview[1].requireAcceptance,undefined)
+  assert.deepEqual((await chat.read()).requireAcceptance,[concept.cardId])
+  await assert.rejects(chat.tools.call('office_attach_file',{cardId:strict.cardId,sourceCardId:concept.cardId,kind:'output',fileId:record.id}),/личная приёмка/)
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,0)
+  f.office.paused=false
+  await f.scheduler.tick()
+  assert.equal(ready.status,'Review / Testing',ready.blocked)
+  assert.equal(strict.status,'To Do')
+  assert.equal(strict.attachments.length,0)
+  f.scheduler.hold(ready,'Пауза')
+  concept.status='Done'
+  concept.humanDecision={versionId:'outdated'}
+  await f.scheduler.tick()
+  assert.equal(strict.status,'To Do')
+  concept.humanDecision={versionId:'delivery'}
+  await f.scheduler.tick()
+  assert.equal(strict.status,'Review / Testing',strict.blocked)
+  assert.equal(strict.attachments[0].reviewSource.versionId,'delivery')
+  assert.equal(other.held,true)
+})
+
+test('admin resumes abbreviated lists and ranges without skipping unresolved dependencies',async t=>{
+  const f=fixture(t)
+  const [source,a,b,c,d,e,excluded]=Array.from({length:7},()=>f.card())
+  source.status='Created'
+  for (const task of [a,b,c,d,e,excluded]) {
+    f.scheduler.hold(task,'Пауза')
+    task.afterReview=[{id:source.id,cardId:source.cardId}]
+  }
+  const chat=adminChat(f,a,'Возобнови '+a.cardId+', 3 и 4–6 с сохранением зависимостей')
+  const apply=(tasks,fields={})=>chat.tools.call('office_replan_cards',{cards:tasks.map(({cardId})=>({cardId,resume:true,...fields}))})
+  for(const task of [a,b,c,d,e,excluded]) await chat.read('overview',{cardId:task.cardId})
+  await assert.rejects(apply([a,excluded]),/поручение/)
+  await assert.rejects(apply([b],{afterReview:[]}),/сохраняет зависимости/)
+  assert.ok(a.held && b.held && excluded.held)
+  const receipt=JSON.parse(await apply([a,b,c,d,e]))
+  assert.ok(receipt.cards.every(row=>row.resumed && row.waitingForReview[0]===source.cardId))
+  assert.ok(excluded.held)
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,0)
+})
+
+test('admin can lift a group hold with an explicit exclusion and keeps existing personal gates',async t=>{
+  const f=fixture(t)
+  const [a,b]=[f.card(),f.card()]
+  a.held=b.held=true
+  a.afterReview=[{id:b.id,cardId:b.cardId,requireAcceptance:true}]
+  const chat=adminChat(f,a,'Сними с ручной паузы все карточки героя, кроме '+b.cardId)
+  for (const {cardId} of [a,b]) await chat.read('overview',{cardId})
+  const apply=(...tasks)=>chat.tools.call('office_replan_cards',{cards:tasks.map(({cardId})=>({cardId,resume:true}))})
+  await assert.rejects(apply(a,b),/поручение/)
+  assert.ok(a.held && b.held)
+  await apply(a)
+  assert.equal(a.held,false)
+  assert.equal(b.held,true)
+  assert.match(a.blocked,/личной приёмки/)
+})
+
+test('admin keeps personal rules on rescheduling and ordinary edits, and refuses implicit resume',async t=>{
+  const f=fixture(t)
+  const a=f.card(),b=f.card()
+  a.status='Awaiting Approval'
+  markReviewed(a)
+  b.afterReview=[{id:a.id,cardId:a.cardId,requireAcceptance:true}]
+  b.held=true
+  for (const latest of ['Перепланируй','Сними паузу с группы?','Не снимай ручную блокировку','Продолжи после проверки']) {
+    const chat=adminChat(f,b,latest)
+    await chat.read()
+    await assert.rejects(chat.tools.call('office_replan_cards',{cards:[{cardId:b.cardId,resume:true}]}),/поручение/)
+    assert.equal(b.held,true)
+  }
+  const chat=adminChat(f,b,'Возобнови работу с героем')
+  await chat.read()
+  await chat.manage('schedule',{afterReview:[a.cardId]})
+  assert.match(b.blocked,/личной приёмки/)
+  await chat.read()
+  await chat.tools.call('office_replan_cards',{cards:[{cardId:b.cardId,afterReview:[a.cardId]}]})
+  assert.ok(b.afterReview[0].requireAcceptance)
+  const edit=adminChat(f,b,'Сними требование личной приёмки')
+  await edit.read()
+  await edit.tools.call('office_replan_cards',{cards:[{cardId:b.cardId,requireAcceptance:[]}]})
+  assert.equal(b.afterReview[0].requireAcceptance,undefined)
+  assert.ok(b.held)
+})
+
 test('a held rig cannot be handed a draft, started early or resumed by a review event',async t=>{
   const f=fixture(t)
   const source=f.card(),rig=f.card()
@@ -4638,4 +4761,225 @@ test('card discussion Admin can create 100 linked drafts and rejects a 101st in 
   await f.scheduler.tick()
   assert.equal(f.office.tasks.length,101,task.comments.at(-1).text)
   assert.ok(f.office.tasks.slice(1).every(t=>t.status==='Created' && t.relatedIds.includes(task.id)))
+})
+
+function referenceFixture(f) {
+  const source=f.card({kind:'image',tags:['Изображения']})
+  const target=f.card({relatedIds:[source.id]})
+  for (let i=1;i<=3;i++) source.comments.push({id:'v'+i,author:'Worker',text:'old',result:{batchId:'previous'+i}})
+  const file=path.join(f.project,'art.png')
+  fs.writeFileSync(file,Buffer.from(png,'base64'))
+  for (const name of ['02.png','notes.md','03.png','04.png','05.png','06.png','01.png','03.1.png','03.2.png','03.3.png']) {
+    const record=f.store.addOutput(f.office.id,source.id,file,name,false)
+    record.batchId='final'
+  }
+  source.comments.push({id:'v4',author:'Worker',text:'old choices',result:{batchId:'final',body:'old choices'}})
+  source.status='Done'
+  source.humanDecision={versionId:'v4'}
+  target.afterReview=[{id:source.id,cardId:source.cardId,requireAcceptance:true}]
+  target.held=true
+  const queue=require('../src/review-queue.cjs')
+  const sync=()=>f.store.attachReviewInputs(f.office,target,queue.readiness(f.office,target).inputs)
+  sync()
+  return {source,target,sync,queue,file}
+}
+
+test('selected gallery variants migrate and restrict pinned inputs, follow-ups and agent file tools',async t=>{
+  const f=fixture(t,undefined,{readResultFile:async (file,name)=>name})
+  const {source,target}=referenceFixture(f)
+  assert.equal(target.attachments.length,10)
+  const original=f.store.file(f.office.id,source.id,source.outputs[6].id,'output')
+  const stale=f.store.file(f.office.id,target.id,target.attachments[6].id,'input')
+  f.store.addComment(source,'Вы','@Админ принимаю версию 4 варианты 01-05, для дальнейших задач используй только их')
+  f.store.save()
+  const reopened=new Store(f.store.dataRoot,f.store.localRoot)
+  const office=reopened.office(f.office.id)
+  const a=reopened.task(office.id,source.id), b=reopened.task(office.id,target.id)
+  const names=['02.png','03.png','04.png','05.png','06.png']
+  assert.deepEqual(b.attachments.map(f=>f.name),names)
+  assert.equal(b.held,true)
+  assert.equal(b.afterReview[0].requireAcceptance,true)
+  assert.ok(b.referenceEpoch)
+  assert.ok(fs.existsSync(original))
+  assert.ok(!fs.existsSync(stale))
+  assert.equal(resultVersions(a).at(-1).files.length,10)
+  assert.equal(reopened.followUpPlan(office.id,a,'v4').files,5)
+  assert.deepEqual(reopened.discussionDraftMaterials(office,a).map(row=>row.file.name),names)
+  reopened.attachReviewInputs(office,b,b.reviewInputs)
+  assert.deepEqual(b.attachments.map(f=>f.name),names)
+  const agent=office.agents[0]
+  const access=f.scheduler.resultAccess(office,b,agent,new AbortController().signal)
+  const version=JSON.parse(await access.call('office_read_result_version',{cardId:a.cardId,version:4}))
+  assert.deepEqual(version.files.map(f=>f.name),names)
+  await assert.rejects(access.call('office_read_card_file',{cardId:a.cardId,kind:'output',id:a.outputs[6].id}),/исключён/)
+  await assert.rejects(access.call('office_read_result_version',{cardId:a.cardId,version:4,variant:6}),/отсутствует/)
+  assert.equal(new Store(f.store.dataRoot,f.store.localRoot).task(office.id,b.id).referenceEpoch,b.referenceEpoch)
+})
+
+test('card selection is user-only, survives reset, and limits actual dispatched material paths',async t=>{
+  let seen=false
+  const f=fixture(t,opts=>{
+    const data=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.deepEqual(data.reviewedInputs[0].files.map(file=>path.basename(file)),['03.png','05.png'])
+    assert.equal(opts.prompt.includes('old choices'),false)
+    assert.equal(data.materials.some(file=>file.endsWith('01.png')),false)
+    seen=true
+    return accepted()
+  },{readResultFile:async (file,name)=>name})
+  const {source,target,sync}=referenceFixture(f)
+  f.store.addComment(source,'Админ','Принимаю версию 4 варианты 1-2')
+  f.store.sendComment(source,{text:'Принимаю версию 4 варианты 2, 4?'})
+  assert.equal(target.attachments.length,10)
+  f.store.sendComment(source,{text:'Принимаю версию 4 варианты 02 и 04'})
+  assert.deepEqual(target.attachments.map(f=>f.name),['03.png','05.png'])
+  const chat=adminChat(f,target,'Сбрось контекст')
+  await chat.read()
+  await chat.manage('reset_card_context')
+  sync()
+  assert.equal(target.attachments.length,2)
+  target.held=false
+  await f.scheduler.tick()
+  assert.ok(seen,target.blocked)
+})
+
+test('admin detaches inputs persistently for one version and rolls back disk failures',async t=>{
+  const f=fixture(t)
+  const {source,target,sync,file}=referenceFixture(f)
+  target.status='Created'
+  const manual=f.store.addFile(f.office.id,target.id,file,'manual.png',false)
+  target.status='In Progress'
+  const removed=target.attachments[3]
+  const before=f.store.file(f.office.id,target.id,removed.id,'input')
+  const chat=adminChat(f,target,'Открепи два вложения')
+  const detach=ids=>chat.manage('detach_inputs',{fileIds:ids})
+  await assert.rejects(detach([removed.id]),/прочитайте/)
+  await chat.read()
+  await assert.rejects(detach([removed.id,'unknown']),/актуальные/)
+  const save=f.store.save
+  f.store.save=()=>{throw Error('disk full')}
+  try { await assert.rejects(detach([removed.id]),/disk full/) } finally { f.store.save=save }
+  assert.ok(fs.existsSync(before))
+  assert.equal(target.attachments.length,11)
+  const receipt=await detach([removed.id,manual.id])
+  assert.equal(receipt.cards[0].detached,2)
+  assert.equal(target.held,true)
+  assert.equal(target.afterReview.length,1)
+  assert.ok(fs.existsSync(file))
+  assert.ok(!fs.existsSync(before))
+  sync()
+  assert.equal(target.attachments.length,9)
+  assert.equal(source.outputs.length,10)
+  const admin=adminChat(f,source,'Оставь только первые два референса')
+  await admin.read()
+  await admin.manage('set_references',{versionId:'v4',fileIds:[source.outputs[0].id,source.outputs[2].id]})
+  assert.deepEqual(target.attachments.map(f=>f.name),['02.png','03.png'])
+  assert.equal(source.status,'Done')
+  assert.equal(source.humanDecision.versionId,'v4')
+})
+
+test('invalid gallery positions never fall back to all outputs',async t=>{
+  const f=fixture(t)
+  const {source,target,sync}=referenceFixture(f)
+  f.store.sendComment(source,{text:'Используй только варианты 3–77'})
+  assert.equal(target.attachments.length,0)
+  assert.throws(sync,/выбор файлов/)
+  f.store.selectReferences(f.office,source,'v4',[source.outputs[2].id])
+  sync()
+  assert.deepEqual(target.attachments.map(f=>f.name),['03.png'])
+})
+
+test('explicit filenames apply only to their version and later selections replace them',async t=>{
+  const f=fixture(t)
+  const {source,target,sync}=referenceFixture(f)
+  f.store.sendComment(source,{text:'@Админ, используй только 02.png и 06.png'})
+  assert.deepEqual(target.attachments.map(f=>f.name),['02.png','06.png'])
+  f.store.sendComment(source,{text:'Используй только варианты 2, 4 и 6'})
+  sync()
+  assert.deepEqual(target.attachments.map(f=>f.name),['03.png','05.png','01.png'])
+  assert.equal(resultVersions(source)[2].referenceFileIds,undefined)
+  const latest=resultVersions(source).at(-1)
+  assert.equal(latest.referenceFileIds.length,3)
+  assert.throws(()=>f.store.selectReferences(f.office,source,latest.id,['not-an-output']),/файлы результата/)
+  assert.equal(target.attachments.length,3)
+})
+
+test('Admin can repeat attachment on pause using just the six approved gallery positions and keep them on dispatch',async t=>{
+  const f=fixture(t,async opts=>{
+    assert.equal(opts.writable,false)
+    assert.equal(opts.fullAccess,false)
+    assert.ok(opts.dynamicTools.some(tool=>tool.name==='office_attach_references'))
+    assert.doesNotMatch(opts.prompt,/Ответьте на вопрос без изменений/)
+    const invoke=args=>opts.onTool('office_attach_references',{sourceCardId:source.cardId,...args})
+    const listing=JSON.parse(await invoke({operation:'list'}))
+    assert.deepEqual(listing.files.map(file=>file.galleryNumber),[2,4,5,6,8,9])
+    const attach={operation:'attach',versionId:listing.versionId,fileIds:listing.files.map(file=>file.id)}
+    await assert.rejects(async()=>invoke({...attach,fileIds:[source.outputs[0].id]}),/точные ID/)
+    await assert.rejects(async()=>invoke({...attach,versionId:'outdated'}),/точные ID/)
+    assert.equal(JSON.parse(await invoke(attach)).staged,6)
+    return {text:JSON.stringify({reply:'Вложения подготовлены.',drafts:[],createDrafts:false,attachmentUrls:[]})}
+  })
+  const source=f.card({title:'Полный рост',kind:'image',tags:['Изображения']})
+  const target=f.card({title:'Голова',kind:'3d',tags:['3D'],relatedIds:[source.id]})
+  const img=path.join(f.project,'a.png')
+  fs.writeFileSync(img,Buffer.from(png,'base64'))
+  for(let i=1;i<=10;i++) f.store.addOutput(f.office.id,source.id,img,i+'.png')
+  markReviewed(source)
+  source.status='Done'
+  source.humanDecision={versionId:'delivery'}
+  source.comments.push({id:'selected',author:'Вы',text:'@Админ сохрани последние ревизии вариант 02, вариант 04, вариант 05, вариант 06, вариант 08, вариант 09 для последующих задач в качестве референса'})
+  assert.equal(require('../src/reference-selection.cjs').migrate(source),true)
+  target.status='Created'
+  for(let i=1;i<=5;i++) f.store.addFile(f.office.id,target.id,img,'face-'+i+'.png',false)
+  target.status='In Progress'
+  f.scheduler.hold(target,'Ручная пауза.')
+  const previous=target.attachments.slice()
+  for (const text of ['@Админ повтори прикрепление к самой карточке','@Админ передай сюда еще референсы полного размера Клео']) {
+    f.store.sendComment(target,{text,discuss:true})
+    await f.scheduler.tick()
+    assert.equal(target.attachments.length,11,target.comments.at(-1).text)
+    assert.equal(target.status,'In Progress')
+    assert.ok(target.held)
+    assert.equal(target.activeAgentId,undefined)
+    assert.deepEqual(target.attachments.slice(0,5),previous)
+    assert.deepEqual(target.attachments.slice(5).map(file=>file.name),[2,4,5,6,8,9].map(n=>n+'.png'))
+    assert.ok(target.attachments.slice(5).every(file=>file.reviewSource.manual))
+  }
+  assert.equal(f.calls.length,2)
+  f.store.attachReviewInputs(f.office,target,[])
+  assert.equal(target.attachments.length,11)
+  const reopened=new Store(f.store.dataRoot,f.store.localRoot)
+  const saved=reopened.task(f.office.id,target.id)
+  assert.equal(saved.attachments.length,11)
+  assert.ok(saved.held)
+  for(const file of saved.attachments) assert.equal(fs.readFileSync(reopened.file(f.office.id,target.id,file.id,'input')).toString('base64'),png)
+})
+
+test('paused Admin attachment staging rejects stale selection, live target and partial disk copies',async t=>{
+  const f=fixture(t)
+  const source=f.card(),target=f.card({relatedIds:[source.id]})
+  const img=path.join(f.project,'a.png')
+  fs.writeFileSync(img,Buffer.from(png,'base64'))
+  const files=['one.png','two.png'].map(name=>f.store.addOutput(f.office.id,source.id,img,name))
+  markReviewed(source)
+  source.status='Done'
+  f.scheduler.hold(target,'Пауза')
+  const admin=f.office.agents.find(a=>a.role==='admin')
+  f.store.sendComment(target,{text:'@Админ прикрепи референсы из '+source.cardId,discuss:true})
+  const transfer=require('../src/admin-attachments.cjs').discussion(f.scheduler,{
+    task:target,office:f.office,controller:new AbortController(),agent:admin
+  },target.comments.at(-1))
+  const args={sourceCardId:source.cardId,operation:'list'}
+  transfer.call(args)
+  transfer.call({...args,operation:'attach',versionId:'delivery',fileIds:files.map(f=>f.id)})
+  target.activeAgentId='busy'
+  assert.throws(()=>transfer.attachment(),/занята/)
+  delete target.activeAgentId
+  source.comments[0].result.referenceFileIds=[files[0].id]
+  assert.throws(()=>transfer.attachment(),/выбор референсов/)
+  delete source.comments[0].result.referenceFileIds
+  const materials=transfer.attachment().materials
+  files[1].sha256='invalid'
+  assert.throws(()=>f.store.attachAdminInputs(f.office,target,materials),/Изменился исходный файл/)
+  assert.equal(target.attachments.length,0)
+  assert.deepEqual(fs.readdirSync(path.join(f.store.taskDir(f.office.id,target.id),'inputs')),[])
 })

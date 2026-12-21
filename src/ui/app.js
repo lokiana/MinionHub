@@ -157,7 +157,7 @@ const officeMaterials = new Map();
 const projectGit = new Map();
 const officeDrafts = new Map();
 const dutyDrafts = new Map();
-const settingsSections = [['profile','Профиль'],['agents','Агенты и теги'],['duty','Дежурный админ'],['files','Файлы'],['git','Git'],['gpu','GPU · Unity'],['skills','Навыки']];
+const settingsSections = [['profile','Профиль'],['agents','Агенты и теги'],['duty','Дежурный админ'],['api','API Usage'],['files','Файлы'],['git','Git'],['gpu','GPU · Unity'],['skills','Навыки']];
 let settingsSection = 'profile';
 let materialCategory = 'references';
 let state = {offices:[], skills:[], accounts:[], approvals:[], participants:[]};
@@ -409,8 +409,8 @@ function closeDialog() {
 function dismissDialog() {
   const linkedDraft=mode?.type==='task-new' && mode.sourceTaskId;
   const composing=mode?.type==='task-new';
-  if((['confirm','image-revision','skill-edit','skill-new'].includes(mode?.type) || composing) && inFlight) return;
-  if((['confirm','image-revision'].includes(mode?.type) && mode.back) || (linkedDraft && mode.back && taskBy(mode.back.id))) {
+  if((['confirm','image-revision','result-references','skill-edit','skill-new'].includes(mode?.type) || composing) && inFlight) return;
+  if((['confirm','image-revision','result-references'].includes(mode?.type) && mode.back) || (linkedDraft && mode.back && taskBy(mode.back.id))) {
     showDialog(mode.back);
   } else if(mode?.type==='participant' && mode.fromTask && taskBy(mode.taskId)) {
     showDialog({type:'task',id:mode.taskId});
@@ -1190,9 +1190,75 @@ function renderGpuSettings(o) {
 }
 function renderSettings(o) {
   if (!o.gpuAvailable && settingsSection==='gpu') settingsSection='profile';
-  const sections={profile:renderOfficeProfile,agents:renderAgentSettings,duty:renderDutySettings,files:renderOfficeMaterials,git:renderProjectGit,gpu:renderGpuSettings,skills:renderOfficeSkills};
+  const sections={profile:renderOfficeProfile,agents:renderAgentSettings,duty:renderDutySettings,api:renderApiSettings,files:renderOfficeMaterials,git:renderProjectGit,gpu:renderGpuSettings,skills:renderOfficeSkills};
   return `<div class="office-settings"><nav class="office-settings-nav" aria-label="Разделы настроек проекта">${settingsSections.filter(([id])=>id!=='gpu'||o.gpuAvailable).map(([id,label])=>`<button type="button" ${attrs({action:'office-settings-section',id})} aria-pressed="${settingsSection===id}">${label}</button>`).join('')}</nav>
     ${sections[settingsSection](o)}</div>`;
+}
+const tripoTabs=new Map();
+function renderApiSettings(o) {
+  const info=o.tripo;
+  const mode=tripoTabs.get(o.id) || info.mode;
+  const studio=mode==='studio';
+  const connected=studio?info.studioConnected:info.apiConnected;
+  const agents=o.agents.filter(a=>a.role==='worker' && a.writable && a.tags.includes('3D') && a.enabled!==false).map(a=>[a.id,a.name]);
+  const selected=agents.some(([id])=>id===info.agentId);
+  if(!selected) agents.unshift(['','Выберите исполнителя']);
+  const active=info.connected && info.enabled && selected && !info.signingIn;
+  const labels={pending:'Проверить отправку',queued:'В очереди',running:'В работе',success:'Готово',failed:'Ошибка',cancelled:'Отменено',expired:'Срок истёк',banned:'Отклонено'};
+  const current=info.mode==='studio'?'Studio MCP':'API v3';
+  const submit=studio?(!connected?'Войти в Tripo Studio':mode!==info.mode?'Использовать Studio MCP':'Сохранить'):
+    mode!==info.mode || !connected?'Использовать платный API':'Сохранить';
+  return `<div class="duty-layout">
+    <section class="office-settings-pane">
+      <header class="office-pane-head"><h2>Tripo AI</h2>${pill(active?current+' · автодоступ включён':'Автодоступ выключен',!active)}</header>
+      ${!o.projectPath?'<p class="subtle">Сначала привяжите папку проекта.</p>':info.signingIn?`
+        <p>Подтвердите доступ MinionHub к личному аккаунту Tripo Studio в браузере.</p>
+        <div class="actions">${button('Отменить вход','tripo-cancel')}</div>`:`
+      <nav class="office-settings-nav" aria-label="Подключения Tripo">
+        <button type="button" data-action="tripo-mode" data-id="studio" aria-pressed="${studio}">Studio MCP · подписка</button>
+        <button type="button" data-action="tripo-mode" data-id="api" aria-pressed="${!studio}">API · отдельный баланс</button>
+      </nav>
+      <form class="duty-form" data-form="tripo" data-provider="${mode}">
+        ${studio?`<p class="subtle">${connected?'Личный аккаунт Studio подключён.':'Войдите в личный аккаунт Studio через браузер. API-ключ не нужен.'} Генерация расходует кредиты подписки. При нехватке кредитов или ошибке MinionHub не переключится на API.</p>`:`
+        <label class="field">API-ключ Tripo<input name="apiKey" type="password" maxlength="512" autocomplete="off" spellcheck="false"
+          ${connected?'placeholder="Ключ сохранён. Оставьте пустым для сохранения"':'required placeholder="Введите ключ из Tripo API"'}></label>
+        <p class="subtle"><a class="external-link" data-action="open-external" data-value="https://developers.tripo3d.ai/en/keys" href="https://developers.tripo3d.ai/en/keys">Создать ключ в Tripo</a>. После выбора API генерация оплачивается с отдельного баланса разработчика. Вкладка меняет режим только после сохранения.</p>`}
+        ${selectField('agentId','Исполнитель 3D-карточек',agents,info.agentId)}
+        ${agents.length===1 && !selected?'<p class="subtle">Включите исполнителя с тегом 3D и правом записи.</p>':''}
+        ${checkField('enabled','Разрешать запросы к Tripo без подтверждения',info.enabled)}
+        <p class="subtle">Со следующего запуска агент сможет передавать описание и выбранные изображения в Tripo. В профиле агента можно включить «Использовать только Tripo». Данные входа шифруются на этом компьютере.</p>
+        <div class="actions">${submitButton(submit)}${connected?button('Отключить','tripo-disconnect','','',{id:mode}):''}
+          ${studio && connected?button('Войти заново','tripo-login','','small'):''}</div>
+      </form>`}
+    </section>
+    <section class="office-settings-pane">
+      <header class="office-pane-head">
+        <div><h2>${current} · ${info.connected?'подключено':'нет подключения'}</h2>
+          <p class="subtle">${info.mode==='studio'?'Баланс и списания доступны в разделе Membership в Tripo Studio.':info.connected?esc(info.balance)+' кр. · '+esc(dateLabel(info.checkedAt)):'Для доступа нужен ключ API.'}</p>
+        </div>${info.mode==='api' && info.connected?button('Обновить','tripo-balance','reload','small'):''}
+      </header>
+      <h2>Операции проекта</h2>
+      <p class="subtle">Всего ${info.count}${info.mode==='api'?' · подтверждённый расход '+esc(info.credits)+' кр.':''} · последние 10 операций</p>
+      ${info.recent.map(row=>`<article class="duty-entry"><b>${esc(row.cardId)}</b> · ${labels[row.status]||'Статус неизвестен'}${row.cost!=null?' · '+esc(row.cost)+' кр.':''}
+        <p class="subtle">${esc(dateLabel(row.created))}</p></article>`).join('')}
+    </section></div>`;
+}
+async function configureTripo(form,login=false) {
+  const data=new FormData(form);
+  const target=officeId;
+  const provider=form.dataset.provider;
+  if(form.elements.apiKey) form.elements.apiKey.value='';
+  tripoTabs.delete(target);
+  const buttons=$$('button',form);
+  buttons.forEach(b=>b.disabled=true);
+  try {
+    await invoke('tripo.configure',{officeId:target,mode:provider,apiKey:String(data.get('apiKey')||'').trim(),
+      agentId:data.get('agentId'),enabled:data.has('enabled'),login});
+    message('Настройки Tripo сохранены.');
+  } finally {
+    buttons.forEach(b=>b.disabled=false);
+    await refresh();
+  }
 }
 function dutyValues(form) {
   const values=new FormData(form);
@@ -1327,6 +1393,20 @@ function renderDialog(force=false,background=false) {
         selectField('assignee','Кто продолжит работу',[...agents,['pause','Никто · оставить на паузе']],active?'':'pause'))+
       '<p class="help">Текущий запуск остановится. История и сохранённые результаты останутся в карточке. Незавершённые файлы не входят в сдачу.</p>',
       status==='Done' && !t.versions?.length?'':submitButton(status==='Done'?(t.gitBranch?'Принять и сохранить в Git':'Принять результат'):'Переместить'));
+  } else if(mode.type==='result-references') {
+    const version=t?.versions.find(v=>v.id===mode.versionId);
+    if(!version) { closeDialog(); return; }
+    let variant=0;
+    const rows=version.files.map(file=>{
+      const picture=isImageFile(file);
+      const selected=!version.referenceFileIds || version.referenceFileIds.includes(file.id);
+      return `<label class="reference-choice"><input type="checkbox" name="files" value="${esc(file.id)}" ${selected?'checked':''}>
+        ${picture?imageThumbFrame(file,'output',t.id):icon('file')}
+        <span>${picture?'<strong>Вариант '+String(++variant).padStart(2,'0')+'</strong><br>':''}${esc(fileName(file))}</span></label>`;
+    });
+    text=formDialog('Референсы · версия '+(t.versions.indexOf(version)+1),mode.type,
+      '<p class="help">В следующие карточки попадут только отмеченные файлы. Лишние автоматические копии будут откреплены у свободных карточек. Оригиналы останутся в этой версии.</p>'+
+      '<div class="reference-choices">'+rows.join('')+'</div>',submitButton('Сохранить выбор'));
   } else if(mode.type==='image-revision') {
     const version=t?.versions.find(item=>item.id===mode.versionId);
     const file=version?.files.find(item=>item.id===mode.fileId);
@@ -2020,10 +2100,14 @@ function resultSections(t) {
     :[archive?'':'Версия '+number,dateLabel(version.time)].filter(Boolean).join(' · '));
   const checks=!archive && t.comments.filter(comment=>comment.source==='unity-test' && comment.queuedAt===(t.queuedAt||'')).slice(-1);
   const exportButton=versionExport(t,saved,pictures);
+  const references=version?.commentId && pictures.length && saved.length>1 ? button(
+    version.referenceFileIds?'Референсы · '+version.referenceFileIds.length+' из '+saved.length:'Выбрать референсы',
+    'result-references','image','small',{version:version.id}):'';
   return `${back}<section class="task-result">
     <header class="result-heading"><div><h3 class="task-pane-title">${title}</h3>${detail?`<p class="subtle">${esc(detail)}</p>`:''}
       ${version?.imageBase?`<p class="subtle">${esc(imageBaseLabel(version.imageBase))}</p>`:''}</div>
-      ${exportButton?`<div class="result-heading-actions">${exportButton}</div>`:''}</header>
+      ${references || exportButton?`<div class="result-heading-actions">${references}${exportButton || ''}</div>`:''}</header>
+    ${version?.referenceFileIds?.length===0?'<p class="banner">Передача приостановлена. Проверьте выбор референсов.</p>':''}
     ${pending?`<div class="result-pending"><strong>Запрошена доработка</strong>${pending.imageBase?`<p>${esc(imageBaseLabel(pending.imageBase))}</p>`:''}<div class="formatted-text">${renderMarkdown(pending.text)}</div></div>`:''}
     ${gallery}${preview}${report}${resultList(others,'output',t.id)}
     ${projectFiles.filter(file=>!previewFiles.includes(file)).map(file=>button(file.name,'read-result','file','file',{id:file.id,task:t.id,kid:'project'})).join('')}
@@ -2641,10 +2725,10 @@ function taskDialog(o,t) {
         ${!t.held && (t.activeAgentId||t.runPhase||['To Do','In Progress',internalReviewStage].includes(t.status))?button('Остановить','task-pause','pause','small danger'):''}
         ${button('Переместить…','task-route','arrow','small')}${controls}
       </div>
-      ${t.afterReview?.length?`<details class="task-dependencies"><summary>Запуск после ревью или приёмки · ${t.afterReview.length}</summary>
+      ${t.afterReview?.length?`<details class="task-dependencies"><summary>${t.afterReview.some(d=>d.requireAcceptance)?'Условия запуска':'Запуск после ревью или приёмки'} · ${t.afterReview.length}</summary>
         <ul class="follow-up-links">${t.afterReview.map(dep=>{
           const source=o.tasks.find(card=>card.id===dep.id);
-          return `<li>${source?button(source.cardId+' · '+source.title,'task','link','task-link',{id:source.id}):esc(dep.cardId+' · удалена')}</li>`;
+          return `<li>${source?button(source.cardId+' · '+source.title,'task','link','task-link',{id:source.id}):esc(dep.cardId+' · удалена')}${dep.requireAcceptance?' · Только личная приёмка':' · Ревью или приёмка'}</li>`;
         }).join('')}</ul></details>`:''}
       ${t.reviewProgress?.count?`<p class="subtle">Последнее ревью · подтверждено ${t.reviewProgress.passed.length} из ${t.reviewProgress.count} критериев</p>`:''}
       ${approvals.length?`<section><h3 class="section-h">Разрешения на действия</h3>${approvals.map(req=>`<div class="surface panel"><strong>${esc(req.permission?.title||'Запрос агента')}</strong>
@@ -2722,7 +2806,17 @@ function agentForm(o,a) {
     ${!projectAccount().models?.length?'<p class="help">После входа через ChatGPT здесь появятся доступные модели и их уровни размышления.</p>':''}
     ${multiField('tags','Теги агента',o.tags.map(t=>[t,t]),a?.tags,'Создайте теги в настройках офиса.')}
     <p class="help">При автоматическом назначении исполнитель берёт карточки с точно таким же набором тегов. Ревьюеру достаточно иметь все теги проверяемой карточки.</p>
-    ${selectField('writable','Доступ агента',[['no','Только чтение'],['yes','Чтение и запись в проекте'],['full','Полный доступ к компьютеру']],a?.writable && a.fullAccess?'full':(a?.writable??true)?'yes':'no')}
+    <section data-tripo-only ${role==='worker' && a?.tags.includes('3D')?'':'hidden'}>
+      ${checkField('tripoOnly','Использовать только Tripo для генерации 3D',a?.tripoOnly===true)}
+      <div data-tripo-options ${a?.tripoOnly?'':'hidden'}>
+        ${selectField('tripoFormat','Формат результата',[['both','GLB + FBX'],['glb','GLB']],a?.tripoFormat||'both')}
+        ${checkField('tripoKeepOriginal','Сохранять оригинал Tripo без изменений',a?.tripoKeepOriginal!==false)}
+        ${checkField('tripoBlender','Разрешить постобработку в Blender',a?.tripoBlender!==false)}
+        ${checkField('tripoUnity','Разрешить проверку в Unity',a?.tripoUnity!==false)}
+        <p class="help">Сначала офис проверит GLB из Tripo и при выборе FBX экспортирует его через локальный Blender. Затем моделлер получит доступ к выбранным инструментам. Для постобработки доступны команды в рабочей папке. При ошибке карточка встанет на паузу.</p>
+      </div>
+    </section>
+    ${selectField('writable','Доступ агента' ,[['no','Только чтение'],['yes','Чтение и запись в проекте'],['full','Полный доступ к компьютеру']],a?.writable && a.fullAccess?'full':(a?.writable??true)?'yes':'no')}
     <p class="help">При полном доступе команды могут работать с файлами за пределами проекта, сетью, локальными сервисами и подключёнными устройствами с правами текущего пользователя.</p>
     ${selectField('approvalMode','Выполнение команд',[['ask','Запрашивать разрешение'],['auto','Автоматически в разрешённой среде']],a?.approvalMode||'ask','approval-mode-help')}
     <p class="help" id="approval-mode-help">В автоматическом режиме разрешённые команды и тесты Unity в Windows выполняются без запроса. На macOS автоматический запуск Unity из карточки требует полного доступа к компьютеру. Редактор выполняет код проекта с правами пользователя.</p>
@@ -2771,7 +2865,9 @@ function agentProfileValues(form,session) {
     ...(role==='reviewer' && {autoRework:data.has('autoRework')}),
     ...(state.computerUseAvailable && {computerUse:data.has('computerUse')}),
     name:str('name'),role,instructions:str('instructions'),tags:data.getAll('tags'),maxParallelTasks:agentTaskLimit(form),
-    useRoleSkills:data.has('useRoleSkills'),
+    useRoleSkills:data.has('useRoleSkills'),tripoOnly:data.has('tripoOnly'),
+    tripoFormat:data.get('tripoFormat'),tripoKeepOriginal:data.has('tripoKeepOriginal'),
+    tripoBlender:data.has('tripoBlender'),tripoUnity:data.has('tripoUnity'),
     runLimits:Object.fromEntries(['minutes','tokens','total'].map(key=>[key,Number(str('cap-'+key))])),
     skillIds:data.getAll('skillIds'),model:str('model'),effort:str('effort'),serviceTier:str('serviceTier'),
     writable:['yes','full'].includes(str('writable')),fullAccess:str('writable')==='full',
@@ -3075,6 +3171,10 @@ async function doAction(node) {
     }
     return;
   }
+  if(action==='result-references' && mode?.type==='task' && !inFlight) {
+    showDialog({type:action,id:mode.id,versionId:node.dataset.version,back:{...mode}});
+    return;
+  }
   if(action==='image-revision' && mode?.type==='task' && !inFlight) {
     const task=taskBy(mode.id);
     if(task?.kind!=='image' || ![approvalStage,'Done'].includes(task.status) || task.activeAgentId || task.pendingFeedback) return;
@@ -3183,6 +3283,14 @@ async function doAction(node) {
     if(id==='gpu') await loadGPU(o.id);
     if(id==='git') await loadProjectGit(o.id);
     if(id==='files' && o?.projectPath) await loadOfficeMaterials(o.id);
+    return;
+  }
+  if(action==='tripo-mode') { tripoTabs.set(o.id,id); render(); return; }
+  if(action==='tripo-login') return configureTripo(node.form,true);
+  if(action==='tripo-cancel') return invoke('tripo.cancel',common);
+  if(action==='tripo-disconnect') {
+    showDialog({type:'confirm',title:'Отключить Tripo '+(id==='studio'?'Studio MCP':'API')+'?',id:o.id,provider:id,operation:'tripo-disconnect',caption:'Отключить',
+      body:'Данные входа и журнал этого подключения будут удалены с компьютера. Другой режим автоматически не включится. Уже отправленные задания продолжат выполняться.'});
     return;
   }
   if(action==='gpu-refresh') return loadGPU(o.id);
@@ -3541,7 +3649,12 @@ async function doAction(node) {
   try {
     if(action==='confirm-do') {
       const active=mode;
-      if(active.operation==='remove') { await invoke('agent.remove',{...common,agentId:active.id}); closeDialog(); }
+      if(active.operation==='tripo-disconnect') {
+        await invoke('tripo.disconnect',{officeId:active.id,mode:active.provider});
+        closeDialog();
+        message('Tripo отключён.');
+      }
+      else if(active.operation==='remove') { await invoke('agent.remove',{...common,agentId:active.id}); closeDialog(); }
       else if(active.operation==='remove-skill') { await invoke('skill.remove',{skillId:active.id}); showDialog(profileSkills); }
       else if(active.operation==='remove-tag') {
         await invoke('tag.remove',{...common,tag:active.id});
@@ -3562,6 +3675,9 @@ async function doAction(node) {
         message('Контекст сброшен. Следующий запуск начнётся с нового диалога.');
       }
       else if(active.operation==='return') { await invoke('task.move',{...common,taskId:active.id,status:'Created'}); await refresh(); showDialog({type:'task',id:active.id}); }
+    } else if(action==='tripo-balance') {
+      await invoke('tripo.balance',common);
+      message('Баланс Tripo обновлён.');
     } else if(action==='assign-admin') {
       await invoke('task.assignAdmin',{...common,taskId:mode.id,agentId:id});
       message('Карточка передана Админу и поставлена в очередь.');
@@ -3655,6 +3771,7 @@ async function doAction(node) {
   } finally { inFlight=false; node.disabled=false; }
 }
 async function submitForm(form) {
+  if(form.dataset.form==='tripo') return configureTripo(form);
   if(form.dataset.form==='quick-chat-rename') {
     const chat=chatById(form.dataset.id);
     const title=form.elements.title.value.trim();
@@ -3811,6 +3928,11 @@ async function submitForm(form) {
       await refresh();
       if(id) showDialog({type:'task',id});
       else closeDialog();
+    } else if(type==='result-references') {
+      const request=mode;
+      await invoke('task.selectReferences',{...common,taskId:task.id,versionId:request.versionId,fileIds:data.getAll('files')});
+      await refresh();
+      if(mode===request) showDialog(request.back);
     } else if(type==='image-revision') {
       const request=mode;
       await invoke('task.reviseImage',{...common,taskId:task.id,versionId:request.versionId,fileId:request.fileId,text:str('revision')});
@@ -4086,6 +4208,13 @@ dialog.addEventListener('focusout',event=>{
   }
 });
 dialog.addEventListener('change',event=>{
+  if(event.target.form?.dataset.form==='agent' && event.target.name==='tripoOnly') {
+    $('[data-tripo-options]',event.target.form).hidden=!event.target.checked;
+  }
+  if(event.target.form?.dataset.form==='agent' && ['tags','role'].includes(event.target.name)) {
+    const values=new FormData(event.target.form);
+    $('[data-tripo-only]',event.target.form).hidden=values.get('role')!=='worker' || !values.getAll('tags').includes('3D');
+  }
   if(mode?.type==='route' && event.target.name==='destination') {
     mode.status=event.target.value; renderDialog(true); return;
   }

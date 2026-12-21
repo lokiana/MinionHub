@@ -175,7 +175,7 @@ function execute(binary, project, args, signal, temp) {
 }
 // Different offices may share a project and the same per-user licensing client.
 let queue = Promise.resolve();
-async function runUnityTests({ project, args, signal, approvalMode, onApproval, onStart, excluded }) {
+async function runUnityTests({ project, args, signal, approvalMode, onApproval, onStart, excluded, deliverables }) {
   signal?.throwIfAborted();
   validateScope(args);
   args = { ...args };
@@ -209,7 +209,7 @@ async function runUnityTests({ project, args, signal, approvalMode, onApproval, 
     const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'MinionHub-Unity-'));
     try {
       const copy = path.join(dir, 'Project');
-      await snapshot({ project: root, excluded, signal }, copy);
+      await snapshot({ project: root, excluded, signal, deliverables }, copy);
       signal?.throwIfAborted();
       if (editorVersion(copy) !== version || editorVersion(root) !== version)
         throw new Error('Перед запуском изменилась версия проекта Unity.');
