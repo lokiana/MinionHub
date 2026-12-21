@@ -378,6 +378,11 @@ async function action(win, referenceEditor, name, data = {}) {
         signal:controller.signal,excluded,admin:adminChat,adminId:adminChat?agent.id:undefined,agentId:agent?.id,
         chatId:data.chatId,fileIds:data.fileIds,scheduler,latest,renderImage:renderLocalImage,
         otherChatBusy:()=>chatUsingProject(project,controller),
+        confirmCleanup:async detail=>{
+          const answer=await dialog.showMessageBox(win,{type:'warning',title:'MinionHub · Очистка результатов',
+            message:agent.name+' · '+office.name,detail,buttons:['Отмена','Удалить результаты'],defaultId:0,cancelId:0});
+          return answer.response===1;
+        },
         confirmGit:async detail=>{
           const answer=await dialog.showMessageBox(win,{type:'question',title:'MinionHub · Git',
             message:agent.name+' · '+office.name,detail,buttons:['Отмена','Выполнить'],defaultId:0,cancelId:0});

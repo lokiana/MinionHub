@@ -1,3 +1,4 @@
+const {cardsPerMessage}=require('./admin-limits.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
@@ -32,10 +33,13 @@ function resultRelativePath(file) {
 }
 const newId = () => randomUUID();
 const stamp = () => new Date().toISOString();
+function contextMarker(task) {
+  return {
+    id:newId(),time:stamp(),comment:task.comments.at(-1)?.id,advice:task.advice?.at(-1)?.id,modelRuns:task.modelRuns?.at(-1)?.id
+  };
+}
 function resetAgentFields(task,agentId) {
-  return {contextResets:{...task.contextResets,[agentId]:{
-    id:newId(),time:stamp(),comment:task.comments.at(-1)?.id,advice:task.advice?.at(-1)?.id
-  }}};
+  return {contextResets:{...task.contextResets,[agentId]:contextMarker(task)}};
 }
 function releaseDraftWorkspace(task) {
   const fields={};
@@ -267,7 +271,7 @@ function key(value) {
   }
   return value;
 }
-function removeOwnedDirectory(root, ...parts) {
+function ownedDirectory(root, ...parts) {
   const base = fs.realpathSync.native(root);
   let current = root;
   for (const part of parts) {
@@ -279,7 +283,11 @@ function removeOwnedDirectory(root, ...parts) {
       throw new Error('Недопустимая служебная папка Minion hub.');
     }
   }
-  fs.rmSync(current, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  return current;
+}
+function removeOwnedDirectory(root,...parts) {
+  const current=ownedDirectory(root,...parts);
+  if (current) fs.rmSync(current, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 }
 function selection(value, allowed) {
   if (!Array.isArray(value)) return [];
@@ -886,7 +894,7 @@ class Store {
     message = task.comments[index];
     if (!message?.discussionPending?.includes(agent.id)) return;
     if ((drafts.length || attachment) && agent.role!=='admin') throw new Error('Это действие доступно Админу.');
-    if (drafts.length > 25) throw new Error('Можно создать до 25 черновиков за сообщение.');
+    if (drafts.length > cardsPerMessage) throw new Error('Можно создать до '+cardsPerMessage+' черновиков за сообщение.');
     const executors = drafts.length ? this.discussionExecutors(office) : [];
     const materials = drafts.length ? this.discussionDraftMaterials(office,task) : [];
     const inputs = drafts.map(item => ({...this.adminDraftInput(task,item,executors,message.text), referenceFiles:item.referenceFiles || []}));
@@ -1445,6 +1453,7 @@ class Store {
     this.addComment(task, author, 'Отправлено в To Do.');
   }
   createChatCards(office, inputs, {chatId,queueAuthor}) {
+    if (inputs.length>cardsPerMessage) throw Error('Можно создать до '+cardsPerMessage+' карточек за сообщение.');
     const length=office.tasks.length;
     const previous=office.tasks.slice();
     const number=office.nextTaskNumber;
@@ -1775,6 +1784,19 @@ class Store {
     }
     return record;
   }
+  // Resolve only recorded files in a real card directory. Never traverse a link
+  // supplied by an imported office when removing a delivery.
+  ownedCardFile(officeId,taskId,record,kind) {
+    const cache=kind==='cache';
+    if (cache && !['worker-context.json','codex-threads.json'].includes(record.id)) throw Error('Неизвестный файл контекста.');
+    const folder=cache ? ownedDirectory(this.localRoot,'work',officeId,taskId)
+      : ownedDirectory(this.dataRoot,'files',officeId,taskId,kind==='output'?'outputs':'inputs');
+    if (!folder) return;
+    const file=path.join(folder,key(record.id));
+    const stat=fs.lstatSync(file,{throwIfNoEntry:false});
+    if (stat && !stat.isFile()) throw Error('Недопустимый файл карточки.');
+    if (stat) return file;
+  }
   copyCardFile(officeId,taskId,source,name,output) {
     const record = fileRecord(source,name);
     const folder = ensure(path.join(this.taskDir(officeId,taskId),output?'outputs':'inputs'));
@@ -1814,4 +1836,4 @@ class Store {
   }
 }
 module.exports = { Store, readJSON, saveJSON, required, isUnder, normalizeRef, CLARIFICATION, AWAITING_APPROVAL, materialCategories, isProtectedTag, agentInstructionLimit,
-  resetAgentFields,releaseDraftWorkspace,checkDraftWorkspace };
+  contextMarker,resetAgentFields,releaseDraftWorkspace,checkDraftWorkspace };

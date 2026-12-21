@@ -1,5 +1,6 @@
 'use strict';
 
+const {cardsPerMessage}=require('./admin-limits.cjs');
 const fs=require('node:fs');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
@@ -28,7 +29,7 @@ const adminChatSchema=object({
       gitBranch:{type:'string',description:'New local branch when explicitly requested, empty for unchanged.'},
       replacements:{type:'array',description:'Exact substitutions in this description. Empty replacement removes the matched text.',
         items:object({find:string,replace:string})}})},
-  cards:{type:'array',items:cardSchema}
+  cards:{type:'array',maxItems:cardsPerMessage,items:cardSchema}
 });
 
 const key=value=>value.trim().normalize('NFKC').replace(/\s+/g,' ').toLowerCase();
@@ -61,7 +62,7 @@ async function prepareCards(plan,context) {
   const {latest,office,store,chatOptions}=context;
   const images=requestedImages(latest);
   const count=images.length || Number(latest.match(/(?:создай(?:те)?|создать|заведи|сделай|create)\s+(\d+)\s+(?:задач|карточ|черновик|tasks?|cards?)/iu)?.[1]) || plan.requestedCount;
-  if (!Number.isInteger(count) || count<1 || count>25) throw new Error('За одно сообщение можно создать от 1 до 25 карточек.');
+  if (!Number.isInteger(count) || count<1 || count>cardsPerMessage) throw new Error('За одно сообщение можно создать от 1 до '+cardsPerMessage+' карточек.');
   if (plan.cards.length!==count) throw new Error('Запрошено карточек — '+count+', подготовлено — '+plan.cards.length+'.');
   const executors=store.discussionExecutors(office);
   const titles=new Set(), inputs=[];

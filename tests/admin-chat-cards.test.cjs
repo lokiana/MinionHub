@@ -427,3 +427,28 @@ test('admin discards only a confirmed owned checkout and rebuilds it without the
   assert.equal(await f.prepare(),folder);
   assert.equal(fs.existsSync(path.join(folder,'draft.txt')),false);
 });
+
+for (const action of ['draft','queue']) test('office chat saves 100 linked cards in a single '+action+' request',async t=>{
+  const f=fixture(t);
+  const cards=Array.from({length:100},(_,i)=>({...f.plan.cards[0],title:'Шаг '+(i+1),
+    references:[],afterReview:i?['Шаг '+i]:[]}));
+  const context={...f,latest:'Создай 100 карточек',plan:{action,requestedCount:100,cards}};
+  assert.equal(adminChatSchema.properties.cards.maxItems,100);
+  const receipt=await createChatCards(context);
+  const saved=new Store(f.store.dataRoot,f.store.localRoot).office(f.office.id);
+  assert.equal(saved.tasks.length,100);
+  assert.ok(receipt.includes(saved.tasks[99].cardId));
+  for (const [i,task] of saved.tasks.entries()) {
+    assert.equal(task.status,action==='queue'?'To Do':'Created');
+    if (i) assert.equal(task.afterReview[0].id,saved.tasks[i-1].id);
+  }
+  assert.match(await createChatCards(context),/Уже существовало — 100/);
+  assert.equal(f.office.tasks.length,100);
+});
+
+test('101 requested cards are rejected before creating a partial batch',async t=>{
+  const f=fixture(t);
+  const cards=Array.from({length:101},(_,i)=>({...f.plan.cards[0],title:'Шаг '+i,references:[]}));
+  await assert.rejects(createChatCards({...f,latest:'Создай 101 карточку',plan:{action:'draft',requestedCount:101,cards}}),/до 100/);
+  assert.equal(f.office.tasks.length,0);
+});

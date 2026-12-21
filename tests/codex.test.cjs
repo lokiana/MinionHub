@@ -706,11 +706,11 @@ test('a durable card resumes by id with current permissions and tier, without re
   }
 });
 
-test('branch classification has no tools even when command approval or delegation is configured', async t => {
+for (const mode of ['branchPlanning','mergeResolution']) test(mode+' has no tools even when command approval or delegation is configured', async t => {
   const mock = harness();
   t.after(() => mock.bridge.shutdown());
   const started = once(mock.events, 'turn/start');
-  const run = mock.bridge.run({ ...input, branchPlanning: true, allowSubagents: true, subagentModel: 'child',
+  const run = mock.bridge.run({ ...input, [mode]:true, allowSubagents: true, subagentModel: 'child',
     dynamicTools: [{ name: 'office_read_git' }], onTool: () => assert.fail('unexpected branch tool') });
   const [{ threadId }] = await started;
   const start = mock.calls.find(c => c.method === 'thread/start').params;
@@ -719,7 +719,7 @@ test('branch classification has no tools even when command approval or delegatio
   assert.deepEqual(start.environments, []);
   assert.equal(start.permissions, 'office_read');
   assert.equal(start.dynamicTools, undefined);
-  assert.match(start.developerInstructions, /branch operation/);
+  assert.match(start.developerInstructions,mode==='branchPlanning'?/branch operation/:/three-way merge/);
   mock.send({ id: 920, method: 'item/tool/call', params: { threadId, tool: 'office_command', arguments: { command: ['pwd'] } } });
   assert.equal((await mock.reply(920)).result.success, false);
   assert.ok(!mock.calls.some(c => c.method === 'command/exec'));
@@ -741,6 +741,8 @@ test('only the correction pass of an admin chat isolates the supplied tools and 
     const [turn] = await started;
     const start = mock.calls.findLast(c => c.method === 'thread/start').params;
     assert.equal(start.isolatedDynamicTools, repair ? true : undefined);
+    assert.match(start.developerInstructions,/create up to 100 cards in one user request/);
+    assert.match(start.developerInstructions,/supersedes any lower creation limit/);
     assert.deepEqual(start.dynamicTools.map(tool => tool.name), ['office_read_card']);
     assert.deepEqual(turn.outputSchema, outputSchema);
     assert.deepEqual(turn.input[1], { type: 'localImage', path: images[0] });

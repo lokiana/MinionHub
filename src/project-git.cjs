@@ -18,16 +18,16 @@ function gitEnv() {
   }
   return env;
 }
-async function git(root, args, signal, timeout, indexFile) {
+async function git(root, args, signal, timeout, indexFile, encoding='utf8') {
   try {
     const { stdout } = await execute('git', ['--no-pager','-c','color.ui=false','-c','core.quotepath=false',
       '-c','core.fsmonitor=false','-c','core.hooksPath='+ (process.platform==='win32'?'NUL':'/dev/null'), ...args],
-    { cwd:root, env:indexFile ? {...gitEnv(),GIT_INDEX_FILE:indexFile} : gitEnv(), signal, timeout:timeout ?? (args[0]==='worktree' && args[1]==='add' ? 600000 : 30000), maxBuffer:4*1024*1024, windowsHide:true });
+    { cwd:root, encoding, env:indexFile ? {...gitEnv(),GIT_INDEX_FILE:indexFile} : gitEnv(), signal, timeout:timeout ?? (args[0]==='worktree' && args[1]==='add' ? 600000 : 30000), maxBuffer:4*1024*1024, windowsHide:true });
     return stdout;
   } catch (error) {
     signal?.throwIfAborted();
     if (error.code==='ENOENT') throw new Error('Для работы с ветками установите Git.');
-    throw new Error((error.stderr || error.message).trim().slice(0,2000),{cause:error});
+    throw new Error((String(error.stderr || '').trim() || error.message).trim().slice(0,2000),{cause:error});
   }
 }
 
@@ -142,7 +142,7 @@ async function commonDirectory(root,signal) {
 async function headCommit(root,signal) {
   return (await git(root,['rev-parse','HEAD'],signal)).trim();
 }
-async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=false,snapshot=false,reviewed,rework}={}) {
+async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=false,snapshot=false,reviewed,rework,merge}={}) {
   if (snapshot && await current(folder,signal)===branch) await releaseBranch(root,localRoot,folder,branch);
   const active=await current(folder,signal);
   if (active===branch) return active;
@@ -180,11 +180,22 @@ async function attachBranch(root,localRoot,folder,branch,signal,{allowDetached=f
     await git(folder,['switch','--no-overwrite-ignore',...(detached ? ['--detach',tip] : ['--no-guess',branch])],signal);
   } catch (error) {
     if (head!==tip && /would be overwritten by checkout/i.test(error.message)) {
-      throw new Error('Ветка '+branch+' обновилась с '+head.slice(0,9)+' до '+tip.slice(0,9)+
-        '. Незакоммиченные правки в изолированной папке карточки пересекаются с обновлением ветки. Git сохранил обе версии. '+
-        'Нажмите «Открыть папку ветки», чтобы сверить правки перед повторным запуском.');
-    }
-    throw error;
+      const prefix='Ветка '+branch+' обновилась с '+head.slice(0,9)+' до '+tip.slice(0,9)+
+        '. Незакоммиченные правки в изолированной папке карточки пересекаются с обновлением ветки. ';
+      if (!ahead && common===head && !reviewed && managedFolder(localRoot,folder)) {
+        try {
+          await require('./worktree-merge.cjs').mergeWorktree({folder,branch,head,tip,signal,
+            resolve:merge?.resolve,record:merge?.record,backupRoot:merge?.backupRoot,validate:async()=>{
+              await checkTree(root,folder,branch,await registeredTrees(root,signal),signal,localRoot);
+              merge?.validate?.();
+            }});
+          if (!detached) await git(folder,['switch','--no-overwrite-ignore','--no-guess',branch],signal);
+        } catch (failure) {
+          signal?.throwIfAborted();
+          throw Object.assign(Error(prefix+failure.message,{cause:failure}),{cardSync:true});
+        }
+      } else throw Object.assign(Error(prefix+'Сверьте правки перед повторным запуском.'),{cardSync:true});
+    } else throw error;
   }
   if (detached) return '';
   if (ahead) {

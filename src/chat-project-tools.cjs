@@ -11,6 +11,7 @@ const ReviewQueue=require('./review-queue.cjs');
 const { resultVersions } = require('./results.cjs');
 const { inspectBlend } = require('./blend-inspection.cjs');
 const { adminGit } = require('./admin-git.cjs');
+const { sinceReset } = require('./card-sessions.cjs');
 const { adminCardTools } = require('./admin-card-tools.cjs');
 const { chatSkills } = require('./chat-skills.cjs');
 
@@ -109,7 +110,7 @@ async function readMaterial(filename, name, args, nativeImage, signal, readText)
 }
 
 function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, nativeImage, signal, excluded = [], admin=false,
-  adminId,agentId=adminId,chatId,fileIds=[],scheduler,latest,renderImage,consultation,otherChatBusy,confirmGit}) {
+  adminId,agentId=adminId,chatId,fileIds=[],scheduler,latest,renderImage,consultation,otherChatBusy,confirmGit,confirmCleanup}) {
   store.office(officeId);
   const boundProject = store.project(officeId);
   const folder = consultation ? consultation.project : boundProject;
@@ -124,7 +125,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
   });
   const writableTools=admin && !consultation ? adminTools.filter(item=>project || item.name!=='office_copy_file_to_project') : [];
   const controls=admin && adminId && scheduler && !consultation &&
-    adminCardTools({store,officeId,adminId,scheduler,latest,signal,confirmGit});
+    adminCardTools({store,officeId,adminId,scheduler,latest,signal,confirmGit,confirmCleanup});
   function resolvePath(relative) {
     if (!project || store.project(officeId)!==boundProject) throw new Error('Рабочая папка проекта недоступна.');
     return resolveProjectPath({path:relative},project,protectedRoots);
@@ -134,7 +135,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
   const git=controls && project ? adminGit({root:project,store,officeId,scheduler,signal,latest,protectedRoots,
     check:controls.check,otherChatBusy,confirmGit}) : null;
   const enabledTools=[...available.map(item=>controls && item.name===controls.readTool.name?controls.readTool:item),
-    ...writableTools,...(controls?[controls.manageTool]:[]),...(git?.tools||[]),...(skills?.tools||[])];
+    ...writableTools,...(controls?[controls.manageTool,controls.clearTool]:[]),...(git?.tools||[]),...(skills?.tools||[])];
   const enabledNames=new Set(enabledTools.map(tool=>tool.name));
   function card(office, id) {
     const key = String(id || '').trim().toLowerCase();
@@ -279,6 +280,10 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
           ...(controls && controls.summary(task,current))})),
           nextOffset:start+40<matches.length?start+40:null});
       }
+      if (controls && name===controls.clearTool.name) {
+        if (!Array.isArray(args.cardIds) || Object.keys(args).some(k=>k!=='cardIds')) throw Error('Укажите список карточек.');
+        return controls.clear(current,args.cardIds.map(id=>card(current,id)));
+      }
       const task = card(current,args.cardId);
       if (consultation && consultation.task!==task) throw new Error('Откройте материалы текущей карточки.');
       if (controls && name===controls.manageTool.name) return controls.manage(current,task,args);
@@ -286,7 +291,7 @@ function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, n
         const latest=resultVersions(task).at(-1);
         const overview={cardId:task.cardId,title:task.title,status:task.status,kind:task.kind,
           description:brief(task.description,12000),criteria:brief(task.criteria,4000),refs:task.refs,
-          discussion:(task.comments||[]).slice(-16).map(({author,text})=>({author,text:brief(text,1000)})),
+          discussion:sinceReset(task).slice(-16).map(({author,text})=>({author,text:brief(text,1000)})),
           files:[...(task.attachments||[]).map(file=>fileInfo(file,'input')),
             ...(latest?.files||[]).map(file=>fileInfo(file,'output'))].slice(0,120),
           result:brief(latest?.body,8000)};

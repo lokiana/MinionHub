@@ -2569,6 +2569,7 @@ function taskDialog(o,t) {
       ${history}${!count && !history?'<p class="subtle">У карточки пока нет вложений.</p>':''}`;
   };
   const description=()=>`<section class="task-info-panel"><h4>Что нужно сделать</h4><div class="task-instructions formatted-text">${renderMarkdown(t.description||'Описание не указано')}</div></section>
+    ${t.agentContext?`<section class="task-info-panel"><h4>Контекст для агентов</h4><div class="task-instructions formatted-text">${renderMarkdown(t.agentContext)}</div></section>`:''}
     ${parameters.length?taskParameterSummary(parameters):''}
     ${checks.length?`<section class="task-info-panel"><h4>Критерии готовности</h4><ul>${checks.slice(0,2).map(criterion=>`<li>${renderInline(criterion)}</li>`).join('')}</ul>
     ${checks.length>2?button('Все критерии · '+checks.length,'assignment-tab','arrow','small',{id:'criteria'}):''}</section>`:''}
@@ -2591,7 +2592,7 @@ function taskDialog(o,t) {
     ...(t.advice||[]).map(item=>item.agentId),...(t.comments||[]).map(c=>c.agentId)]);
   const busy=t.activeAgentId || t.adviceBusy || state.activeModelRuns?.some(r=>r.taskId===t.id);
   const contexts=o.agents.filter(a=>contextIds.has(a.id)).map(agent=>{
-    const reset=t.contextResets?.[agent.id];
+    const reset=t.contextResets?.[agent.id] || t.cardReset;
     const fresh=reset && !(t.modelRuns||[]).some(run=>run.agentId===agent.id && run.startedAt>reset.time)
       && !(t.advice||[]).some(item=>item.agentId===agent.id && item.time>reset.time);
     return `<div class="session-row"><div>${esc(agent.name)}${fresh?'<div class="subtle">Контекст сброшен</div>':''}</div>
@@ -2635,7 +2636,8 @@ function taskDialog(o,t) {
       ${hasDutyAlert(t) && t.dutyAlert.text!==t.blocked?`<div class="banner"><span class="inline">${icon('shield')}Дежурный админ · ${esc(t.dutyAlert.text)}</span></div>`:''}
       ${t.blocked?`<div class="banner"><span class="inline">${icon('warn')}${esc(t.blocked===true?'Нужно ваше решение':localizeBoardMessage(t.blocked))}</span></div>`:''}
       <div class="actions task-actions">
-        ${t.held && !busy && !t.needsDecision && !t.gitHandoff && ['To Do','In Progress',internalReviewStage].includes(t.status)?button('Продолжить работу','task-resume','play','small primary',{status:t.status}):''}
+        ${t.held && !busy && t.cardReset && !versions.length && [approvalStage,internalReviewStage].includes(t.status)?button('Начать заново','to-do','play','small primary'):
+          t.held && !busy && !t.needsDecision && !t.gitHandoff && ['To Do','In Progress',internalReviewStage].includes(t.status)?button('Продолжить работу','task-resume','play','small primary',{status:t.status}):''}
         ${!t.held && (t.activeAgentId||t.runPhase||['To Do','In Progress',internalReviewStage].includes(t.status))?button('Остановить','task-pause','pause','small danger'):''}
         ${button('Переместить…','task-route','arrow','small')}${controls}
       </div>

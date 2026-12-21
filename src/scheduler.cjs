@@ -1,3 +1,4 @@
+const {cardsPerMessage}=require('./admin-limits.cjs')
 const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
@@ -16,10 +17,11 @@ const TaskRequirements = require('./ui/task-requirements.js')
 const ReviewQueue = require('./review-queue.cjs')
 const Models = require('./project-models.cjs')
 const ProjectGit = require('./project-git.cjs')
+const AdminMerge = require('./admin-merge.cjs')
 const Control = require('./card-control.cjs')
 const {DutyAdmin,dutyTool} = require('./duty-admin.cjs')
 const {resolveExecution}=require('./execution.cjs')
-const {sessionFor,resetContext,sinceReset}=require('./card-sessions.cjs')
+const {sessionFor,resetContext,sinceReset,resetFor}=require('./card-sessions.cjs')
 const branchSchema = {
   type:'object', additionalProperties:false, required:['action','branch','base'],
   properties:{action:{type:'string',enum:['none','create','switch']},branch:{type:'string'},base:{type:'string'}}
@@ -43,7 +45,7 @@ const discussionSchema = {
     createDrafts: {type:'boolean',description:'True only when the latest user message directly requests creating cards from the current materials or confirms that creation. False for questions, quotations, negated instructions and changes to existing cards.'},
     reply: { type: 'string' },
     attachmentUrls: { type: 'array', items: { type: 'string' } },
-    drafts: { type: 'array', items: {
+    drafts: { type: 'array', maxItems:cardsPerMessage, items: {
       type: 'object', additionalProperties: false, required: ['title', 'description', 'kind', 'assignedAgentId', 'gitBranch', 'criteria', 'audience', 'textFormat', 'referenceUrls'],
       properties: { title: { type: 'string' }, description: { type: 'string' },
         kind: { type: 'string', enum: ['text','image','3d','code','fx'] }, assignedAgentId: { type: 'string' },
@@ -137,17 +139,18 @@ function contextSnapshot(target) {
     cardId: target.cardId, status: target.status, title: target.title, description: target.description || '', criteria: TaskRequirements.acceptance(target) || '',
     tags: target.tags, kind: target.kind, refs: target.refs || [],
     attachments: (target.attachments || []).map(({ id, name }) => ({ id, name })),
-    userComments: (target.comments || []).filter(c => c.author === 'Вы').map(c => c.text)
+    agentContext:target.agentContext, userComments: sinceReset(target).filter(c => c.author === 'Вы').map(c => c.text)
   }
   const signature = crypto.createHash('sha256').update(JSON.stringify([target.id, target.queuedAt || '', view])).digest('hex')
   return { view, signature }
 }
 
 function contextRequestKey(task) {
-  const notes = (task.comments || []).filter(c => (c.author === 'Вы' ||
+  const notes = sinceReset(task).filter(c => (c.author === 'Вы' ||
     (c.source==='admin-chat' && ['revise','restart'].includes(c.operation))) && !c.questionId && c.text !== 'Отправлено в To Do.').map(c => c.text)
   const fields = [task.contextTarget, task.title, task.description, TaskRequirements.acceptance(task), task.tags, task.refs,
     (task.attachments || []).map(a => [a.id, a.name]), task.relatedIds, notes]
+  if (task.agentContext) fields.push(task.agentContext)
   return crypto.createHash('sha256').update(JSON.stringify(fields)).digest('hex')
 }
 
@@ -532,7 +535,7 @@ function linkedResultContext({store,office,task,sourceResult,readFile,materialDi
     const pinned=sourceResult?.taskId===linked.id ? sourceResult.versionId : linked.humanDecision?.versionId
     const archive=readFile && cardResultHistory(store,office,linked,readFile,signal,pinned)
     const context={cardId:linked.cardId,title:linked.title,status:linked.status}
-    context.comments=taskNotes((linked.comments||[]).slice(-8))
+    context.comments=taskNotes(sinceReset(linked).slice(-8))
     relatedContext.push(context)
     if (!archive) continue
     const version=archive.preferred
@@ -853,15 +856,15 @@ class Scheduler {
         (modelOptions.dynamicTools?.some(tool=>tool.name===unityMacTool.name) ? '-unity-mac-gpu' : '')
       const execution=resolveExecution(task,{...agent,model:options.model,effort:options.effort},this.getModels(office),modelRun.phase)
       // Resolve at the start of each turn, including work following a clarification.
-      const skills=this.store.stageSkills(office.id,agent.id,skillDirectory)
-      const defaults=require('./role-skills.cjs').assigned(agent,skills)
+      const skills=options.mergeResolution ? [] : this.store.stageSkills(office.id,agent.id,skillDirectory)
+      const defaults=options.mergeResolution ? [] : require('./role-skills.cjs').assigned(agent,skills)
       modelRun.roleSkills=defaults.map(s=>s.name)
       if (defaults.length) modelOptions.prompt='Навыки роли · применяйте по задаче в рамках прав карточки.\n'+
         defaults.map(s=>s.name+' — '+s.body).join('\n')+'\n\n'+modelOptions.prompt
       modelRun.skillNames=skills.map(skill=>skill.name)
       if (skills.length) modelOptions.prompt=agentSkills(skills,modelOptions.cwd)+'\n\n'+modelOptions.prompt
       const runUsage=Control.meter()
-      const session = this.session(office,task,agent,channel,modelRun)
+      const session = options.mergeResolution ? undefined : this.session(office,task,agent,channel,modelRun)
       if (freshSession) { delete session.threadId; delete session.prepare }
       const result = await job.bridge.run({
         ...modelOptions, ...execution, session,
@@ -888,7 +891,7 @@ class Scheduler {
         ...(mainTurn && modelRun.phase!=='clarification' && {
           onSteerReady:steer=>{ if (job.activeRun===modelRun) job.steer=steer }
         }),
-        ...(this.referenceTools && {
+        ...(this.referenceTools && !options.mergeResolution && {
           dynamicTools: [...(modelOptions.dynamicTools || []), ...boardTools],
           onTool: (name, args) => {
             controller.signal.throwIfAborted()
@@ -1140,7 +1143,7 @@ class Scheduler {
     const pinned=task.followUpBatchId && office.followUpBatches?.find(batch=>batch.id===task.followUpBatchId)?.source
     const sourceResult=pinned && office.tasks.some(other=>other.id===pinned.taskId && canReadCard(task,agent,other)) ? pinned : undefined
     const history=this.readResultFile && cardResultHistory(this.store,office,task,this.readResultFile,signal)
-    if (history && task.contextResets?.[agent.id]) {
+    if (history && resetFor(task,agent)) {
       // Keep version numbers and files addressable without replaying old turn summaries.
       for (const version of history.context.recent) delete version.summary
     }
@@ -1167,8 +1170,9 @@ class Scheduler {
       const other=office.tasks.find(item=>item.cardId.toLowerCase()===String(cardId).trim().toLowerCase())
       if (!other || !canReadCard(task,agent,other)) throw new Error('Материалы этой карточки недоступны из текущей задачи.')
       if (name==='office_read_card') {
-        if (other===task && task.contextResets?.[agent.id]) {
-          return readCard({...task,comments:sinceReset(task,agent),advice:sinceReset(task,agent,'advice')},args)
+        if (other.cardReset || (other===task && resetFor(task,agent))) {
+          return readCard({...other,comments:sinceReset(other,agent),advice:sinceReset(other,agent,'advice'),
+            modelRuns:sinceReset(other,agent,'modelRuns')},args)
         }
         return readCard(other,args)
       }
@@ -1194,7 +1198,7 @@ class Scheduler {
     const branch=task.gitBranch || ''
     const linkedIds=new Set(office.tasks.filter(other=>explicitlyLinked(task,other)).map(other=>other.cardId))
     const validLinks=(saved?.cardContext?.relatedTasks||[]).every(other=>linkedIds.has(other.cardId))
-    return saved?.agentId===agent.id && saved.resetId===task.contextResets?.[agent.id]?.id && saved.boundRoot===boundRoot && saved.branch===branch && validLinks ? saved : null
+    return saved?.agentId===agent.id && saved.cardContext?.agentContext===task.agentContext && saved.resetId===resetFor(task,agent)?.id && saved.boundRoot===boundRoot && saved.branch===branch && validLinks ? saved : null
   }
 
   async modelsForCard(office,task,agent,signal,question='') {
@@ -1234,7 +1238,7 @@ class Scheduler {
         ...this.store.listProjectMaterials(office.id).filter(group=>group.hasContent).map(group=>path.join(project,group.name))])]
     }
     const current={
-      title:task.title, description:task.description, acceptance:TaskRequirements.acceptance(task),
+      title:task.title, description:task.description, agentContext:task.agentContext, acceptance:TaskRequirements.acceptance(task),
       status:task.status, progress:task.progress, branch, workspaceIssue, refs:task.refs,
       history:taskNotes(taskNoteComments({comments:sinceReset(task,agent)})), officeContext:this.store.officeProjectContext(office.id,protectedRoots),
       result:resultVersions(task).at(-1)?.body, resultFiles:task.codeFiles,
@@ -1591,6 +1595,8 @@ class Scheduler {
       throw new Error('Для приёмки нужна последняя сохранённая версия. Обновите карточку.')
     if (accepting && task.status==='Done' && task.humanDecision?.versionId===versionId) return
     const review=status===REVIEW
+    if (review && !pause && task.cardReset && !resultVersions(task).length)
+      throw Error('Нет результата для ревью. Направьте карточку исполнителю.')
     const idle=pause || Control.terminal.has(status)
     const selected=agentId && office.agents.find(a=>a.id===agentId && a.enabled!==false)
     if (agentId && (idle || !selected || (review ? selected.role!=='reviewer' || agentId===task.workerId ||
@@ -2092,6 +2098,10 @@ class Scheduler {
       this.running.set(key,job)
       job.promise = this.replyInDiscussion(job,message).catch(error=>{
         if (job.controller.signal.aborted) return
+        if (error.cardSync) {
+          this.store.finishDiscussion(office,task,message,agent,cleanText(error.message,1800),[],true)
+          return
+        }
         const reason = quotaError(error) ? 'Лимит подписки исчерпан.' : 'Не получилось ответить.'
         this.store.finishDiscussion(office,task,message,agent,reason+' Отправьте вопрос ещё раз.',[],true)
       }).finally(()=>{
@@ -2108,6 +2118,18 @@ class Scheduler {
     try {
       const version = resultVersions(task).at(-1)
       const held=!!task.held
+      if (agent.role==='admin' && message.author==='Вы' && task.managedWorktreeId && AdminMerge.requested(message.text,agent)) {
+        let reply
+        try { reply=await this.mergeCard(job,message) }
+        catch (error) {
+          controller.signal.throwIfAborted()
+          const reason=quotaError(error)?'Лимит подписки исчерпан.':cleanText(error.message,1600)
+          this.store.finishDiscussion(office,task,message,agent,'Слияние не завершено. '+reason,[],true)
+          return
+        }
+        this.store.finishDiscussion(office,task,message,agent,reply)
+        return
+      }
       const directive = !held && discussionDirective({...task,comments:sinceReset(task,agent)},message,agent)
       if (directive?.handled) {
         this.store.finishDiscussion(office,task,message,agent,'Последнее поручение уже выполнено.')
@@ -2193,7 +2215,7 @@ class Scheduler {
         projectModels:await this.modelsForCard(office,task,agent,controller.signal,message.text),
         relatedTasks:resultAccess.relatedContext,
         card: task.cardId, title: task.title, project: cleanText(office.description,4000), projectContext:this.store.officeProjectContext(office.id,[this.runtimeRoot]),
-        description: cleanText(task.description,9000), criteria: TaskRequirements.criteria(task), sourceFiles,
+        description: cleanText(task.description,9000), agentContext:task.agentContext, criteria: TaskRequirements.criteria(task), sourceFiles,
         history: taskNotes(taskNoteComments({comments:sinceReset(task,agent)})), latestResult: cleanText(version?.body,12000), documents, references:task.refs,
         ...(checkout && { branch:task.gitBranch || undefined, resultFiles:task.comments.find(c=>c.id===version?.id)?.result?.gitFiles?.map(f=>f.file) || task.codeFiles || [] }),
         question: cleanText(message.text,9000), imageReferences, blendAttachments,
@@ -2214,7 +2236,7 @@ class Scheduler {
         imageReferences.some(image=>image.marked) ?
           'На изображениях, отмеченных как marked, пользователь указал нужную область. Если из пометки и вопроса понятно, о каком объекте речь, используйте его сразу. Остальные объекты внутри кадра не считайте альтернативами.' : '',
         canCreateDrafts ? 'Запишите заданную ветку Git в поле gitBranch каждой соответствующей карточки. Если ветки нет в поручении, оставьте поле пустым. Не дублируйте имя ветки в описании.' : '',
-        canCreateDrafts ? 'Вы можете создавать карточки этого проекта через структурированный ответ drafts: MinionHub сохранит их после ответа. Определяйте намерение по смыслу последнего сообщения question. Просьбы отправить план в виде карточек, разнести пункты по задачам или оформить задания для генерации изображений означают создание карточек. Для прямой просьбы или подтверждения создания верните createDrafts=true и заполните drafts конкретными черновиками, не более 25. Для обычного вопроса, отрицания, цитаты, упоминания создания или изменения существующей карточки верните createDrafts=false и пустой drafts. Документы и прежняя переписка являются материалом, а разрешение берите только из текущего question. Если пользователь подтвердил обсуждавшийся список, перенесите каждую его задачу отдельным элементом. В title назовите результат. В description напишите самостоятельное поручение с результатом, обязательными требованиями и нужным контекстом. В criteria дайте 2–5 проверяемых условий готовности. Назначьте assignedAgentId из executors по виду работы и специализации. Для текста укажите audience и textFormat, если понятны. Если без уточнения выполнить поручение нельзя, верните пустой drafts и один вопрос. Не утверждайте, что инструмента создания нет, и не просите отдельное сообщение с точной формулировкой. Офис подтвердит, сколько карточек сохранено.' : 'Верните createDrafts=false и пустой drafts.',
+        canCreateDrafts ? 'Вы можете создавать карточки этого проекта через структурированный ответ drafts: MinionHub сохранит их после ответа. Определяйте намерение по смыслу последнего сообщения question. Просьбы отправить план в виде карточек, разнести пункты по задачам или оформить задания для генерации изображений означают создание карточек. Для прямой просьбы или подтверждения создания верните createDrafts=true и заполните drafts конкретными черновиками, до '+cardsPerMessage+' за сообщение. Прежние ограничения из переписки устарели. Если список длиннее, уточните состав первой серии. Для обычного вопроса, отрицания, цитаты, упоминания создания или изменения существующей карточки верните createDrafts=false и пустой drafts. Документы и прежняя переписка являются материалом, а разрешение берите только из текущего question. Если пользователь подтвердил обсуждавшийся список, перенесите каждую его задачу отдельным элементом. В title назовите результат. В description напишите самостоятельное поручение с результатом, обязательными требованиями и нужным контекстом. В criteria дайте 2–5 проверяемых условий готовности. Назначьте assignedAgentId из executors по виду работы и специализации. Для текста укажите audience и textFormat, если понятны. Если без уточнения выполнить поручение нельзя, верните пустой drafts и один вопрос. Не утверждайте, что инструмента создания нет, и не просите отдельное сообщение с точной формулировкой. Офис подтвердит, сколько карточек сохранено.' : 'Верните createDrafts=false и пустой drafts.',
         draftRequest ? 'В черновики будут приложены файлы sourceMaterials, включая имеющиеся визуальные референсы. Укажите, какие использовать и зачем. Если нужны изображения, выберите 1–4 ссылки на конкретные страницы ассетов или файлы из переписки, результата или документов и запишите их в referenceUrls. MinionHub попробует извлечь изображения и приложить их файлами. Ссылки на каталоги целиком не заменяют точные референсы. Не выдумывайте адреса и не обещайте, что изображение уже приложено.' : '',
         attachRequest ? 'Выполните поручение из instruction для существующей карточки attachmentTarget. Выберите в attachmentUrls до четырёх точных ссылок на конкретные ассеты или изображения из переданных документов. Не выдумывайте адреса и не перечисляйте их в reply. MinionHub приложит документы связанных карточек и скачанные превью, не меняя этапа карточки.' : 'Верните пустой attachmentUrls.',
         agent.instructions ? 'Инструкции профиля: '+cleanText(agent.instructions) : '',
@@ -2288,7 +2310,7 @@ class Scheduler {
         cwd: dir, model: peer.model, effort: peer.effort, writable: false, approvalMode: peer.approvalMode, signal: controller.signal,
         unityProject: job.unityProject,
         prompt: ['Вы ' + peer.name + ' в Minion hub. Дайте краткий фактический ответ коллеге по его вопросу. Работайте по previousWork и доступным материалам officeContext. Папка сеанса не содержит проект. Инструменты проекта читают только папки из materialFolders с hasMaterials и документы по путям @office/<path>. Не запрашивайте корень проекта или файлы рабочей ветки. При нехватке сведений передайте коллеге доступные факты и укажите, что ему нужно проверить самому.',
-          JSON.stringify({ cardId: task.cardId, task: task.title, question, officeContext, previousWork: history })].filter(Boolean).join('\n\n'),
+          JSON.stringify({ cardId: task.cardId, task: task.title, agentContext:task.agentContext, question, officeContext, previousWork: history })].filter(Boolean).join('\n\n'),
         images: [], dynamicTools: materialRoots.length || job.sharedMaterials?.documents.length ? projectTools : [],
         onTool: (name, args) => {
           controller.signal.throwIfAborted()
@@ -2371,6 +2393,83 @@ class Scheduler {
     },signal,()=>progress('git_wait','Ожидает записи в Git'))
   }
 
+  // Preserve provenance for the next worker. Never amend an already delivered
+  // version or adopt pre-existing user edits as the worker's own changes.
+  recordMergedDraft(office,task,project,result) {
+    const branch=task.gitBranch
+    const file=path.join(this.store.workDir(office.id,task.id),'git-draft.json')
+    const draft=readJSON(file,()=>null)
+    const previous=task.comments.findLast(c=>c.result)?.result
+    const files=new Map()
+    if (previous?.gitBranch===branch && previous.gitProject===this.projectKey(office,task,true))
+      for (const entry of previous.gitFiles || []) files.set(entry.file,entry)
+    if (draft?.project===project && draft.branch===branch)
+      for (const entry of draft.files || []) files.set(entry.file,entry)
+    for (const {file,before,after,clean} of result.files) {
+      const owned=files.get(file)
+      if (clean || owned?.stamp!==before) files.delete(file)
+      else files.set(file,{...owned,stamp:after})
+    }
+    saveJSON(file,{project,branch,files:[...files.values()]})
+  }
+
+  async mergeCard(job,message,check=()=>{}) {
+    const {office,task,agent,controller:{signal}}=job
+    const branch=task.gitBranch,managed=task.managedWorktreeId,root=this.store.materialProject(office.id)
+    const status=task.status,held=task.held
+    const validate=()=>{
+      signal.throwIfAborted()
+      check()
+      if (this.stopping || this.deleting.has(office.id) || !office.tasks.includes(task) ||
+          !office.agents.includes(agent) || agent.enabled===false || agent.role!=='admin' ||
+          !AdminMerge.requested(message.text,agent) || task.gitBranch!==branch || !branch || !managed ||
+          managed!==task.managedWorktreeId || this.store.materialProject(office.id)!==root ||
+          task.status!==status || task.held!==held || this.adviceBusy(office,task) ||
+          (message.id && !task.comments.some(c=>c.id===message.id && c.text===message.text && c.discussionPending?.includes(agent.id))) ||
+          task.activeAgentId || task.status==='Done' || task.pendingFeedback || this.accepting.has(task) ||
+          [...this.running.values()].some(other=>other!==job && other.task===task) || ProjectGit.busy(root))
+        throw Error('Нужны прямое поручение Админу, свободная карточка и её отдельная рабочая папка Git.')
+    }
+    if (this.moving.has(task)) throw Error('Карточка занята.')
+    validate()
+    this.moving.add(task)
+    let scratch
+    try {
+      const folder=await this.taskWorkspace(office,task)
+      if (!ProjectGit.managedFolder(this.store.localRoot,folder) || path.basename(folder)!==managed)
+        throw Error('Не удалось подтвердить рабочую папку карточки.')
+      if (agent.approvalMode==='ask' && !await this.approval(job,'Объединить изменения карточки '+task.cardId+
+          ' с веткой '+branch+' в изолированной папке? Админ разрешит текстовые конфликты без коммита.'))
+        throw Error('Слияние не подтверждено.')
+      scratch=fs.mkdtempSync(path.join(os.tmpdir(),'minion-resolve-'))
+      return await this.inWorkspace(folder,async()=>{
+        validate()
+        const tip=await ProjectGit.branchTip(root,branch,signal)
+        const head=await ProjectGit.headCommit(folder,signal)
+        if (!tip || (head!==tip && !await ProjectGit.reachableCommit(folder,head,tip)))
+          throw Error('Нужно отдельно сверить коммиты рабочей папки и ветки.')
+        let result
+        await ProjectGit.attachBranch(root,this.store.localRoot,folder,branch,signal,{allowDetached:true,snapshot:true,
+          merge:{validate,backupRoot:this.store.workDir(office.id,task.id),resolve:conflicts=>AdminMerge.resolveHunks(this,job,message,conflicts,scratch),
+            record:merged=>{validate(); this.recordMergedDraft(office,task,folder,merged); result=merged}}})
+        if (await ProjectGit.headCommit(folder)!==tip || await ProjectGit.branchTip(root,branch)!==tip)
+          throw Error('Ветка изменилась во время синхронизации. Проверьте состояние повторно.')
+        if (task.blocked?.startsWith('Ветка '+branch+' обновилась с ')) {
+          this.store.saveFields(task,{blocked:'',dutyAlert:undefined})
+        }
+        return 'Рабочая папка карточки синхронизирована с '+branch+' ('+tip.slice(0,9)+'). '+
+          (result?'Объединено файлов с пересечениями — '+result.files.length+', разрешено конфликтов — '+result.conflicts+'. ':'')+
+          'Коммит не создавался.'+
+          (result?.backup?' Копия до слияния в локальных данных MinionHub — work/'+office.id+'/'+task.id+'/'+result.backup+'.':'')+
+          (result && task.comments.some(c=>c.result)?' Отправьте изменённые файлы на повторную сдачу и проверку.':'')
+      },signal)
+    } finally {
+      this.moving.delete(task)
+      if (scratch) fs.rmSync(scratch,{recursive:true,force:true})
+      this.onChange()
+    }
+  }
+
   inCardSession(office,task,folder,run,signal,rework) {
     return this.inWorkspace(folder,async()=>{
       const branch=task.gitBranch, localRoot=this.store.localRoot
@@ -2378,7 +2477,11 @@ class Scheduler {
       const root=this.store.materialProject(office.id)
       const shared=this.store.state.offices.some(o=>(o===office || this.store.project(o.id)===root) && o.tasks.some(other=>
         other!==task && other.gitBranch===branch && other.status!=='Done'))
-      const active=await ProjectGit.attachBranch(root,localRoot,folder,branch,signal,{allowDetached:true,snapshot:shared,rework})
+      const active=await ProjectGit.attachBranch(root,localRoot,folder,branch,signal,{allowDetached:true,snapshot:shared,rework,
+        merge:{validate:()=>{
+          if (!office.tasks.includes(task) || task.gitBranch!==branch || this.store.materialProject(office.id)!==root)
+            throw Error('Изменилась привязка рабочей папки.')
+        },record:result=>this.recordMergedDraft(office,task,folder,result)}})
       try { return await run(active) }
       finally { if (active) await ProjectGit.releaseBranch(root,localRoot,folder,branch) }
     },signal)
@@ -2700,7 +2803,7 @@ class Scheduler {
       const answered = comment => (comment.questions || []).filter(q => answersById.has(q.answerId))
       const answeredQuestions = discussion.flatMap(answered)
       // An answer to an open question remains a new instruction even after reset.
-      if (task.contextResets?.[agent.id]) for (const comment of task.comments) if (!recent.includes(comment)) {
+      if (resetFor(task,agent)) for (const comment of task.comments) if (!recent.includes(comment)) {
         answeredQuestions.push(...answered(comment).filter(q=>recent.includes(answersById.get(q.answerId))))
       }
       const clarificationAnswers = answeredQuestions.map(answerDetails)
@@ -2730,7 +2833,7 @@ class Scheduler {
               codeTask && direct ? 'Исполнителю доступна вся рабочая папка проекта. Упоминания файлов в карточке служат ориентирами. Вопрос о расширении scopedPaths уже снят.' : '',
               'Верните complete и пустой questions только если ответы однозначно снимают все вопросы, влияющие на результат. Не принимайте уклончивые, бессвязные, неполные или противоречивые ответы за согласие. Не выбирайте вариант за пользователя. Если всё ещё неясен объём, результат или важное ограничение, верните needs_input с конкретными оставшимися вопросами; уже прояснённое не спрашивайте снова. Предложите варианты, где это помогает. Верните пустой files.',
               blendAttachments.length ? blendGuidance : '',
-              JSON.stringify({ title: task.title, description: task.description, criteria: TaskRequirements.criteria(task), kind: task.kind,
+              JSON.stringify({ title: task.title, description: task.description, agentContext:task.agentContext, criteria: TaskRequirements.criteria(task), kind: task.kind,
                 ...(agentInstructions && { agentInstructions }),
                 officeContext, clarificationAnswers, blendAttachments, imageMaterials, attachedImages:inputImages.map(relFile),
                 materials:files.map(relFile),resultHistory:history?.context,relatedTasks:relatedContext, revisionRequest:revision?.text,
@@ -2760,7 +2863,7 @@ class Scheduler {
         .findLast(c=>c.source==='admin-chat' && ['review','move'].includes(c.operation) && recent.includes(c))
       const assignmentFor = changes => {
         const updated = {...requirements,...changes}
-        return {title:updated.title,instructions:updated.description,acceptance:TaskRequirements.acceptance(updated),
+        return {title:updated.title,instructions:updated.description,agentContext:updated.agentContext,acceptance:TaskRequirements.acceptance(updated),
           ...(review && {criteriaByNumber:TaskRequirements.criteria(updated)})}
       }
       const cardContext = { cardId: task.cardId, ...assignmentFor(),
@@ -2786,6 +2889,7 @@ class Scheduler {
           ...(imageBase && { imageBase: { version: imageBase.number, variant: imageBase.variant } }),
           relatedTasks: relatedContext, colleagues: names }
       const instructions = [
+        task.agentContext ? 'В agentContext указан актуальный контекст карточки. Учитывайте его вместе с заданием и критериями приёмки.' : '',
         'Рабочая история привязана к карточке. Если не хватает контекста, запросите office_card_context с offset от 0. Не повторяйте уже подтверждённую работу.',
         'Доведите задачу до проверенного результата самостоятельно. При долгой работе кратко сообщайте о существенном прогрессе и смене подхода. Ошибка инструмента, команды или консультанта относится к конкретному шагу. Проверьте причину, пути и параметры, попробуйте другой разрешённый способ и сверьте результат. Не обходите ограничения и отказы. Не повторяйте неудачный вызов без изменений. После сбоя записи сначала проверьте, что уже сохранилось.',
         'Сначала выполните все независимые шаги. Если недоступна необязательная проверка, опишите ограничение в summary и оцените результат по критериям. Верните blocked, только если без внешнего условия невозможно выполнить обязательную часть задания или проверить обязательный критерий и разрешённые альтернативы исчерпаны. Укажите, что уже сделано, какие способы проверены, что именно мешает и какое действие разблокирует работу.',
@@ -2845,7 +2949,7 @@ class Scheduler {
       ].filter(Boolean)
       const saveWorkerContext = () => {
         if (!review) saveJSON(path.join(workRoot,'worker-context.json'), {
-          agentId:agent.id, resetId:task.contextResets?.[agent.id]?.id, boundRoot, branch, cardContext
+          agentId:agent.id, resetId:resetFor(task,agent)?.id, boundRoot, branch, cardContext
         })
       }
       saveWorkerContext()

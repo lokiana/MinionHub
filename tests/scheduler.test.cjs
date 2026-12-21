@@ -4143,3 +4143,394 @@ test('only a matching final human decision overrides a negative review',()=>{
   source.status='Awaiting Approval'
   assert.deepEqual(ready(),[])
 })
+
+test('admin plans branches outside drafts before checkout without changing Git or resuming work',async t=>{
+  const f=fixture(t)
+  const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  git('init','-qb','main')
+  git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','Initial')
+  git('branch','Mobs3DArt')
+  const original=git('worktree','list','--porcelain')
+  for (const status of ['Created','To Do','In Progress','Clarification','Review / Testing','Awaiting Approval']) {
+    const card=f.card({gitBranch:'planned',gitCreate:true})
+    Object.assign(card,{status,held:true})
+    const chat=adminChat(f,card,'Назначь ветку Mobs3DArt')
+    await assert.rejects(chat.manage('set_branch',{gitBranch:'Mobs3DArt'}),/прочитайте/)
+    await chat.read()
+    await assert.rejects(chat.manage('set_branch',{gitBranch:'../bad'}),/имя/)
+    const result=await chat.manage('set_branch',{gitBranch:'Mobs3DArt'})
+    assert.equal(result.exists,true)
+    assert.equal(card.gitBranch,'Mobs3DArt')
+    assert.equal(card.gitCreate,false)
+    assert.equal(card.status,status)
+    assert.equal(card.held,true)
+    await chat.read()
+    await assert.rejects(chat.manage('set_branch',{gitBranch:'other'}),/уже создана/)
+  }
+  const task=f.card()
+  const chat=adminChat(f,task,'Назначь ветку future')
+  const update=async()=>{await chat.read();return chat.manage('set_branch',{gitBranch:'future'})}
+  task.activeAgentId=f.office.agents[0].id
+  await assert.rejects(update(),/свободная/)
+  delete task.activeAgentId
+  task.managedWorktreeId='existing'
+  await assert.rejects(update(),/рабочая папка/)
+  delete task.managedWorktreeId
+  git('branch','task/'+task.id)
+  await assert.rejects(update(),/уже создана/)
+  git('branch','-D','task/'+task.id)
+  assert.equal((await update()).exists,false)
+  assert.equal(task.gitBranch,'future')
+  assert.equal(git('branch','--list','future'),'')
+  assert.equal(git('worktree','list','--porcelain'),original)
+  assert.equal(f.calls.length,0)
+})
+
+test('admin replaces the card brief and resets all conversations separately from result deletion',async t=>{
+  const f=fixture(t),task=f.card()
+  const [a,b]=f.office.agents
+  const session=agent=>f.scheduler.session(f.office,task,agent,'work')
+  session(a).opened('old',{})
+  markReviewed(task)
+  f.scheduler.hold(task,'Пауза')
+  const chat=adminChat(f,task,'Обнови контекст карточки')
+  await chat.read()
+  await chat.manage('edit',{agentContext:'Только иллюстрации'})
+  assert.equal((await chat.read()).agentContext,'Только иллюстрации')
+  assert.equal(session(a).threadId,'old')
+  await chat.manage('reset_card_context',{agentContext:'Без текста'})
+  assert.equal(session(a).threadId,undefined)
+  assert.equal(task.agentContext,'Без текста')
+  assert.equal(resultVersions(task).length,1)
+  assert.deepEqual(require('../src/card-sessions.cjs').sinceReset(task,b),[])
+  assert.equal(task.held,true)
+  await chat.read()
+  await chat.manage('edit',{agentContext:''})
+  assert.equal(task.agentContext,'')
+  assert.equal(f.calls.length,0)
+})
+
+test('admin clears selected versions and pinned copies together, preserves manual inputs and delivers fresh context',async t=>{
+  const f=fixture(t,null,{readResultFile:()=>{throw Error('old file')}})
+  const source=f.card(),task=f.card(),dependent=f.card()
+  const {store,office,scheduler}=f
+  const file=path.join(f.project,'input.txt')
+  fs.writeFileSync(file,'example')
+  const add=(task,output,name)=>store.addFile(office.id,task.id,file,name,output)
+  const output=add(source,true,'generated.txt')
+  markReviewed(source)
+  source.status='Awaiting Approval'
+  const pin={id:source.id,cardId:source.cardId,versionId:'delivery'}
+  for (const card of [task,dependent]) {
+    card.status='Created'
+    card.afterReview=[{id:source.id,cardId:source.cardId}]
+    store.attachReviewInputs(office,card,[pin])
+  }
+  const cache=path.join(store.workDir(office.id,task.id),'worker-context.json')
+  fs.writeFileSync(cache,JSON.stringify({cardContext:{instructions:'OLD_INSTRUCTIONS'}}))
+  const pinned=store.file(office.id,dependent.id,dependent.attachments[0].id,'input')
+  const manual=add(task,false,'manual.txt')
+  const generated=add(task,true,'old-image.png')
+  const markup=add(task,false,'marked.png')
+  markup.markupOf=generated.id
+  const stale=[pinned,cache,store.file(office.id,source.id,output.id,'output'),store.file(office.id,task.id,generated.id,'output'),
+    store.file(office.id,task.id,markup.id,'input')]
+  const old=store.addComment(task,'Вы','OLD_NOTE')
+  old.imageBase={fileId:generated.id}
+  old.markupIds=[markup.id]
+  old.discussionPending=['previous']
+  task.advice=[{id:'a',answer:'OLD_ADVICE'}]
+  task.modelRuns=[{id:'r',summary:'OLD_RUN'}]
+  markReviewed(task)
+  task.comments.find(c=>c.result).result.body='OLD_DELIVERY'
+  task.comments.find(c=>c.source==='review').text='OLD_REVIEW'
+  Object.assign(task,{status:'Review / Testing',reviewProgress:{count:1},revisionRequest:old.id,latestBatch:'reviewed',
+    agentContext:'Новый замысел',attempts:3,needsDecision:true})
+  for (const card of [task,source,dependent]) scheduler.hold(card,'Пауза')
+  let confirmation
+  const chat=adminChat(f,task,'Удали старые поколения',{confirmCleanup:async detail=>{confirmation=detail;return true}})
+  const clear=()=>chat.tools.call('office_clear_results',{cardIds:[task.cardId,source.cardId]})
+  await chat.read()
+  await assert.rejects(clear(),/прочитайте/)
+  await chat.read('overview',{cardId:source.cardId})
+  const result=JSON.parse(await clear())
+  assert.ok(confirmation.includes(dependent.cardId))
+  assert.equal(result.remainingFiles,0)
+  assert.equal(result.cards.length,3)
+  assert.equal(result.cards.reduce((sum,c)=>sum+c.versions,0),2)
+  assert.ok(stale.every(file=>!fs.existsSync(file)))
+  assert.deepEqual(task.attachments,[manual])
+  assert.deepEqual(dependent.attachments,[])
+  assert.deepEqual(dependent.reviewInputs,[])
+  assert.equal(task.afterReview[0].id,source.id)
+  assert.equal(task.status,'Review / Testing')
+  assert.equal(task.held,true)
+  assert.equal(task.reviewProgress,undefined)
+  assert.equal(task.revisionRequest,undefined)
+  assert.equal(task.attempts,0)
+  assert.equal(resultVersions(task).length,0)
+  assert.equal(f.calls.length,0)
+  const agent=office.agents.find(a=>a.role==='worker')
+  const access=scheduler.resultAccess(office,task,agent,new AbortController().signal)
+  for (const section of ['discussion','advice','runs','versions'])
+    assert.deepEqual(JSON.parse(await access.call('office_read_card',{section})).items,[])
+  await assert.rejects(access.call('office_read_card_file',{kind:'output',id:generated.id}),/отсутствует/)
+  await scheduler.tick()
+  assert.equal(f.calls.length,0)
+  await assert.rejects(scheduler.route(office,task,{status:'Review / Testing',resume:true}),/Нет результата/)
+  await scheduler.route(office,source,{status:'To Do'})
+  await scheduler.tick()
+  assert.equal(f.calls.length,1,source.blocked)
+  assert.equal(source.status,'Review / Testing',source.blocked)
+  source.status='Awaiting Approval'
+  source.comments.push({id:'new-review',source:'review',outcome:'complete',text:'Approved'})
+  await scheduler.route(office,task,{status:'To Do'})
+  await scheduler.tick()
+  assert.equal(f.calls.length,2,task.blocked)
+  const prompt=f.calls[1].prompt
+  assert.ok(prompt.includes('Новый замысел'))
+  assert.ok(prompt.includes('manual.txt'))
+  assert.doesNotMatch(prompt,/OLD_|old-image.png|marked.png|generated.txt/)
+})
+
+test('admin cleanup fails closed on cancellation, stale confirmation, busy cards and save errors',async t=>{
+  const f=fixture(t),task=f.card()
+  const file=path.join(f.project,'old.txt')
+  fs.writeFileSync(file,'old')
+  const record=f.store.addOutput(f.office.id,task.id,file,'old.txt')
+  const saved=f.store.file(f.office.id,task.id,record.id,'output')
+  f.scheduler.hold(task,'Пауза')
+  let confirm=()=>false
+  const chat=adminChat(f,task,'Удали результат',{confirmCleanup:()=>confirm()})
+  for (const extra of [{admin:false},{consultation:{task,project:f.project}}]) {
+    assert.ok(!adminChat(f,task,undefined,extra).tools.tools.some(tool=>tool.name==='office_clear_results'))
+  }
+  const clear=async()=>{await chat.read();return chat.tools.call('office_clear_results',{cardIds:[task.cardId]})}
+  await assert.rejects(clear(),/не подтверждено/)
+  confirm=()=>{task.description='new assignment';return true}
+  await assert.rejects(clear(),/прочитайте|изменил/)
+  confirm=()=>true
+  task.activeAgentId=f.office.agents[0].id
+  await assert.rejects(clear(),/свободная/)
+  delete task.activeAgentId
+  const before=JSON.stringify(task)
+  const save=f.store.save
+  f.store.save=()=>{throw Error('disk full')}
+  try { await assert.rejects(clear(),/disk full/) } finally {f.store.save=save}
+  assert.equal(JSON.stringify(task),before)
+  assert.equal(fs.readFileSync(saved,'utf8'),'old')
+})
+
+async function mergeFixture(t,execute) {
+  const Git=require('../src/project-git.cjs')
+  const f=fixture(t,execute)
+  const git=(cwd,...args)=>require('node:child_process').execFileSync('git',args,{cwd,encoding:'utf8'}).trim()
+  const main=(...args)=>git(f.project,...args)
+  main('init','-qb','feature')
+  main('config','user.name','Test')
+  main('config','user.email','test@example.invalid')
+  const save=(root,file,text)=>fs.writeFileSync(path.join(root,file),text)
+  for(const name of ['effect.txt','same.txt','local.txt','staged.txt']) save(f.project,name,'top\nunchanged\nbase\n')
+  main('add','.')
+  main('commit','-qm','Initial')
+  const task=f.card({kind:'fx',tags:['FX'],gitBranch:'feature'})
+  task.status='Created'
+  const {folder}=await Git.cardWorktree({root:f.project,localRoot:f.store.localRoot,officeId:f.office.id,
+    taskId:task.id,name:task.gitBranch})
+  task.branchWorkspace=task.gitBranch
+  task.managedWorktreeId=path.basename(folder)
+  const work=(...args)=>git(folder,...args)
+  const base=work('rev-parse','HEAD')
+  const write=(file,text)=>save(folder,file,text)
+  const read=file=>fs.readFileSync(path.join(folder,file),'utf8')
+  write('effect.txt','top\nunchanged\nlocal\n')
+  write('same.txt','identical\n')
+  write('local.txt','mine\n')
+  write('staged.txt','staged\n')
+  work('add','staged.txt')
+  write('staged.txt','unstaged\n')
+  write('untracked.txt','keep')
+  const advance=(text='top\nunchanged\nbranch\n')=>{
+    save(f.project,'effect.txt',text)
+    save(f.project,'same.txt','identical\n')
+    main('commit','-qam','Branch update')
+    return main('rev-parse','HEAD')
+  }
+  const sync=(merge)=>Git.attachBranch(f.project,f.store.localRoot,folder,'feature',undefined,{allowDetached:true,merge})
+  const discuss=async(text='@Админ помержи локальную копию файлов с веткой.')=>{
+    f.store.sendComment(task,{text,discuss:true})
+    await f.scheduler.tick()
+    return task.comments.at(-1)
+  }
+  return {...f,Git,main,work,base,advance,write,read,sync,discuss,folder,task}
+}
+
+test('three-way checkout merges independent lines, carries matching drafts and preserves the partial index',async t=>{
+  const f=await mergeFixture(t)
+  const tip=f.advance('incoming\nunchanged\nbase\n')
+  const draft=path.join(f.store.workDir(f.office.id,f.task.id),'git-draft.json')
+  const files=await Promise.all(['same.txt','effect.txt'].map(async file=>({file,stamp:await f.Git.fileStamp(f.folder,file)})))
+  fs.writeFileSync(draft,JSON.stringify({branch:'feature',project:f.folder,files}))
+  let called=false
+  await f.scheduler.inCardSession(f.office,f.task,f.folder,async active=>{
+    called=true
+    assert.equal(active,'')
+    assert.equal(f.work('rev-parse','HEAD'),tip)
+    assert.equal(f.read('effect.txt'),'incoming\nunchanged\nlocal\n')
+  },new AbortController().signal)
+  assert.ok(called)
+  assert.equal(f.work('show',':staged.txt'),'staged')
+  assert.equal(f.read('staged.txt'),'unstaged\n')
+  assert.equal(f.read('local.txt'),'mine\n')
+  assert.equal(f.read('untracked.txt'),'keep')
+  assert.equal(f.work('diff','--name-only','--','same.txt'),'')
+  assert.deepEqual(JSON.parse(fs.readFileSync(draft)).files,[{file:'effect.txt',stamp:await f.Git.fileStamp(f.folder,'effect.txt')}])
+  assert.equal(f.main('status','--porcelain'),'')
+  assert.equal(f.calls.length,0)
+})
+
+test('card Admin resolves hunks before checkout, only on an explicit merge request',async t=>{
+  const f=await mergeFixture(t,opts=>{
+    assert.equal(opts.mergeResolution,true)
+    assert.equal(opts.session,undefined)
+    assert.equal(opts.writable,false)
+    assert.equal(f.work('rev-parse','HEAD'),f.base)
+    assert.equal(f.read('same.txt'),'identical\n')
+    const {conflicts}=JSON.parse(opts.prompt)
+    assert.equal(conflicts.length,1)
+    assert.deepEqual([conflicts[0].local,conflicts[0].base,conflicts[0].branch],['local\n','base\n','branch\n'])
+    return {text:JSON.stringify({resolutions:[{id:1,text:'local and branch\n'}],reason:''})}
+  })
+  const tip=f.advance()
+  for (const text of ['@Админ что за конфликт?','@Админ не мержи локальную копию с веткой.']) {
+    const reply=await f.discuss(text)
+    assert.equal(reply.failed,true)
+    assert.match(reply.text,/Конфликт в effect.txt/)
+    assert.equal(f.calls.length,0)
+    assert.equal(f.work('rev-parse','HEAD'),f.base)
+  }
+  const reply=await f.discuss()
+  assert.match(reply.text,/разрешено конфликтов — 1/)
+  const backup=reply.text.match(/work\/[^ ]+\/minion-merge-\w+/)[0]
+  const folder=path.join(f.store.localRoot,backup)
+  const manifest=JSON.parse(fs.readFileSync(path.join(folder,'manifest.json')))
+  assert.equal(manifest.head,f.base)
+  assert.equal(manifest.tip,tip)
+  assert.equal(fs.readFileSync(path.join(folder,'original-'+manifest.files.indexOf('effect.txt')),'utf8'),'top\nunchanged\nlocal\n')
+  assert.equal(f.calls.length,1)
+  assert.equal(f.read('effect.txt'),'top\nunchanged\nlocal and branch\n')
+  assert.equal(f.work('rev-parse','HEAD'),tip)
+  assert.equal(f.main('rev-parse','HEAD'),tip)
+  assert.equal(f.main('status','--porcelain'),'')
+  assert.equal(f.task.status,'Created')
+  assert.equal(f.work('show',':staged.txt'),'staged')
+})
+
+test('office Admin resolves conflicts without starting held cards or updating the shared ref',async t=>{
+  const f=await mergeFixture(t,()=>({text:JSON.stringify({resolutions:[{id:1,text:'both\n'}],reason:''})}))
+  const tip=f.advance()
+  f.scheduler.hold(f.task,'Пауза')
+  const question=adminChat(f,f.task,'Есть конфликт с веткой?')
+  await question.read()
+  await assert.rejects(question.manage('merge_branch'),/поручение/)
+  const chat=adminChat(f,f.task,'Разреши конфликты в '+f.task.cardId)
+  await chat.read()
+  const reply=await chat.manage('merge_branch')
+  assert.equal(reply.held,true)
+  assert.equal(f.task.status,'Created')
+  assert.equal(f.read('effect.txt'),'top\nunchanged\nboth\n')
+  assert.equal(f.main('rev-parse','HEAD'),tip)
+  assert.equal(f.calls.length,1)
+})
+
+test('three-way checkout rejects stale or incomplete resolutions, preserves local data and rolls back failed receipts',async t=>{
+  const f=await mergeFixture(t)
+  f.advance()
+  const local=f.read('effect.txt')
+  const answers=[{id:1,text:'both\n'}]
+  await assert.rejects(f.sync({resolve:()=>[]}),/Не все конфликты/)
+  await assert.rejects(f.sync({resolve:()=>[{id:1,text:'<<<<<<< CARD\n'}]}),/Недопустимый ответ/)
+  await assert.rejects(f.sync({resolve:()=>{f.write('effect.txt','user edit\n');return answers}}),/Изменился файл/)
+  assert.equal(f.read('effect.txt'),'user edit\n')
+  f.write('effect.txt',local)
+  await assert.rejects(f.sync({resolve:()=>answers,record:()=>{throw Error('save failed')}}),/save failed/)
+  assert.equal(f.work('rev-parse','HEAD'),f.base)
+  assert.equal(f.read('effect.txt'),local)
+  assert.equal(f.read('same.txt'),'identical\n')
+  assert.equal(f.work('show',':staged.txt'),'staged')
+  await assert.rejects(f.sync({resolve:()=>{f.advance('new tip\n');return answers}}),/Состояние Git изменилось/)
+  assert.equal(f.read('effect.txt'),local)
+  assert.equal(f.work('rev-parse','HEAD'),f.base)
+})
+
+test('three-way checkout never overwrites binary or overlapping staged files',async t=>{
+  const f=await mergeFixture(t)
+  f.advance()
+  const raw=Buffer.from([1,0,2,0,3])
+  f.write('effect.txt',raw)
+  await assert.rejects(f.sync(),/Двоичный/)
+  f.work('add','effect.txt')
+  await assert.rejects(f.sync(),/индексе/)
+  assert.deepEqual(fs.readFileSync(path.join(f.folder,'effect.txt')),raw)
+  assert.equal(f.work('rev-parse','HEAD'),f.base)
+})
+
+test('card merge honors denial and cancellation before applying Admin answers',async t=>{
+  const ready=Promise.withResolvers(),reply=Promise.withResolvers()
+  const f=await mergeFixture(t,()=>{ready.resolve();return reply.promise})
+  const admin=f.office.agents.find(a=>a.role==='admin')
+  f.advance()
+  admin.approvalMode='ask'
+  const first=f.discuss()
+  for(let n=0;!f.scheduler.pending.size && n<200;n++) await new Promise(resolve=>setTimeout(resolve,10))
+  assert.equal(f.scheduler.pending.size,1)
+  f.scheduler.decideApproval(f.scheduler.pending.keys().next().value,false)
+  assert.match((await first).text,/не подтверждено/)
+  assert.equal(f.calls.length,0)
+  admin.approvalMode='auto'
+  const controller=new AbortController()
+  const chat=adminChat(f,f.task,'Разреши конфликты с веткой в '+f.task.cardId,{signal:controller.signal})
+  await chat.read()
+  const pending=chat.manage('merge_branch')
+  await ready.promise
+  controller.abort()
+  reply.resolve({text:JSON.stringify({resolutions:[{id:1,text:'both\n'}],reason:''})})
+  await assert.rejects(pending,{name:'AbortError'})
+  assert.equal(f.work('rev-parse','HEAD'),f.base)
+  assert.equal(f.read('effect.txt'),'top\nunchanged\nlocal\n')
+  assert.equal(f.scheduler.moving.size,0)
+})
+
+test('three-way checkout preserves CRLF and uses one complete set of Admin answers',async t=>{
+  const f=await mergeFixture(t)
+  f.work('config','core.autocrlf','true')
+  f.write('effect.txt','top\r\nunchanged\r\nlocal\r\n')
+  f.write('same.txt','local second\r\n')
+  const tip=f.advance()
+  await f.sync({resolve:conflicts=>{
+    assert.equal(conflicts.length,2)
+    return conflicts.slice().reverse().map(c=>({id:c.id,text:c.file+' resolved\n'}))
+  }})
+  assert.equal(f.work('rev-parse','HEAD'),tip)
+  assert.equal(f.read('effect.txt'),'top\r\nunchanged\r\neffect.txt resolved\r\n')
+  assert.equal(f.read('same.txt'),'same.txt resolved\r\n')
+})
+
+test('card discussion Admin can create 100 linked drafts and rejects a 101st in one batch',async t=>{
+  const f=fixture(t,opts=>{
+    assert.equal(opts.outputSchema.properties.drafts.maxItems,100)
+    assert.match(opts.prompt,/до 100 за сообщение/)
+    return {text:JSON.stringify({reply:'Готово',createDrafts:true,attachmentUrls:[],drafts})}
+  })
+  const task=f.card()
+  task.status='Created'
+  const drafts=Array.from({length:100},(_,i)=>({title:'Часть '+i,description:'Задание '+i,kind:'image',
+    criteria:['Виден результат'],assignedAgentId:'',gitBranch:'',audience:'',textFormat:'',referenceUrls:[]}))
+  f.store.sendComment(task,{text:'@Админ создай 100 задач',discuss:true})
+  const admin=f.office.agents.find(a=>a.role==='admin')
+  assert.throws(()=>f.store.finishDiscussion(f.office,task,task.comments.at(-1),admin,'Ответ',[...drafts,drafts[0]]),/до 100/)
+  assert.equal(f.office.tasks.length,1)
+  await f.scheduler.tick()
+  assert.equal(f.office.tasks.length,101,task.comments.at(-1).text)
+  assert.ok(f.office.tasks.slice(1).every(t=>t.status==='Created' && t.relatedIds.includes(task.id)))
+})

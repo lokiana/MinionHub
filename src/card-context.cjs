@@ -53,7 +53,7 @@ function readCard(task,args) {
   if (args.section==='runs') return JSON.stringify(page(runs,args.offset,16))
   if (args.section==='attachments') return JSON.stringify(page(attachments.map(({id,name,relativePath})=>({id,name,relativePath,kind:'input'})),args.offset,40))
   if (args.section==='versions') return JSON.stringify(page(versions.map((v,index)=>({version:index+1,time:v.time,author:v.author,fileCount:v.files.length})),args.offset,40))
-  return JSON.stringify({cardId:task.cardId,title:task.title,description:task.description,criteria:task.criteria,parameters:task.parameters,
+  return JSON.stringify({cardId:task.cardId,title:task.title,description:task.description,agentContext:task.agentContext,criteria:task.criteria,parameters:task.parameters,
     status:task.status,progress:task.progress,blocked:task.blocked,kind:task.kind,tags:task.tags,refs:task.refs,branch:task.gitBranch,
     assignedAgentId:task.assignedAgentId,workerId:task.workerId,reviewerId:task.reviewerId,humanDecision:task.humanDecision,
     sections:{discussion:discussion.length,advice:task.advice?.length||0,runs:runs.length,attachments:attachments.length,versions:versions.length}})

@@ -23,7 +23,7 @@ function sameInstructions(prompt,skills,channel) {
 // from an imported board. Only ids returned by this local app-server are used.
 function sessionFor(store,office,task,agent,channel,account,run) {
   const file=path.join(store.workDir(office.id,task.id),'codex-threads.json');
-  const reset=task.contextResets?.[agent.id]?.id;
+  const reset=resetFor(task,agent)?.id;
   // Resuming replays earlier prompts, including the complete skill instructions.
   const skills=store.activeSkills(office.id,agent.id).map(({id,name,description,body})=>[id,name,description,body]);
   const roleSkills=require('./role-skills.cjs').assigned(agent,store.activeSkills(office.id,agent.id));
@@ -56,7 +56,7 @@ function sessionFor(store,office,task,agent,channel,account,run) {
   return {
     threadId,prepare,
     opened(threadId,details) {
-      if (!threadId || task.contextResets?.[agent.id]?.id!==reset) throw new Error('Диалог агента изменился.');
+      if (!threadId || resetFor(task,agent)?.id!==reset) throw new Error('Диалог агента изменился.');
       // Another agent or the read-only advice chat can open while the RPC is pending.
       const index=read();
       if (index[key]?.threadId!==threadId) {
@@ -89,14 +89,19 @@ function resetContext(store,office,task,agentId,directive) {
   if (retained.length!==Object.keys(index).length) saveJSON(file,Object.fromEntries(retained));
 }
 
-function sinceReset(task,agent,field='comments') {
-  const items=task[field] || [];
-  const reset=task.contextResets?.[agent.id];
-  if (!reset) return items;
-  const marker=field==='comments'?reset.comment:reset.advice;
-  if (!marker) return items;
-  const pos=items.findIndex(c=>c.id===marker);
-  return pos>=0?items.slice(pos+1):items.filter(c=>c.time>reset.time);
+// A card-wide boundary also applies to agents assigned for the first time.
+function resetFor(task,agent) {
+  return (agent && task.contextResets?.[agent.id]) || task.cardReset;
 }
 
-module.exports={sessionFor,resetContext,sinceReset};
+function sinceReset(task,agent,field='comments') {
+  const items=task[field] || [];
+  const reset=resetFor(task,agent);
+  if (!reset) return items;
+  const marker=field==='comments'?reset.comment:reset[field];
+  if (!marker) return items;
+  const pos=items.findIndex(c=>c.id===marker);
+  return pos>=0?items.slice(pos+1):items.filter(c=>(c.time||c.startedAt)>reset.time);
+}
+
+module.exports={sessionFor,resetContext,sinceReset,resetFor};

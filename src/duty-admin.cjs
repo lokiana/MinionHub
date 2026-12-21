@@ -210,7 +210,7 @@ class DutyAdmin {
           cwd:this.scheduler.store.workDir(office.id,task.id),signal,chatOnly:true,dutyAdmin:true,writable:false,
           outputSchema:response,onUsage:(usage,id)=>job.guard.count(usage,id),
           prompt:JSON.stringify({cardId:task.cardId,title:task.title,description:task.description.slice(0,8000),
-            criteria:task.criteria,projectModels,agent:agent.name,review:job.review,question:question.slice(0,1500),
+            agentContext:task.agentContext,criteria:task.criteria,projectModels,agent:agent.name,review:job.review,question:question.slice(0,1500),
             history:sinceReset(task,agent).slice(-8).map(c=>({author:c.author,text:c.text.slice(0,800)}))})
         });
         if (!current()) return;
