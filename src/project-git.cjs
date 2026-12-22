@@ -100,6 +100,7 @@ async function checkout(root, name, create, signal, base='', {allowUntracked=fal
   });
 }
 function cardDirectory(root, localRoot, officeId, taskId, branch) {
+  root=fs.realpathSync.native(root);
   const identity=JSON.stringify([process.platform==='win32'?root.toLowerCase():root, officeId, taskId, branch]);
   const key=createHash('sha256').update(identity).digest('hex').slice(0,32);
   return path.join(fs.realpathSync.native(localRoot),'worktrees',key);
@@ -267,65 +268,104 @@ async function branchFolder(root,branch,signal,trees) {
   }
   return folder;
 }
+// Scheduling must claim a branch synchronously, before the next card is considered.
+// Linked checkouts have different .git files but share one common directory.
+function repositoryKey(root) {
+  let dir=path.join(root,'.git');
+  if (fs.statSync(dir).isFile()) {
+    const link=fs.readFileSync(dir,'utf8').trim().match(/^gitdir: (.+)$/);
+    if (!link) throw Error('Некорректная привязка рабочей папки Git.');
+    dir=path.resolve(root,link[1]);
+  }
+  const pointer=path.join(dir,'commondir');
+  if (fs.existsSync(pointer)) dir=path.resolve(dir,fs.readFileSync(pointer,'utf8').trim());
+  const common=fs.realpathSync.native(dir);
+  return process.platform==='win32'?common.toLowerCase():common;
+}
+
+async function provisionOnce(common,provision) {
+  const pending=(worktreeQueues.get(common) || Promise.resolve()).catch(()=>{}).then(provision);
+  worktreeQueues.set(common,pending);
+  try { return await pending; } finally { if (worktreeQueues.get(common)===pending) worktreeQueues.delete(common); }
+}
+
+function worktreeParent(root,localRoot) {
+  const parent=path.join(fs.realpathSync.native(localRoot),'worktrees');
+  const relative=path.relative(root,parent);
+  if (!relative || (!path.isAbsolute(relative) && relative!=='..' && !relative.startsWith('..'+path.sep)))
+    throw Error('Выберите папку репозитория вне родительской папки данных Minion Hub.');
+  fs.mkdirSync(parent,{recursive:true});
+  if (path.relative(parent,fs.realpathSync.native(parent))) throw Error('Недопустимая папка рабочих деревьев.');
+  return parent;
+}
+
+// A named branch has exactly one attached checkout, shared by every office and card.
+async function selectedBranch({root,localRoot,name,base,create,createIfMissing,canSwitch=()=>false,existing,signal}) {
+  checkName(name);
+  if (base) checkName(base);
+  const common=await commonDirectory(root,signal);
+  return provisionOnce(common,async()=>{
+    signal?.throwIfAborted();
+    const trees=await registeredTrees(root,signal);
+    const holders=trees.filter(t=>t.branch===name);
+    if (holders.length>1) throw Error('Ветка '+name+' открыта в нескольких папках. Оставьте одну рабочую папку этой ветки.');
+    const exists=holders.length || await branchTip(root,name,signal);
+    if (exists && create && !createIfMissing) throw Error('Ветка '+name+' уже существует. Выберите её без создания новой.');
+    if (holders.length) {
+      const folder=await branchFolder(root,name,signal,trees);
+      if (managedFolder(localRoot,folder)) throw Error('Ветка '+name+' занята старым рабочим деревом карточки: '+folder);
+      return {folder};
+    }
+    if (!exists && !create && !createIfMissing)
+      throw Error((existing?'Локальная ветка больше не существует: ':'Локальная ветка не найдена: ')+name);
+    const unborn=!exists && !(await branches(root,signal)).length;
+    if (!exists && createIfMissing && !unborn && canSwitch()) {
+      await checkout(root,name,true,signal,base);
+      return {folder:await branchFolder(root,name,signal),created:true,switched:true};
+    }
+    const parent=worktreeParent(root,localRoot);
+    const folder=path.join(parent,'branch-'+createHash('sha256').update(JSON.stringify([common,name])).digest('hex').slice(0,32));
+    if (fs.existsSync(folder)) throw Error('Проверьте папку ветки '+name+' перед повторным открытием: '+folder);
+    const args=['worktree','add','--no-guess-remote'];
+    if (exists) args.push(folder,name);
+    else if (unborn && !base) args.push('--orphan','-b',name,folder);
+    else args.push('--no-track','-b',name,folder,base?'refs/heads/'+base:'HEAD');
+    await git(root,args,signal);
+    return {folder:await branchFolder(root,name,signal),created:!exists};
+  });
+}
 async function cardWorktree({root,localRoot,officeId,taskId,name,create,createIfMissing=false,base,existing,managedId,parkNew=false,signal}) {
   repository(root);
-  const automatic='task/'+taskId;
-  checkName(name || automatic);
+  if (name && !existing) {
+    const tree=await selectedBranch({root,localRoot,name,base,create,createIfMissing,signal});
+    return {...tree,branch:name,base};
+  }
+  const branch=checkName(name || 'task/'+taskId);
   if (base) checkName(base);
   const common=await commonDirectory(root,signal);
   // Only worktree registration is serialized. Agents run concurrently once Git has reserved their branches.
   const provision=async()=>{
     signal?.throwIfAborted();
-    const branch=name || automatic;
-    const directory=b=>cardDirectory(root,localRoot,officeId,taskId,b);
-    const parent=path.dirname(directory(branch));
-    const relative=path.relative(root,parent);
-    if (!relative || (!path.isAbsolute(relative) && relative!=='..' && !relative.startsWith('..'+path.sep))) {
-      throw new Error('Выберите папку репозитория вне родительской папки данных Minion Hub.');
-    }
-    fs.mkdirSync(parent,{recursive:true});
-    if (path.relative(parent,fs.realpathSync.native(parent))) throw new Error('Недопустимая папка рабочих деревьев.');
+    const parent=worktreeParent(root,localRoot);
     const trees=await registeredTrees(root,signal);
-    const ownedFolder=directory(branch);
+    const ownedFolder=cardDirectory(root,localRoot,officeId,taskId,branch);
     const remembered=existing && managedId && /^[a-f0-9]{32}$/.test(managedId) ? path.join(parent,managedId) : ownedFolder;
     if (existing || trees.some(t=>!path.relative(t.folder,remembered)) || fs.existsSync(remembered)) {
       return {folder:await checkTree(root,remembered,branch,trees,signal,localRoot),branch,base};
     }
     const start=base?'refs/heads/'+base:'HEAD';
-    // Missing named targets belong to the main checkout. Reserve them once, inside
-    // the repository queue, then give each card its own detached checkout.
-    let newBranch=!name || (create && !createIfMissing);
-    let switched=false;
-    if (!newBranch && !await branchTip(root,branch,signal)) {
-      if (!createIfMissing) throw new Error('Локальная ветка не найдена: '+branch);
-      const head=trees.find(t=>!path.relative(t.folder,root));
-      if (head?.branch && !await branchTip(root,head.branch,signal)) {
-        // There is no commit to detach from in an empty repository.
-        newBranch=true;
-      } else {
-        await checkout(root,branch,true,signal,base);
-        switched=true;
-      }
-    }
     const folder=ownedFolder;
     const add=['worktree','add','--no-guess-remote'];
-    if (newBranch) {
-      const head=trees.find(t=>!path.relative(t.folder,root));
-      const unborn=head?.branch && !(await branches(root,signal)).includes(head.branch);
-      if (unborn && (!base || base===head.branch)) add.push('--orphan','-b',branch,folder);
-      else add.push('--no-track','-b',branch,folder,start);
-    } else {
-      add.push('--detach',folder,'refs/heads/'+branch);
-    }
+    const head=trees.find(t=>!path.relative(t.folder,root));
+    const unborn=head?.branch && !(await branches(root,signal)).includes(head.branch);
+    if (unborn && (!base || base===head.branch)) add.push('--orphan','-b',branch,folder);
+    else add.push('--no-track','-b',branch,folder,start);
     await git(root,add,signal);
-    if (!newBranch) fs.writeFileSync(folder+'.branch',branch);
     await checkTree(root,folder,branch,await registeredTrees(root),signal,localRoot);
-    if (newBranch && parkNew) await releaseBranch(root,localRoot,folder,branch);
-    return {folder,branch,base,switched};
+    if (parkNew) await releaseBranch(root,localRoot,folder,branch);
+    return {folder,branch,base};
   };
-  const pending=(worktreeQueues.get(common) || Promise.resolve()).catch(()=>{}).then(provision);
-  worktreeQueues.set(common,pending);
-  try { return await pending; } finally { if (worktreeQueues.get(common)===pending) worktreeQueues.delete(common); }
+  return provisionOnce(common,provision);
 }
 
 async function fileStamp(root,file) {
@@ -616,4 +656,4 @@ async function read(root,op,paths=[],signal) {
   if (op==='diff' || op==='staged') return (await git(root,['diff','--no-ext-diff','--no-textconv',...(op==='staged'?['--cached']:[]),'--',...paths],signal)).slice(0,32000);
   throw new Error('Неизвестная операция Git.');
 }
-module.exports={git,mutate,registeredTrees,draftFields,commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,commitArtifacts,publishReviewed,reviewedChanges,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,discardCardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};
+module.exports={repositoryKey,selectedBranch,git,mutate,registeredTrees,draftFields,commonDirectory,headCommit,releaseIdleWorktrees,managedFolder,parkedBranch,attachBranch,releaseBranch,branchFolder,workChanges,fileStamp,dirtySnapshot,deliveryFiles,acceptedCommit,commitArtifacts,publishReviewed,reviewedChanges,branchTip,reachableCommit,matchesCommittedFile,cardDirectory,cardWorktree,discardCardWorktree,repository,checkName,current,branches,changes,inspect,checkout,stage,commit,read,busy:root=>mutations.has(root)};

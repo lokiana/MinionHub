@@ -16,6 +16,7 @@ const { inspectBlend } = require('./blend-inspection.cjs')
 const TaskRequirements = require('./ui/task-requirements.js')
 
 const ReviewQueue = require('./review-queue.cjs')
+const TripoReuse = require('./tripo-reuse.cjs')
 const Tripo = require('./tripo-bridge.cjs')
 const AdminAttachments = require('./admin-attachments.cjs')
 const References = require('./reference-selection.cjs')
@@ -160,10 +161,11 @@ const reportSchema = {
 }
 const reviewSchema = {
   ...reportSchema,
-  properties: { ...reportSchema.properties, checks:{ type:'array', items:{ type:'object', additionalProperties:false,
+  properties: { ...reportSchema.properties, externalBlockers:{type:'array',items:{type:'string'}},
+    checks:{ type:'array', items:{ type:'object', additionalProperties:false,
     properties:{ number:{type:'integer'}, status:{type:'string',enum:['passed','failed','blocked']}, evidence:{type:'string'} },
     required:['number','status','evidence'] } } },
-  required:[...reportSchema.required,'checks']
+  required:[...reportSchema.required,'checks','externalBlockers']
 }
 const contextReportSchema = {
   ...reportSchema,
@@ -366,7 +368,7 @@ function inferredRefs(task, project) {
 
 function managedUnityCode(task, project, localRoot) {
   return process.platform==='darwin' && task.kind==='code' && !task.contextTarget &&
-    ProjectGit.managedFolder(localRoot,project) && isUnityProject(project)
+    (task.branchWorkspace || ProjectGit.managedFolder(localRoot,project)) && isUnityProject(project)
 }
 
 function codeRefs(task, project, branchNames=[], explicitOnly=false) {
@@ -444,41 +446,6 @@ function applyCode(project, cwd, scopes, baseline, materials, excluded) {
     throw err
   } finally { void removeScratch(os.tmpdir(), backups) }
   return changes
-}
-
-// Import a previous delivery from a legacy shared checkout into the card's own worktree.
-async function transferBranchDelivery(source,destination,branch,delivery,signal) {
-  const destChanges=new Map((await ProjectGit.changes(destination,[],signal)).map(row=>[row.file,row.code]))
-  const baseline=new Map(), scopes=[]
-  const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'minion-transfer-'))
-  try {
-    for (const {file,stamp} of delivery.gitFiles) {
-      if (await ProjectGit.fileStamp(source,file)!==stamp ||
-          !(stamp==='absent' || stamp.startsWith('file:') || stamp.startsWith('executable:'))) {
-        throw new Error('Файл предыдущей сдачи изменился. Сверьте его перед переносом: '+file)
-      }
-      const target=projectPath(destination,path.join(destination,file))
-      const before=await ProjectGit.fileStamp(destination,file)
-      if (before===stamp) continue
-      if (destChanges.has(file) || !await ProjectGit.matchesCommittedFile(source,'HEAD',{file,stamp:before},target)) {
-        throw new Error('В открытой ветке есть пересекающиеся изменения. Сверьте файл предыдущей сдачи: '+file)
-      }
-      if (before!=='absent') {
-        if (stamp!=='absent' && before.split(':')[0]!==stamp.split(':')[0]) {
-          throw new Error('У файла изменился режим доступа. Сверьте его перед переносом: '+file)
-        }
-        baseline.set(path.normalize(file),before.split(':')[1])
-      }
-      if (stamp!=='absent') {
-        copyFile(projectPath(source,path.join(source,file)),path.join(scratch,file))
-        if (await ProjectGit.fileStamp(scratch,file)!==stamp) throw new Error('Файл изменился при переносе: '+file)
-      }
-      scopes.push({rel:path.normalize(file)})
-    }
-    signal.throwIfAborted()
-    if (await ProjectGit.current(source,signal)!==branch) throw new Error('Ветка рабочей папки изменилась перед переносом результата.')
-    applyCode(destination,scratch,scopes,baseline,path.join(scratch,'.git'),[])
-  } finally { await removeScratch(os.tmpdir(),scratch) }
 }
 
 function parseReport(text) {
@@ -924,7 +891,7 @@ class Scheduler {
       // Codex binds dynamic tools at thread/start. A pre-upgrade or clarification
       // thread cannot acquire the macOS Editor tool through thread/resume.
       const channel=(job.discussion?'discussion':consultation?'peer':job.review?'review':'work') +
-        (modelOptions.dynamicTools?.some(tool=>tool.name===unityMacTool.name) ? '-unity-mac-gpu' : '') +
+        (modelOptions.dynamicTools?.some(tool=>tool.name===unityMacTool.name) ? '-unity-mac-status' : '') +
         (modelOptions.dynamicTools?.includes(Tripo.studioTool) ? '-tripo-studio' : modelOptions.dynamicTools?.includes(Tripo.tool) ? '-tripo' : '')
       const execution=resolveExecution(task,{...agent,model:options.model,effort:options.effort},this.getModels(office),modelRun.phase)
       // Resolve at the start of each turn, including work following a clarification.
@@ -1135,8 +1102,10 @@ class Scheduler {
     const artifacts=files.length ? this.resultArtifacts(office,task,files,root) : []
     let hash=reviewed ? await this.acceptGitResult(office,task,version,delivery,updateOpenBranch) : ''
     if (artifacts.length) {
-      hash=await this.inWorkspace(root,()=>this.withBranchLock(root,branch,()=>
-        ProjectGit.commitArtifacts(root,branch,version.id,task.title,delivery?.gitBaseCommit,artifacts,validate)))
+      const trees=task.managedWorktreeId===null && task.branchWorkspace===branch ? await ProjectGit.registeredTrees(root) : []
+      const checkout=trees.some(t=>t.branch===branch) ? await ProjectGit.branchFolder(root,branch,undefined,trees) : root
+      hash=await this.inWorkspace(checkout,()=>this.withBranchLock(root,branch,()=>
+        ProjectGit.commitArtifacts(checkout,branch,version.id,task.title,delivery?.gitBaseCommit,artifacts,validate)))
     }
     validate()
     return this.store.acceptResult(task,version.id,hash)
@@ -1201,8 +1170,9 @@ class Scheduler {
       const reviewed=managed && delivery.gitCommit
         ? {...this.reviewedDelivery(office,task,version,delivery),updateOpenBranch,validate:()=>this.store.currentResult(task,version.id,[AWAITING_APPROVAL])}
         : undefined
-      return this.writeCardBranch(office,task,root,
+      const hash=await this.writeCardBranch(office,task,root,
         ()=>this.saveGitResult(office,task,version,delivery,root),undefined,{reviewed})
+      return hash && hash.length<40 ? (await ProjectGit.git(root,['rev-parse','--verify',hash+'^{commit}'])).trim() : hash
     })
   }
 
@@ -1825,6 +1795,17 @@ class Scheduler {
       const record = this.live.get(participantId)
       if (record?.status === 'running') Object.assign(record, { action: 'wait', activity: 'Ожидает подтверждения', updatedAt: new Date().toISOString() })
       this.duty.approval(this.pending.get(id))
+      if (request?.kind==='unity' && job.unityStatus?.phase==='approval' && this.pending.has(id)) {
+        const status = job.unityStatus
+        const {reason,setting} = this.duty.describe(this.pending.get(id))
+        Object.assign(status,{reason,setting})
+        job.task.progress = status.message + '. ' + reason
+        if (record?.status==='running') record.activity = job.task.progress
+        // A pending tool call may outlive the agent's wait for its response.
+        // Notify the current turn once, even when it cannot poll yet.
+        if (job.steer) void Promise.resolve(job.steer(job.task.progress + ' Этот запрос не занимает слот Unity. ' +
+          'Для актуального состояния вызовите office_unity_check с operation Status. Не дублируйте запуск.')).catch(()=>{})
+      }
       this.onChange()
     })
   }
@@ -1843,6 +1824,84 @@ class Scheduler {
     if (!dir || !fs.existsSync(dir)) return ''
     const real = fs.realpathSync.native(dir)
     return crypto.createHash('sha256').update(process.platform === 'win32' ? real.toLowerCase() : real).digest('hex')
+  }
+
+  // Reserve the entire worker -> review -> rework cycle. Held cards and
+  // personal approvals do not occupy a branch or an executor slot.
+  branchOwners() {
+    const owners=new Map(), repositories=new Map()
+    const key=(office,branch)=>{
+      if (!repositories.has(office)) {
+        const root=this.store.project(office.id)
+        let repo
+        try { if (root) repo=ProjectGit.repositoryKey(root) } catch { /* checked again before checkout */ }
+        repositories.set(office,repo)
+      }
+      const repo=repositories.get(office)
+      return repo && JSON.stringify([repo,branch])
+    }
+    const claim=(office,task,branch)=>{
+      const id=key(office,branch)
+      if (id && !owners.has(id)) owners.set(id,task)
+    }
+    for (const job of this.running.values()) {
+      if (job.branch) claim(job.office,job.task,job.branch)
+    }
+    for (const office of this.store.state.offices) for (const task of office.tasks) {
+      if (!task.gitBranch || task.contextTarget) continue
+      if (this.accepting.has(task) || (!office.paused && task.projectLock && !task.held && !task.needsDecision && !task.gitHandoff &&
+          (task.status===REVIEW || (task.status===WORK && task.reworkPending)))) claim(office,task,task.gitBranch)
+    }
+    return {claim,owner:(office,branch)=>owners.get(key(office,branch))}
+  }
+
+  async checkLegacyCheckout(office,task,project,signal) {
+    const name=task.gitBranch
+    // Never strand uncommitted changes or unpublished commits in a legacy checkout.
+    const legacy=await this.taskWorkspace(office,task)
+    const tip=await ProjectGit.branchTip(project,name,signal)
+    const head=await ProjectGit.headCommit(legacy,signal)
+    if ((await ProjectGit.changes(legacy,[],signal)).length || !await ProjectGit.reachableCommit(project,head,tip))
+      throw Error('Есть отдельные изменения в изолированной папке карточки ('+head.slice(0,9)+'). Сверьте их с веткой '+name+' ('+(tip.slice(0,9)||'нет ветки')+') перед продолжением: '+legacy)
+  }
+
+  async prepareSelectedBranch(job,project,name,create,base) {
+    const {office,task,agent,controller:{signal}}=job
+    const existing=task.branchWorkspace===name
+    const createIfMissing=!existing && (!create || task.gitCreateIfMissing===true) &&
+      !job.review && agent.writable && !job.before?.reworkPending && !task.revisionRequest && !task.comments.some(c=>c.result)
+    const owner=this.branchOwners().owner(office,name)
+    if (owner && owner!==task) {
+      // A branch inferred from the brief becomes known only after planning.
+      task.gitBranch=name
+      task.gitCreate=!!create
+      if (base) task.gitBase=base
+      throw Object.assign(Error('Ветка '+name+' занята карточкой '+owner.cardId+'. Ожидает освобождения.'),{branchWait:true})
+    }
+    job.branch=name
+    if (!existing && create && !agent.writable) throw Error('Для создания запрошенной ветки выберите агента с правом записи.')
+    if (!existing && !job.review && agent.approvalMode==='ask' &&
+        !await this.approval(job,'Работать прямо в ветке '+name+(base?' от '+base:'')+'? Будут видны местные изменения.'+
+          (createIfMissing?' Если ветки нет, создать её и при свободной основной папке переключить её на новую ветку?':''),undefined,undefined,{kind:'worktree'}))
+      throw Error('Работа в ветке отклонена.')
+    if (existing && task.managedWorktreeId) await this.checkLegacyCheckout(office,task,project,signal)
+    const tree=await ProjectGit.selectedBranch({root:project,localRoot:this.store.localRoot,name,base,create:!existing && create,
+      createIfMissing,existing,signal,canSwitch:()=>![...this.running.values()].some(other=>other!==job &&
+        this.store.project(other.office.id)===project) && !this.accepting.size &&
+        !this.store.state.offices.some(o=>this.store.project(o.id)===project && o.tasks.some(t=>t!==task && t.projectLock))})
+    signal.throwIfAborted()
+    if (!existing || task.managedWorktreeId!==null) {
+      task.gitBranch=task.branchWorkspace=name
+      task.managedWorktreeId=null
+      delete task.worktreeBranch
+      task.gitCreate=false
+      delete task.gitCreateIfMissing
+      if (base) task.gitBase=base
+      this.log(task,'Git',(tree.created?'Создана локальная ветка ':'Рабочая ветка: ')+name+'.'+
+        (tree.switched?' Основная папка проекта переключена на неё.':''))
+      this.changed()
+    }
+    return tree.folder
   }
 
   async prepareWorktree(job,project) {
@@ -1871,18 +1930,10 @@ class Scheduler {
       if (name) ProjectGit.repository(project)
       return project
     }
-    const selectedBranch=!!name && task.worktreeBranch!==name
-    const existing=!!name && task.managedWorktreeId!==null && (task.branchWorkspace===name || task.worktreeBranch===name)
-    const createIfMissing=selectedBranch && !existing && (!create || task.gitCreateIfMissing===true) &&
-      !job.review && agent.writable && !job.before?.reworkPending && !task.revisionRequest && !task.comments.some(c=>c.result)
-    if (!existing && create && !agent.writable) throw new Error('Для создания запрошенной ветки выберите агента с правом записи.')
-    if (!existing && name && !job.review && agent.approvalMode==='ask' &&
-        !await this.approval(job,'Подготовить отдельное рабочее дерево для ветки '+name+(base?' от '+base:'')+'?'+
-          (createIfMissing?' Если ветки нет, создать её и переключить на неё основную папку проекта?':''),undefined,undefined,{kind:'worktree'})) {
-      throw new Error('Создание рабочего дерева отклонено.')
-    }
+    if (name && task.worktreeBranch!==name) return this.prepareSelectedBranch(job,project,name,create,base || task.gitBase || '')
+    const existing=!!name && task.worktreeBranch===name
     const restore=[]
-    if (!existing && !selectedBranch && task.kind==='code' && task.codeFiles?.length && (job.review || job.before.reworkPending || task.revisionRequest) &&
+    if (!existing && task.kind==='code' && task.codeFiles?.length && (job.review || job.before.reworkPending || task.revisionRequest) &&
         (!name || name===await ProjectGit.current(project,signal))) {
       // A card started by an older Hub may have delivered uncommitted changes in the main checkout.
       const saved=new Map(latestResults(task).map(f=>[path.normalize(f.relativePath || f.name),f]))
@@ -1896,22 +1947,8 @@ class Scheduler {
       }
     }
     const tree=await ProjectGit.cardWorktree({root:project,localRoot:this.store.localRoot,officeId:job.office.id,taskId:task.id,
-      name,create,createIfMissing,base,existing,managedId:task.managedWorktreeId,parkNew:true,signal})
-    if (tree.switched) this.log(task,'Git','Создана локальная ветка '+tree.branch+'. Основная папка проекта переключена на неё.')
+      name,create,base,existing,managedId:task.managedWorktreeId,parkNew:true,signal})
     const folderId=path.basename(tree.folder)
-    if (!existing && selectedBranch && !create) {
-      const delivery=task.comments.findLast(comment=>comment.result)?.result
-      if (delivery?.gitBranch===name && delivery.gitFiles?.length) {
-        const remaining=[]
-        for (const entry of delivery.gitFiles) {
-          if (!await ProjectGit.matchesCommittedFile(project,'refs/heads/'+name,entry)) remaining.push(entry)
-        }
-        if (remaining.length) {
-          const source=await ProjectGit.branchFolder(project,name,signal)
-          await transferBranchDelivery(source,tree.folder,name,{gitFiles:remaining},signal)
-        }
-      }
-    }
     const moved=task.managedWorktreeId!==folderId
     task.managedWorktreeId=folderId
     if (restore.length) {
@@ -1927,18 +1964,12 @@ class Scheduler {
     }
     if (!existing || moved) {
       task.gitBranch=tree.branch
-      if (selectedBranch) {
-        task.branchWorkspace=tree.branch
-        delete task.worktreeBranch
-      } else {
-        delete task.branchWorkspace
-        task.worktreeBranch=tree.branch
-      }
+      delete task.branchWorkspace
+      task.worktreeBranch=tree.branch
       task.gitCreate=false
       delete task.gitCreateIfMissing
       if (tree.base) task.gitBase=tree.base
-      else if (selectedBranch) delete task.gitBase
-      this.log(task,'Git',(selectedBranch?'Изолированное рабочее дерево выбранной ветки: ':'Рабочее дерево карточки: ')+tree.branch+(tree.base?' (от '+tree.base+')':'')+'.')
+      this.log(task,'Git','Рабочее дерево карточки: '+tree.branch+'.')
       this.changed()
     }
     return tree.folder
@@ -1970,6 +2001,7 @@ class Scheduler {
     if (this.stopping) return
     this.recover()
     const launches = []
+    const branches=this.branchOwners()
     for (const office of this.store.state.offices) {
       if (office.paused || this.deleting.has(office.id)) continue
       this.duty.watch(office)
@@ -1978,7 +2010,7 @@ class Scheduler {
       const boundRoot=this.store.project(office.id)
       if (ProjectGit.busy(boundRoot)) continue
       const gitProject=!!boundRoot && fs.existsSync(path.join(boundRoot,'.git'))
-      this.dispatchDiscussions(office, launches, bridge)
+      this.dispatchDiscussions(office, launches, bridge, branches)
       const capacity=this.agentCapacity(office,gitProject)
       const discussing=new Set([...this.running.values()].filter(job=>job.office.id===office.id && job.discussion).map(job=>job.agent.id))
       for (const task of office.tasks) {
@@ -2024,6 +2056,12 @@ class Scheduler {
           continue
         }
         const isolated=!task.contextTarget && gitProject
+        const branch=isolated && task.gitBranch
+        const owner=branch && branches.owner(office,branch)
+        if (owner && owner!==task) {
+          this.blocked(task,'Ветка '+branch+' занята карточкой '+owner.cardId+'. Ожидает освобождения.')
+          continue
+        }
         const available = candidates.filter(a => {
           const {runningTasks,maxParallelTasks}=capacity.get(a.id)
           return runningTasks<maxParallelTasks && !discussing.has(a.id) && !this.peers.has(office.id+'/'+a.id)
@@ -2048,11 +2086,14 @@ class Scheduler {
           [WORK, REVIEW].includes(t.status) && t.projectLock === project))) {
           this.blocked(task, 'Другой агент работает с этим проектом.'); continue
         }
-        if (gate || task.reviewInputs?.length || task.attachments?.some(file=>file.reviewSource)) {
-          try { this.store.attachReviewInputs(office,task,gate?.inputs || task.reviewInputs || []) }
+        if (gate || task.tripoSourceId || task.reviewInputs?.length || task.attachments?.some(file=>file.reviewSource)) {
+          try {
+            const inputs=gate?.inputs || task.reviewInputs || []
+            this.store.attachReviewInputs(office,task,task.tripoSourceId ? TripoReuse.inputs(office,task,inputs) : inputs)
+          }
           catch (error) { this.park(task,'Не удалось прикрепить результаты предыдущих этапов. '+error.message); this.changed(); continue }
         }
-        const before = { status: task.status, attempts: task.attempts || 0, projectLock: task.projectLock, resumeProject: task.resumeProject,
+        const before = { status: task.status, manualStart:task.manualStart, workerId:task.workerId, attempts: task.attempts || 0, projectLock: task.projectLock, resumeProject: task.resumeProject,
           reworkPending: !!task.reworkPending }
         if (project) task.projectLock = project
         delete task.resumeProject
@@ -2076,7 +2117,8 @@ class Scheduler {
         task.activeAgentId = agent.id
         task.blocked = ''
         task.progress = review ? 'Подготовка к проверке' : 'Подготовка к запуску'
-        const job = { office, bridge, task, agent, review, before, isolated, phase:'preparing', controller: new AbortController() }
+        if (branch) branches.claim(office,task,branch)
+        const job = { office, bridge, task, agent, review, before, isolated, branch, phase:'preparing', controller: new AbortController() }
         delete task.dutyAlert
         job.guard = Control.guard(job,()=>job.controller.abort(),(...args)=>this.duty.extend(job,...args))
         this.running.set(key, job)
@@ -2092,6 +2134,18 @@ class Scheduler {
               task.progress = 'Сеанс остановлен. Задача продолжится после запуска офиса.'
             } else this.park(task, 'Сеанс остановлен. Сверьте результат перед повторным запуском.')
           } else {
+            if (err.branchWait) {
+              task.status=before.status
+              task.attempts=before.attempts
+              task.reworkPending=before.reworkPending
+              task.manualStart=before.manualStart
+              task.projectLock=before.projectLock
+              task.resumeProject=before.resumeProject
+              task.workerId=before.workerId
+              task.progress=''
+              task.blocked=err.message
+              return
+            }
             if (quotaError(err)) {
               const dutyAdmin = this.duty.active(office)
               office.paused = true
@@ -2159,7 +2213,7 @@ class Scheduler {
     this.onChange()
   }
 
-  dispatchDiscussions(office, launches, bridge) {
+  dispatchDiscussions(office, launches, bridge, branches=this.branchOwners()) {
     for (const task of office.tasks) {
       const key = office.id + '/' + task.id + '/discussion'
       if (this.moving.has(task) || this.running.has(key)) continue
@@ -2177,7 +2231,13 @@ class Scheduler {
         this.onChange()
         continue
       }
-      const job = { office, bridge, task, agent, discussion: true, controller: new AbortController() }
+      const branch=task.gitBranch && !task.held && (agent.role==='admin' || (agent.writable && agent.fullAccess)) ? task.gitBranch : ''
+      if (branch) {
+        const owner=branches.owner(office,branch)
+        if (owner && owner!==task) continue
+        branches.claim(office,task,branch)
+      }
+      const job = { office, bridge, task, agent, branch, discussion: true, controller: new AbortController() }
       this.running.set(key,job)
       job.promise = this.replyInDiscussion(job,message).catch(error=>{
         if (job.controller.signal.aborted) return
@@ -2245,7 +2305,10 @@ class Scheduler {
       if (fullAccess) {
         try {
           const bound = this.store.materialProject(office.id)
-          if (task.worktreeBranch || task.branchWorkspace) checkout = await this.taskWorkspace(office,task)
+          if (task.branchWorkspace && task.managedWorktreeId) {
+            await this.checkLegacyCheckout(office,task,bound,controller.signal)
+            checkout=await ProjectGit.branchFolder(bound,task.gitBranch,controller.signal)
+          } else if (task.worktreeBranch || task.branchWorkspace) checkout = await this.taskWorkspace(office,task)
           else if (task.gitBranch && bound) checkout = await ProjectGit.branchFolder(bound,task.gitBranch,controller.signal)
           else if (bound && (agent.role==='admin' || !(task.kind==='code' && fs.existsSync(path.join(bound,'.git'))))) checkout = bound
         } catch (error) {
@@ -2587,8 +2650,14 @@ class Scheduler {
   inCardSession(office,task,folder,run,signal,rework) {
     return this.inWorkspace(folder,async()=>{
       const branch=task.gitBranch, localRoot=this.store.localRoot
-      if (!branch || !ProjectGit.managedFolder(localRoot,folder)) return run(branch || '')
+      if (!branch) return run('')
       const root=this.store.materialProject(office.id)
+      if (!ProjectGit.managedFolder(localRoot,folder)) {
+        return this.withBranchLock(root,branch,async()=>{
+          if (await ProjectGit.current(folder,signal)!==branch) throw Error('Рабочая папка больше не использует ветку '+branch+'.')
+          return run(branch)
+        },signal)
+      }
       const shared=this.store.state.offices.some(o=>(o===office || this.store.project(o.id)===root) && o.tasks.some(other=>
         other!==task && other.gitBranch===branch && other.status!=='Done'))
       const active=await ProjectGit.attachBranch(root,localRoot,folder,branch,signal,{allowDetached:true,snapshot:shared,rework,
@@ -2649,7 +2718,7 @@ class Scheduler {
     if (result) {
       if (!canRetry('assist')) return result
       const report = parseReport(result.text)
-      if (report.outcome!=='blocked') return result
+      if (report.outcome!=='blocked' || (job.review && Control.hasReviewDefects(report))) return result
       advice = await this.duty.consult(job,report.summary)
       if (!advice || !canRetry('retry')) return result
       reason = 'Агент сообщил о препятствии. Повторяю запуск с советом дежурного.'
@@ -2662,7 +2731,16 @@ class Scheduler {
 
   async executeInProject(job,boundRoot,project,workRoot) {
     const { office,task,agent,review,controller:{signal} }=job
-    const tripoOnly=!review && !task.contextTarget && task.kind==='3d' && agent.tripoOnly===true
+    const reuse=!review && !!task.tripoSourceId
+    const tripoOnly=!review && !task.contextTarget && task.kind==='3d' && (agent.tripoOnly===true || reuse)
+    if (reuse) {
+      if (!tripoOnly || agent.tripoBlender===false) {
+        this.hold(task,'Для доработки модели Tripo требуется 3D-карточка с разрешённой постобработкой в Blender.')
+        return
+      }
+      try { job.tripoBase=TripoReuse.base(office,task) }
+      catch(error) { this.hold(task,error.message); return }
+    }
     const profile=tripoOnly && {fbx:agent.tripoFormat!=='glb',keep:agent.tripoKeepOriginal!==false,
       blender:agent.tripoBlender!==false,unity:agent.tripoUnity!==false}
     const tripo=this.tripo?.access(job)
@@ -2682,7 +2760,7 @@ class Scheduler {
     const openModels = modelAccess(task)
     const wholeProjectCode = codeTask && (task.execution?.workspace==='project' || (task.execution?.workspace!=='isolated' && agent.fullAccess === true) || (review && lastDelivery?.wholeProject === true))
     const unityWorktree = gitRepo && managedUnityCode(task,project,this.store.localRoot)
-    const cardPaths = (card, code) => codeRefs(card, project,[card.gitBranch,card.gitBase],code && unityWorktree).filter(s => code || fs.existsSync(path.join(project, s.rel)) ||
+    const cardPaths = (card, code) => codeRefs(card, project,[card.gitBranch,card.gitBase],code && (unityWorktree || !!task.branchWorkspace)).filter(s => code || fs.existsSync(path.join(project, s.rel)) ||
       s.rel.includes(path.sep) || (card.refs || []).some(r => localPath(r, project) === path.join(project, s.rel)))
     const scopes = branchFx || wholeProjectCode ? [] : cardPaths(task, codeTask)
     await pruneScratch(workRoot)
@@ -2789,6 +2867,9 @@ class Scheduler {
           (comment.source === 'review' || office.agents.some(agent => agent.id === comment.agentId && agent.role === 'reviewer')))
       const revisionId = review ? lastDelivery?.request : task.revisionRequest || lastReview?.id
       const revision = revisionId ? sinceReset(task,agent).find(c => c.id === revisionId) : undefined
+      const externalBlockers = revision?.source==='review' ? revision.externalBlockers : undefined
+      const fixes = externalBlockers?.length && revision.checks?.filter(row=>row.status==='failed')
+        .map(row=>'№'+row.number+' · '+row.evidence).join('\n')
       const selectedBase = task.kind === 'image' && !review ? revision?.imageBase : undefined
       const imageBase = task.kind === 'image' && (review || revisionId) ? selectedBase || lastDelivery?.imageBase : undefined
       const selectedImage = selectedBase && task.outputs.find(file => file.id === selectedBase.fileId)
@@ -2857,7 +2938,7 @@ class Scheduler {
       tools.push(Control.contextTool)
       if (this.duty.allowed(job,'assist') && agent.role!=='admin') tools.push(dutyTool)
       if (unityTool) tools.push(unityTool)
-      const delivery=tripoOnly ? tripoDelivery(cwd,deliverables,profile) : null
+      const delivery=tripoOnly && !reuse ? tripoDelivery(cwd,deliverables,profile) : null
       if (tripo) tools.push(tripo.tool)
       if (desktop) tools.push(computerTool)
       const assignedAdmin = !review && agent.role==='admin' && task.assignedAgentId===agent.id
@@ -2869,7 +2950,7 @@ class Scheduler {
       const previousGitFiles=(lastDelivery?.gitBranch || branchFx) && lastDelivery?.gitBranch!==branch ? [] : lastDelivery?.gitFiles
       const previousGit=new Map((previousGitFiles || []).map(entry=>[entry.file,entry]))
       const gitDraftFile=path.join(workRoot,'git-draft.json')
-      if (beforeGit && ProjectGit.managedFolder(this.store.localRoot,project)) {
+      if (beforeGit && (task.branchWorkspace || ProjectGit.managedFolder(this.store.localRoot,project))) {
         const draft=readJSON(gitDraftFile,()=>null)
         if (draft?.project===project && draft.branch===branch && Array.isArray(draft.files)) {
           for (const entry of draft.files) {
@@ -2961,7 +3042,7 @@ class Scheduler {
               JSON.stringify({ title: task.title, description: task.description, agentContext:task.agentContext, criteria: TaskRequirements.criteria(task), kind: task.kind,
                 ...(agentInstructions && { agentInstructions }),
                 officeContext, clarificationAnswers, blendAttachments, imageMaterials, attachedImages:inputImages.map(relFile),
-                materials:files.map(relFile),resultHistory:history?.context,relatedTasks:relatedContext, revisionRequest:revision?.text,
+                materials:files.map(relFile),resultHistory:history?.context,relatedTasks:relatedContext, revisionRequest:fixes || revision?.text,externalBlockers,
                 previousResultText:visibleDelivery?.body || (visibleDelivery ? task.comments[deliveryIndex]?.text : undefined),
                 latestAnswers: answered(round).map(q => ({ ...answerDetails(q), options:q.options })) })
             ].join('\n\n')
@@ -3009,7 +3090,7 @@ class Scheduler {
             version: sourceResult.number, body: cleanText(sourceResult.body, 24000) } }),
           clarificationAnswers, blendAttachments, imageMaterials, resultHistory:history?.context, attachedImages:inputImages.map(relFile),
           previousResultText: selectedBase ? undefined : visibleDelivery?.body || undefined,
-          revisionRequest: revision?.text,
+          revisionRequest: fixes || revision?.text,externalBlockers,
           ...(imageBase && { selectedEditRequest: editRequest?.text || revision?.text }),
           ...(imageBase && { imageBase: { version: imageBase.number, variant: imageBase.variant } }),
           relatedTasks: relatedContext, colleagues: names }
@@ -3021,8 +3102,12 @@ class Scheduler {
         'Рабочая история привязана к карточке. Если не хватает контекста, запросите office_card_context с offset от 0. Не повторяйте уже подтверждённую работу.',
         'Доведите задачу до проверенного результата самостоятельно. При долгой работе кратко сообщайте о существенном прогрессе и смене подхода. Ошибка инструмента, команды или консультанта относится к конкретному шагу. Проверьте причину, пути и параметры, попробуйте другой разрешённый способ и сверьте результат. Не обходите ограничения и отказы. Не повторяйте неудачный вызов без изменений. После сбоя записи сначала проверьте, что уже сохранилось.',
         'Сначала выполните все независимые шаги. Если недоступна необязательная проверка, опишите ограничение в summary и оцените результат по критериям. Верните blocked, только если без внешнего условия невозможно выполнить обязательную часть задания или проверить обязательный критерий и разрешённые альтернативы исчерпаны. Укажите, что уже сделано, какие способы проверены, что именно мешает и какое действие разблокирует работу.',
-        review ? 'В checks перечислите каждый пункт criteriaByNumber по номеру с 1 и кратким доказательством. passed — подтверждено, failed — воспроизводимый дефект результата, blocked — нет условий для проверки. Для обязательной проверки сначала попробуйте равноценные разрешённые способы. При подтверждённом внешнем препятствии верните blocked вместо changes. Если нужны ответы пользователя, верните needs_input.' : '',
+        review ? 'В checks перечислите каждый пункт criteriaByNumber по номеру с 1 и кратким доказательством. passed — подтверждено, failed — воспроизводимый дефект результата, blocked — нет условий для проверки. Для обязательной проверки сначала попробуйте равноценные разрешённые способы. При наличии исправимого дефекта верните changes, даже если другая проверка недоступна. В summary перечислите правки для исполнителя. Если в одном пункте есть и дефект, и недоступная проверка, поставьте failed и вынесите препятствие в externalBlockers. Туда же внесите внешние препятствия без номера критерия. Не дублируйте строки blocked, при отсутствии дополнений верните []. Верните blocked только при отсутствии исправимых дефектов. Если нужны ответы пользователя, верните needs_input.' : '',
+        externalBlockers?.length ? (review ?
+          'В externalBlockers указаны ограничения прошлого ревью. Заново оцените доступность проверок для текущей версии. Для complete подтвердите все обязательные критерии.' :
+          'Исправьте дефекты из revisionRequest. В externalBlockers перечислены ограничения проверки. Не меняйте среду или посторонние файлы ради их обхода. Сдайте исправленный результат на повторное ревью с указанием оставшихся ограничений.') : '',
         reviewInstruction ? 'Учтите уточнение Админа из reviewInstruction при повторной независимой проверке. Сверьте спорные замечания с фактическими требованиями и результатом.' : '',
+        task.branchWorkspace ? 'Работайте только в активной ветке '+branch+'. Она закреплена за карточкой. Не создавайте копии ветки, не переключайте HEAD и не меняйте другие рабочие деревья. Сохраните чужие незакоммиченные правки и индекс Git.' : '',
         branch && job.checkoutBranch==='' ? 'Эта карточка использует отдельное рабочее дерево от ветки '+branch+' в режиме detached HEAD. Работайте в этой папке. Не переключайте ветку и не меняйте другие рабочие деревья. Локальные коммиты можно сохранить в рабочем дереве карточки, пока ветка открыта в другой папке.' : '',
         job.gitRevision ? 'Офис подготовил доработку на актуальной ветке. Совпадающие файлы уже на месте, независимые правки перенесены. Для каждого пути gitRevision.conflicts в проекте сохранён вариант ветки. Сопоставьте его с предыдущим результатом в last-result, объедините нужные изменения с сохранением принятой работы и проверьте результат.' : '',
         gitRepo && baseline && agent.writable ? 'До переноса в рабочее дерево изменения выбранных файлов показаны отдельно в pendingWorkspace ответа office_git status. Сверяйте содержимое по файлам в текущей папке.' : '',
@@ -3035,10 +3120,11 @@ class Scheduler {
         agentInstructions ? 'Учитывайте agentInstructions из профиля вашего агента при выполнении текущей роли и требований карточки.' : '',
         imageGuide,
         resultAccess.tools.length ? resultHistoryGuidance : '',
-        job.unityProject && !agent.fullAccess && !unityTool && codeTask ? 'Ваши изменения готовятся в отдельной рабочей копии. Проверку Unity на применённых файлах сможет выполнить ревьюер после переноса изменений в проект. Укажите в итогах, какие тесты нужно запустить.' : '',
+        job.unityProject && !agent.fullAccess && !unityTool && baseline ? 'Ваши изменения готовятся в отдельной рабочей копии. Проверку Unity на применённых файлах сможет выполнить ревьюер после переноса изменений в проект. Укажите в итогах, какие тесты нужно запустить.' : '',
         fullAccess && agent.approvalMode === 'auto' ? 'Выполняйте разрешённые действия в рамках задания без повторного запроса разрешения у пользователя.' : '',
         job.unityProject && (!profile || postUnity) ? 'Автоматические проверки Unity запускай только через инструменты офиса (office_unity_check на macOS, office_unity_tests на Windows). Они работают без вывода звука во временной копии проекта. Не запускай проверки напрямую и не меняй настройки звука системы или исходного проекта ради тестов.' : '',
         macUnity && (!profile || postUnity) ? 'Офис учтёт в копии текущие изменения карточки. ' +
+          'Для статуса текущей проверки вызови office_unity_check только с operation Status. Ожидание подтверждения происходит до очереди и не занимает слот. Не дублируй незавершённую проверку. ' +
           (!direct && !codeTask ? 'Размещай проверяемые файлы по путям проекта в deliverables/Assets, deliverables/Packages или deliverables/ProjectSettings, включая .meta. ' : '') +
           'Для профилирования вызови GPUProfile. Он собирает Development Player и запускает два прохода, штатный для GPU/CPU и памяти, Direct для счётчиков рендера. По умолчанию стартует первая сцена сборки. Если нужна инициализация игры, начинай с загрузочной сцены. Для захвата кадра Metal в Xcode укажи capture=true. Неполный профиль не подтверждает производительность. Не повторяй замер без изменения условий. ' +
           'Для Graphics передай scene для снимка активной MainCamera. Без сцены проверяется только устройство Metal. renderAndReadbackMs включает ожидание и чтение кадра, это не GPU-время. Миграция меняет только временную копию.' : '',
@@ -3154,8 +3240,13 @@ class Scheduler {
             return result
           }
           if (unityTool && name === unityTool.name) {
+            if (macUnity && args?.operation==='Status') {
+              if (Object.keys(args).length!==1) throw new Error('Для Status укажите только operation.')
+              return JSON.stringify(job.unityStatus || {phase:'idle',message:unityBlocked?.message || 'Активной проверки Unity в карточке нет.'})
+            }
             if (unityBlocked) throw unityBlocked
-            if (macUnity && unityRuns.size) throw new Error('Дождитесь текущей проверки Unity.')
+            if (macUnity && unityRuns.size) throw new Error([job.unityStatus?.message,job.unityStatus?.reason,
+              'Дождитесь текущей проверки Unity. Для статуса укажите operation Status.'].filter(Boolean).join(' '))
             let profileId
             const recordTest = summary => {
               if (signal.aborted || unityLifetime.signal.aborted) return
@@ -3177,10 +3268,12 @@ class Scheduler {
               deliverables: !direct && !codeTask ? deliverables : null,
               signal: AbortSignal.any([signal, unityLifetime.signal]),
               onApproval: (detail,request) => this.approval(job, detail, job.rootParticipantId, unityLifetime.signal, request),
-              onStart: progress => {
+              onStart: (progress,phase,timeoutMinutes) => {
+                if (macUnity) job.unityStatus = {operation:args.operation,phase,message:progress,
+                  since:new Date().toISOString(),timeoutMinutes:timeoutMinutes ?? null}
                 task.progress = progress || 'Unity проверяет тесты ' + args.platform
                 const participant = this.live.get(job.rootParticipantId)
-                if (participant) Object.assign(participant, { action: 'inspect', activity: task.progress, updatedAt: new Date().toISOString() })
+                if (participant) Object.assign(participant, { action: ['approval','queued'].includes(phase)?'wait':'inspect', activity: task.progress, updatedAt: new Date().toISOString() })
                 this.onChange()
               } })
             unityRuns.add(run)
@@ -3197,14 +3290,22 @@ class Scheduler {
               }
               recordTest('Проверка Unity · ' + cleanText(error.message, 1600))
               throw error
-            } finally { unityRuns.delete(run) }
+            } finally {
+              unityRuns.delete(run)
+              if (macUnity) {
+                delete job.unityStatus
+                job.activityAt = Date.now()
+                if (!signal.aborted && job.activeRun) task.progress = 'Обработка результата проверки Unity'
+                this.onChange()
+              }
+            }
           }
           if (projectToolNames.includes(name)) return readProject(name, args, project, protectedRoots, materialDir, cwd, projectAccess ? undefined : materialRoots, sharedMaterials)
           if (name !== 'ask_office_agent' || !peers.length || ++questions > 5 || !args.question?.trim()) return 'Запрос к коллеге недоступен.'
           return this.consult(job, peers.find(p => p.id === args.agent_id), cleanText(args.question.trim(), 800))
         },
         onEvent: event => {
-          if (signal.aborted || (event?.type !== 'commentary' && Date.now() - lastProgress < 1500)) return
+          if (signal.aborted || job.unityStatus || (event?.type !== 'commentary' && Date.now() - lastProgress < 1500)) return
           const label = typeof event === 'string' ? event : event?.message || event?.label
           if (typeof label !== 'string' || !label.trim()) return
           lastProgress = Date.now()
@@ -3221,7 +3322,15 @@ class Scheduler {
           return turn.onTool(name,args)
         }}
       }
-      let result=await this.runSupervised(job,delivery ? {...turn,...restrict(turn.dynamicTools)} : turn)
+      const continuation=reuse && {...turn,tripoOnly:false,tripoPost:true,tripoReuse:true,
+        ...restrict(tools.filter(tool=>tool!==unityTool || postUnity)),
+        makePrompt:()=>[
+          'Продолжайте проверенную 3D-модель из reviewedInputs и её проверенные доработки. Более поздние совместимые версии имеют приоритет. Выполните только текущее задание. Не пересоздавайте готовую геометрию, риг, материалы, UV и анимации. Не пересдавайте неизменённые исходники.',
+          'Используйте Blender для доработки и сборки. Если действительно не хватает геометрии, получите только недостающую деталь через '+tripo.tool.name+' (missing_part с part и prompt). Сначала проверьте list и все доступные материалы. Новые операции расходуют кредиты. Повторно используйте существующие результаты. Заново создавать персонажа запрещено.',
+          'В Studio list возвращает models со списком доступных файлов и известных modelIds. Для обработки используйте существующий ID или import_model с fileId проверенного GLB/FBX. Для переноса анимаций используйте tripo_list_motion_presets или tripo_text_to_motion, tripo_retarget_model и экспорт с animations. Не заменяйте действующий риг без необходимости. Доступны describe, call и download для поддерживаемых операций. При отсутствии нужной модели используйте проверенные локальные файлы. Сохраните совместимость с ригом, материалами и Unity. Не переключайте провайдера.',
+          ...instructions,JSON.stringify({...cardContext,tripoBase:job.tripoBase})
+        ].join('\n\n')}
+      let result=await this.runSupervised(job,continuation || (delivery ? {...turn,...restrict(turn.dynamicTools)} : turn))
       signal.throwIfAborted()
       let tripoModels
       if (delivery && parseReport(result.text).outcome==='complete') {
@@ -3268,10 +3377,10 @@ class Scheduler {
         this.store.askClarification(task, comment, clarificationQuestions(report), job.before.status, job.before.attempts)
         return
       }
-      if (report.outcome==='blocked') {
-        comment.source=review?'review':'worker'
+      if (!review && report.outcome==='blocked') {
+        comment.source='worker'
         // Preserve scoped work only in the card's own checkout. The draft is recorded in finally.
-        const draft = unityWorktree && baseline && agent.writable && !review
+        const draft = unityWorktree && baseline && agent.writable
           ? applyCode(project,cwd,scopes,baseline,materialDir,protectedRoots) : []
         this.hold(task,'Агент остановил работу. '+cleanText(report.summary,1000)+
           (draft.length ? ' Черновик сохранён в рабочем дереве карточки. Файлов с изменениями — '+draft.length+'.' : ''))
@@ -3281,9 +3390,9 @@ class Scheduler {
         comment.source = 'review'
         const stop=Control.recordReview(task,report,comment,TaskRequirements.criteria(requirements))
         if (stop) { this.hold(task,stop); return }
-        const manualDecision = report.outcome === 'changes' && agent.autoRework === false
+        const manualDecision = comment.outcome === 'changes' && agent.autoRework === false
         if (manualDecision) comment.manualDecision = true
-        if (report.outcome === 'changes' && !manualDecision) {
+        if (comment.outcome === 'changes' && !manualDecision) {
           if (task.attempts >= 3) {
             task.status = REVIEW
             task.needsDecision = true
@@ -3298,7 +3407,7 @@ class Scheduler {
           task.revisionRequest = comment.id
           task.progress = 'Ожидает доработки исполнителем'
         } else {
-          if (report.outcome==='complete' && gitRepo && lastDelivery?.gitFiles?.length && !task.pendingFeedback) {
+          if (comment.outcome==='complete' && gitRepo && lastDelivery?.gitFiles?.length && !task.pendingFeedback) {
             const version=resultVersions(task).at(-1)
             if (version && version.id===task.comments[deliveryIndex]?.id) {
               try {
@@ -3434,7 +3543,7 @@ class Scheduler {
       }
       if (changedImageReport) comment.outcome = 'complete'
       const summaryOnly = !body && !(task.outputs || []).some(f => f.batchId === task.latestBatch)
-      comment.result = { batchId: task.latestBatch, request: revisionId, ...(tripoModels && {tripoModels}), ...(gitRepo && {gitBranch:branch,gitBaseCommit:startCommit,gitProject:this.projectKey(office,task,true),reviewInputs:task.reviewInputs || []}), ...(gitFiles && {gitFiles}), ...(gitCommit && {gitCommit}),
+      comment.result = { batchId: task.latestBatch, request: revisionId, ...(tripoModels && {tripoModels}), ...(reuse && {tripoBase:job.tripoBase}), ...(gitRepo && {gitBranch:branch,gitBaseCommit:startCommit,gitProject:this.projectKey(office,task,true),reviewInputs:task.reviewInputs || []}), ...(gitFiles && {gitFiles}), ...(gitCommit && {gitCommit}),
         ...(codeTask && direct && { wholeProject:true }),
         body: body || (summaryOnly ? report.summary : ''), summaryOnly, ...(cardIds.length && { createdCardIds:cardIds }), ...(imageBase && { imageBase }) }
       delete task.revisionRequest

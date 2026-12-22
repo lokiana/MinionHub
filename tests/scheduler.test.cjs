@@ -136,7 +136,8 @@ test('a full-access discussion commits in the card checkout and honors the profi
   const base=git(f.project,'rev-parse','HEAD')
   const task=f.card({kind:'code'})
   task.status='Awaiting Approval'
-  task.gitBranch=task.worktreeBranch='feature'
+  task.gitBranch=task.branchWorkspace='feature'
+  task.managedWorktreeId=null
   const {folder:checkout}=await require('../src/project-git.cjs').cardWorktree({root:f.project,localRoot:f.store.localRoot,
     officeId:f.office.id,taskId:task.id,name:'feature',create:true})
   fs.writeFileSync(path.join(checkout,'feature.txt'),'updated')
@@ -1883,7 +1884,7 @@ test('parallel Git cards keep independent worktrees, index and dirty results acr
   for (const card of cards) assert.equal(store.task(f.office.id,card.id).status,'Awaiting Approval')
 })
 
-test('a legacy card with a closed external checkout resumes in an isolated worktree',async t=>{
+test('a legacy card with a closed external checkout resumes on the attached branch',async t=>{
   const {execFileSync}=require('node:child_process')
   const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8'}).trim()
   let folder
@@ -1919,7 +1920,7 @@ test('a legacy card with a closed external checkout resumes in an isolated workt
   assert.equal(fs.readFileSync(path.join(f.project,'source.cs'),'utf8'),'private local edit')
 })
 
-test('cards on the same existing branch have independent worktrees and report a removed worktree',async t=>{
+test('cards on the same existing branch reuse one attached checkout and report a removed folder',async t=>{
   const Git=require('../src/project-git.cjs')
   const {execFileSync}=require('node:child_process')
   const f=fixture(t)
@@ -1933,12 +1934,13 @@ test('cards on the same existing branch have independent worktrees and report a 
   const args={root:f.project,localRoot:f.store.localRoot,officeId:f.office.id,name:'existing',taskId:'one'}
   const tree=await Git.cardWorktree(args)
   const fork=await Git.cardWorktree({...args,taskId:'two'})
-  assert.notEqual(fork.folder,tree.folder)
+  assert.equal(fork.folder,tree.folder)
+  assert.equal(await Git.current(tree.folder),'existing')
   assert.equal(tree.branch,'existing')
   assert.equal(fork.branch,'existing')
   assert.equal(git('branch','--show-current'),'main')
   git('worktree','remove',tree.folder)
-  await assert.rejects(Git.cardWorktree({...args,existing:true}),/перемещено/)
+  await assert.rejects(Git.branchFolder(f.project,'existing'),/больше не открыта/)
   assert.equal(fs.existsSync(tree.folder),false)
 })
 
@@ -2049,7 +2051,7 @@ test('accept reuses externally committed files while preserving newer staged and
   }
 })
 
-test('a detached reviewed commit is saved before the selected branch is freed', async t=>{
+test('review saves directly to the selected branch and acceptance needs no extra checkout', async t=>{
   const {execFileSync}=require('node:child_process')
   const git=(root,...args)=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim()
   const f=fixture(t,opts=>{
@@ -2073,14 +2075,13 @@ test('a detached reviewed commit is saved before the selected branch is freed', 
   const receipt=git(folder,'rev-parse','HEAD')
   assert.ok(receipt.startsWith(version.result.gitCommit))
   assert.ok(card.comments.some(c=>c.author==='Git' && c.text.includes(version.result.gitCommit)))
-  assert.notEqual(git(f.project,'rev-parse','HEAD'),receipt)
-  await assert.rejects(f.scheduler.acceptResult(f.office,card,version.id,{updateOpenBranch:false}),/записать коммит результата/)
+  assert.equal(folder,fs.realpathSync.native(f.project))
+  assert.equal(git(f.project,'rev-parse','HEAD'),receipt)
   git(f.project,'switch','-qc','other')
-  await f.scheduler.acceptResult(f.office,card,version.id)
+  await f.scheduler.acceptResult(f.office,card,version.id,{updateOpenBranch:false})
   assert.equal(card.humanDecision.gitCommit,receipt)
   assert.equal(git(f.project,'branch','--show-current'),'other')
   assert.equal(git(f.project,'rev-parse','feature'),receipt)
-  assert.equal(fs.existsSync(path.join(f.project,'work.cs')),false)
 })
 
 async function waitForParallel(promise) {
@@ -2092,120 +2093,88 @@ async function waitForParallel(promise) {
   } finally { clearTimeout(timer) }
 }
 
-test('one 3D modeller runs alongside the reviewer and a second model on one checked out branch',async t=>{
-  const {execFileSync}=require('node:child_process')
-  const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+test('a named 3D branch remains reserved through review but not personal acceptance',async t=>{
+  const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
   const started=Promise.withResolvers(),finish=Promise.withResolvers()
   const f=fixture(t,async (opts,n)=>{
-    if (n>1) {
-      if (n===4) started.resolve()
-      await finish.promise
-    }
+    if (n===2) { started.resolve(); await finish.promise }
+    assert.equal(JSON.parse(await opts.onTool('office_git',{operation:'status'})).branch,'Models')
     if (opts.writable) fs.writeFileSync(path.join(opts.cwd,'deliverables','model.obj'),'v 0 0 0\n')
     return accepted()
   })
   git('init','-qb','Models')
   git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','Initial')
   const add=()=>f.card({kind:'3d',tags:['3D'],gitBranch:'Models'})
-  f.office.agents.find(a=>a.role==='worker' && a.tags.includes('3D')).computerUse=true
   const first=add()
   await f.scheduler.tick()
   assert.equal(first.status,'Review / Testing',first.blocked)
-  const second=add(),third=add(),queued=add()
+  const second=add(),third=add()
   const ticking=f.scheduler.tick()
   try {
-    assert.equal(first.progress,'Подготовка к проверке')
-    assert.equal(first.comments.some(c=>c.text.startsWith('Агент проверяет результат:')),false)
-    assert.equal(f.scheduler.activeModelRuns.length,0)
-    const chat=adminChat(f,first)
-    const preparing=await chat.read()
-    assert.equal(preparing.activePhase,'preparing')
-    assert.equal(preparing.activeAgentId,undefined)
-    assert.equal(preparing.reservedAgentId,first.reviewerId)
     await waitForParallel(started.promise)
-    const reviewing=await chat.read()
-    assert.equal(reviewing.activePhase,'review')
-    assert.equal(reviewing.activeAgentId,first.reviewerId)
-    assert.equal(first.progress,'Агент проверяет результат')
-    assert.deepEqual(f.scheduler.activeModelRuns.map(r=>r.phase).sort(),['review','worker','worker'])
-    assert.equal(second.activeAgentId,third.activeAgentId)
-    assert.equal(new Set([...f.scheduler.running.values()].map(j=>j.workspace)).size,3)
-    assert.equal(queued.status,'To Do')
-    assert.match(queued.blocked,/занят/)
+    await f.scheduler.tick()
+    assert.equal(f.scheduler.activeModelRuns.length,1)
+    assert.equal((await adminChat(f,first).read()).activePhase,'review')
+    for (const waiting of [second,third]) {
+      assert.equal(waiting.status,'To Do')
+      assert.equal(waiting.activeAgentId,undefined)
+      assert.ok(waiting.blocked.includes(first.cardId))
+      assert.match(waiting.blocked,/Models/)
+    }
   } finally { finish.resolve(); await ticking }
   assert.equal(first.status,'Awaiting Approval',first.blocked)
+  await f.scheduler.tick()
   assert.equal(second.status,'Review / Testing',second.blocked)
-  assert.equal(third.status,'Review / Testing',third.blocked)
-  assert.equal(f.scheduler.activeModelRuns.length,0)
+  assert.equal(third.status,'To Do')
   assert.equal(f.scheduler.workspaceRuns.size,0)
   assert.equal(git('status','--porcelain'),'')
 })
 
-test('named FX cards work and review concurrently, serializing only writes to their shared branch', async t=>{
-  const {execFileSync}=require('node:child_process')
-  const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
-  const writers=Promise.withResolvers()
-  const reviewers=Promise.withResolvers()
+test('named FX cards share the real checkout, see local edits and serialize across restart',async t=>{
   const f=fixture(t,async opts=>{
-    assert.notEqual(opts.cwd,fs.realpathSync.native(f.project))
-    assert.ok(!fs.existsSync(path.join(opts.cwd,'local-source')))
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
+    assert.equal(fs.readFileSync(path.join(opts.cwd,'local-source'),'utf8'),'in progress')
     const {cardId}=JSON.parse(opts.prompt.split('\n\n').at(-1))
-    const file=cardId+'.frag'
-    if (opts.outputSchema.required.includes('resultText')) {
-      if (f.scheduler.activeModelRuns.length===2) writers.resolve()
-      await waitForParallel(writers.promise)
-      fs.writeFileSync(path.join(opts.cwd,file),'void main() {}')
-      fs.writeFileSync(path.join(f.project,'unrelated'),'editor change')
-    } else assert.ok(fs.existsSync(path.join(opts.cwd,file)))
-    return accepted('Готово',[file])
+    fs.writeFileSync(path.join(opts.cwd,cardId+'.frag'),'void main() {}')
+    return accepted('Готово',[cardId+'.frag'])
   })
-  git('init','-q','-b','fx-target')
-  git('config','core.quotepath','false')
+  const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  git('init','-qb','fx-target')
   git('config','user.name','Test')
   git('config','user.email','test@example.invalid')
   git('commit','--allow-empty','-qm','Initial')
   fs.writeFileSync(path.join(f.project,'local-source'),'in progress')
+  git('add','local-source')
   const artist=f.office.agents.find(a=>a.role==='worker' && a.tags.includes('FX'))
-  const second=f.store.saveAgent(f.office.id,{...artist,id:undefined,name:'FX 2'})
-  const cards=[artist,second].map(a=>f.card({kind:'fx',assignedAgentId:a.id,tags:['FX'],gitBranch:'fx-target',description:'Сверь reference.png и сохрани эффект.'}))
+  const other=f.store.saveAgent(f.office.id,{...artist,id:undefined,name:'FX 2'})
+  const cards=[artist,other].map(a=>f.card({kind:'fx',assignedAgentId:a.id,tags:['FX'],gitBranch:'fx-target'}))
   await f.scheduler.tick()
-  for (const card of cards) {
-    assert.equal(card.status,'Review / Testing',card.blocked)
-    assert.equal(card.gitBranch,'fx-target')
-    assert.equal(card.worktreeBranch,undefined)
-    assert.equal(card.outputs.at(-1).relativePath,card.cardId+'.frag')
-    assert.deepEqual(card.comments.findLast(c=>c.result).result.gitFiles.map(entry=>entry.file),[card.cardId+'.frag'])
-  }
-  assert.notEqual(await f.scheduler.taskWorkspace(f.office,cards[0]),await f.scheduler.taskWorkspace(f.office,cards[1]))
-  assert.equal(git('branch','--list'),'* fx-target')
-  git('switch','-qc','main')
+  assert.equal(cards[0].status,'Review / Testing',cards[0].blocked)
+  assert.equal(cards[1].status,'To Do')
   const store=new Store(f.store.dataRoot,f.store.localRoot)
   const scheduler=new Scheduler({store,bridge:{run:async opts=>{
-    assert.notEqual(opts.cwd,fs.realpathSync.native(f.project))
-    if (scheduler.activeModelRuns.length===2) reviewers.resolve()
-    await waitForParallel(reviewers.promise)
+    if (opts.outputSchema.required.includes('resultText')) return f.scheduler.getBridge(f.office).run(opts)
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
     return accepted('Проверено')
   }}})
   t.after(()=>scheduler.stop())
-  const phases=new Set()
-  scheduler.onChange=()=>{ for (const job of scheduler.running.values()) phases.add(job.phase) }
+  const office=store.office(f.office.id)
+  office.tasks.reverse()
   await scheduler.tick()
-  assert.ok(phases.has('git_wait'))
-  assert.ok(phases.has('git_write'))
-  assert.equal(scheduler.workspaceRuns.size,0)
-  const tip=git('rev-parse','fx-target')
-  assert.equal(git('rev-list','--count',tip),'3')
-  for (const original of cards) {
-    const card=store.task(f.office.id,original.id)
-    assert.equal(card.status,'Awaiting Approval',card.blocked)
-    const delivery=card.comments.findLast(c=>c.result)
-    const hash=git('rev-parse',delivery.result.gitCommit)
-    assert.equal(git('merge-base',tip,hash),hash)
-    assert.equal(git('diff-tree','--no-commit-id','--name-only','-r',hash),card.cardId+'.frag')
-    await scheduler.acceptResult(store.office(f.office.id),card,delivery.id)
-    assert.equal(git('rev-parse','fx-target'),tip)
+  assert.equal(store.task(office.id,cards[1].id).status,'To Do')
+  await scheduler.tick()
+  await scheduler.tick()
+  for (const {id} of cards) {
+    const task=store.task(office.id,id)
+    assert.equal(task.status,'Awaiting Approval',task.blocked)
+    assert.equal(await scheduler.taskWorkspace(office,task),fs.realpathSync.native(f.project))
+    const delivery=task.comments.findLast(c=>c.result)
+    assert.deepEqual(delivery.result.gitFiles.map(e=>e.file),[task.cardId+'.frag'])
+    assert.equal(git('show',delivery.result.gitCommit+':'+task.cardId+'.frag'),'void main() {}')
   }
-  assert.equal(git('status','--porcelain'),'?? local-source\n?? unrelated')
+  assert.equal(git('rev-list','--count','HEAD'),'3')
+  assert.equal(git('diff','--cached','--name-only'),'local-source')
+  assert.equal(git('worktree','list','--porcelain').match(/worktree /g).length,1)
 })
 
 test('FX acceptance includes generated files on a clean branch and only the delivered files on a dirty branch', async t=>{
@@ -2227,8 +2196,8 @@ test('FX acceptance includes generated files on a clean branch and only the deli
     git('commit','-qm','Initial')
     git('branch','fx')
     const card=f.card({kind:'fx',tags:['FX'],gitBranch:'fx'})
-    const {folder}=await require('../src/project-git.cjs').cardWorktree({root:f.project,localRoot:f.store.localRoot,
-      officeId:f.office.id,taskId:card.id,name:'fx'})
+    const folder=path.join(path.dirname(f.project),'fx')
+    git('worktree','add','-q',folder,'fx')
     if (!startsClean) {
       fs.writeFileSync(path.join(folder,'effect.shader'),'earlier work')
       fs.writeFileSync(path.join(folder,'other.txt'),'separate')
@@ -2260,13 +2229,13 @@ test('FX acceptance includes generated files on a clean branch and only the deli
 test('full-access code works across the selected branch and its read-only reviewer sees the same files', async t=>{
   const {execFileSync}=require('node:child_process')
   const f=fixture(t,async (opts,call)=>{
-    assert.notEqual(opts.cwd,fs.realpathSync.native(linked))
+    assert.equal(opts.cwd,fs.realpathSync.native(linked))
     assert.notEqual(opts.cwd,fs.realpathSync.native(f.project))
     assert.deepEqual(JSON.parse(opts.prompt.split('\n\n').at(-1)).scopedPaths,[])
     assert.equal(opts.fullAccess,call===1)
     assert.equal(opts.writable,call===1)
     const read=async file=>JSON.parse(await opts.onTool('office_read_project',{path:file})).text
-    assert.equal(await read('backend.txt'),'committed in branch')
+    assert.equal(await read('backend.txt'),'external uncommitted change')
     if (call===1) fs.writeFileSync(path.join(opts.cwd,'client.cs'),'new client')
     else assert.equal(await read('client.cs'),'new client')
     return accepted('Готово',['client.cs'])
@@ -2379,7 +2348,7 @@ test('Admin understands a request to turn the delivered plan into image cards wi
   assert.equal(f.office.tasks.length,2);
 })
 
-test('idle managed checkout releases its branch and preserves the card files and index through resume and review',async t=>{
+test('a newly created named checkout stays attached and preserves the card files and index through resume and review',async t=>{
   const Git=require('../src/project-git.cjs')
   const {execFileSync}=require('node:child_process')
   const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8'}).trim()
@@ -2406,23 +2375,29 @@ test('idle managed checkout releases its branch and preserves the card files and
   const card=f.card({kind:'code',tags:['Код'],gitCreate:true,gitBranch:'feature/card'})
   await f.scheduler.tick()
   assert.equal(card.status,'Review / Testing',card.blocked)
-  assert.equal(await Git.current(folder),'')
-  // An ordinary checkout, as issued by SourceTree, succeeds while the card is idle.
-  git(f.project,'switch','-q','feature/card')
+  assert.equal(await Git.current(folder),'feature/card')
+  await Git.releaseIdleWorktrees(f.project,f.store.localRoot)
   assert.equal(await f.scheduler.taskWorkspace(f.office,card),folder)
-  await assert.rejects(Git.attachBranch(f.project,f.store.localRoot,folder,'feature/card'),/открыта/)
-  assert.equal(await Git.current(f.project),'feature/card')
-  git(f.project,'switch','-q','main')
+  assert.equal(await Git.current(f.project),'main')
   await f.scheduler.tick()
   assert.equal(card.status,'Review / Testing')
   assert.equal(card.gitHandoff,card.comments.findLast(c=>c.result).id)
   assert.match(card.blocked,/индексе подготовлена другая версия файла/)
-  assert.equal(await Git.current(folder),'')
+  assert.equal(await Git.current(folder),'feature/card')
   assert.equal(git(folder,'show',':separate.txt'),'staged')
   assert.equal(fs.readFileSync(path.join(folder,'separate.txt'),'utf8'),'unstaged')
   assert.equal(fs.readFileSync(path.join(folder,'local.cache'),'utf8'),'ignored')
   assert.equal(fs.readFileSync(path.join(folder,'result.txt'),'utf8'),'submitted')
 })
+
+// Reproduce the detached checkout left by a pre-migration MinionHub.
+function legacyCheckout(f,task) {
+  const Git=require('../src/project-git.cjs')
+  const folder=Git.cardDirectory(f.project,f.store.localRoot,f.office.id,task.id,task.gitBranch)
+  require('node:child_process').execFileSync('git',['worktree','add','-q','--detach',folder,task.gitBranch],{cwd:f.project})
+  fs.writeFileSync(folder+'.branch',task.gitBranch)
+  return folder
+}
 
 test('a clean project and conflicting changes in a parked card checkout report where the edits are',async t=>{
   const Git=require('../src/project-git.cjs')
@@ -2436,8 +2411,7 @@ test('a clean project and conflicting changes in a parked card checkout report w
   git(f.project,'add','effect.txt')
   git(f.project,'commit','-qm','Initial')
   const card=f.card({kind:'fx',tags:['FX'],gitBranch:'feature'})
-  const {folder}=await Git.cardWorktree({root:f.project,localRoot:f.store.localRoot,officeId:f.office.id,
-    taskId:card.id,name:card.gitBranch})
+  const folder=legacyCheckout(f,card)
   card.branchWorkspace=card.gitBranch
   card.managedWorktreeId=path.basename(folder)
   const base=git(folder,'rev-parse','HEAD')
@@ -2457,14 +2431,14 @@ test('a clean project and conflicting changes in a parked card checkout report w
   assert.equal(git(f.project,'status','--porcelain'),'')
 })
 
-test('legacy shared checkout migration copies only verified files from the previous delivery', async t=>{
+test('a prior shared checkout stays in place and preserves other staged edits', async t=>{
   const Git=require('../src/project-git.cjs')
   const {execFileSync}=require('node:child_process')
   const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
   const f=fixture(t,opts=>{
-    assert.notEqual(opts.cwd,fs.realpathSync.native(f.project))
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
     assert.equal(fs.readFileSync(path.join(opts.cwd,'effect.shader'),'utf8'),'submitted')
-    assert.equal(fs.existsSync(path.join(opts.cwd,'notes.txt')),false)
+    assert.equal(fs.readFileSync(path.join(opts.cwd,'notes.txt'),'utf8'),'my unrelated edit')
     return accepted('FX ready',['effect.shader'])
   })
   git('init','-qb','feature/effect')
@@ -2653,10 +2627,54 @@ test('admin edits held cards in all columns without moving, requeuing or discard
   assert.equal(f.calls.length,0)
 })
 
-test('admin refuses in-place edits on a queued, stale or invalid card and rolls back a failed save',async t=>{
+test('admin edits idle queued assignments without lifting gates or starting workers',async t=>{
+  const f=fixture(t)
+  const source=f.card()
+  f.scheduler.hold(source,'Ожидает проверки')
+  const targets=[f.card(),f.card()]
+  const chat=adminChat(f,targets[0],'Укажи по одному варианту в обеих карточках в очереди')
+  for(const [index,card] of targets.entries()) {
+    card.afterReview=[{id:source.id,cardId:source.cardId,requireAcceptance:index===0}]
+    card.blocked='Ожидает предыдущую задачу'
+    const {comments,...before}=structuredClone(card)
+    assert.equal((await chat.read('overview',{cardId:card.cardId})).canEditInPlace,true)
+    const changes={description:'Один вариант',criteria:['Одна модель'],agentContext:'Один комплект'}
+    const receipt=await chat.manage('edit',{cardId:card.cardId, ...changes})
+    assert.equal(receipt.delivered,false)
+    const {comments:log,...after}=card
+    assert.deepEqual(after,{...before,...changes,criteria:'Одна модель'})
+    assert.equal(log.at(-1).operation,'edit')
+    assert.equal(log.length,comments.length+1)
+    await chat.read('overview',{cardId:card.cardId})
+    await assert.rejects(chat.manage('reset_card_context',{cardId:card.cardId}),/паузе/)
+  }
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,0)
+  const saved=new Store(f.store.dataRoot,f.store.localRoot)
+  for(const card of targets) {
+    const current=saved.task(f.office.id,card.id)
+    assert.equal(current.description,'Один вариант')
+    assert.equal(current.status,'To Do')
+    assert.deepEqual(current.afterReview,card.afterReview)
+    assert.ok(!current.held)
+  }
+})
+
+test('queued edit rejects a task claimed after overview or busy with another operation',async t=>{
   const f=fixture(t),card=f.card(),chat=adminChat(f,card)
+  assert.equal((await chat.read()).canEditInPlace,true)
+  card.activeAgentId='worker'
+  await assert.rejects(chat.manage('edit',{title:'Новое'}),/прочитайте/)
+  delete card.activeAgentId
+  f.scheduler.moving.add(card)
   assert.equal((await chat.read()).canEditInPlace,false)
-  await assert.rejects(chat.manage('edit',{title:'Новое'}),/пауз/)
+  await assert.rejects(chat.manage('edit',{title:'Новое'}),/изменение/)
+  f.scheduler.moving.delete(card)
+  assert.equal(card.title,'Тестовая задача')
+})
+
+test('admin refuses stale or invalid in-place edits and rolls back a failed save',async t=>{
+  const f=fixture(t),card=f.card(),chat=adminChat(f,card)
   f.scheduler.hold(card,'Стоп')
   await chat.read()
   card.title='Изменено вручную'
@@ -2938,18 +2956,15 @@ test('chat admin retries a reviewed commit and ordinary acceptance updates an op
   assert.equal(saved.status,'Awaiting Approval')
   assert.equal(f.calls.length,2)
   const ordinary=adminChat(f,card,'@Админ прими '+card.cardId)
-  await ordinary.read()
+  assert.notEqual(git(f.project,'rev-parse','HEAD'),initial)
+  assert.equal(git(f.project,'show','HEAD:item.txt'),'worker')
   const manual=path.join(f.project,'item.txt')
   fs.writeFileSync(manual,'user')
-  await assert.rejects(ordinary.manage('accept'),/item.txt/)
-  assert.equal(git(f.project,'rev-parse','HEAD'),initial)
-  assert.equal(fs.readFileSync(manual,'utf8'),'user')
-  fs.unlinkSync(manual)
   await ordinary.read()
   const result=await ordinary.manage('accept')
   assert.equal(result.status,'Done')
   assert.equal(git(f.project,'rev-parse','HEAD'),result.gitCommit)
-  assert.equal(fs.readFileSync(path.join(f.project,'item.txt'),'utf8'),'worker')
+  assert.equal(fs.readFileSync(manual,'utf8'),'user')
 })
 
 test('handing a review dispute to the user requires an actual rejection and leaves acceptance open',async t=>{
@@ -3008,7 +3023,7 @@ test('a 3D task infers a missing target, switches project HEAD and keeps local e
     if (opts.branchPlanning) return {text:JSON.stringify({action:'switch',branch:'Models',base:''})}
     const context=JSON.parse(opts.prompt.split('\n\n').at(-1))
     assert.equal(context.gitBranch,'Models')
-    assert.equal(context.detachedWorktree,true)
+    assert.equal(context.detachedWorktree,undefined)
     assert.equal(git('branch','--show-current'),'Models')
     if (opts.writable) fs.writeFileSync(path.join(opts.cwd,'deliverables','model.obj'),'v 0 0 0\n')
     return accepted()
@@ -3032,7 +3047,7 @@ test('a 3D task infers a missing target, switches project HEAD and keeps local e
   assert.equal(git('show',':scene'),'staged')
   assert.equal(fs.readFileSync(file,'utf8'),'unstaged')
   assert.equal(fs.readFileSync(path.join(f.project,'concept.png'),'utf8'),'untracked')
-  assert.equal(fs.readFileSync(path.join(await f.scheduler.taskWorkspace(f.office,task),'scene'),'utf8'),'committed')
+  assert.equal(fs.readFileSync(path.join(await f.scheduler.taskWorkspace(f.office,task),'scene'),'utf8'),'unstaged')
   git('config','user.name','Test')
   git('config','user.email','test@example.invalid')
   await f.scheduler.acceptResult(f.office,task,task.comments.findLast(c=>c.result).id)
@@ -3079,29 +3094,21 @@ for (const mode of ['open','free','conflict']) {
     const artist=f.office.agents.find(a=>a.role==='worker' && a.tags.includes('FX'))
     const second=f.store.saveAgent(f.office.id,{...artist,id:undefined,name:'Second FX'})
     const cards=[artist,second].map(a=>f.card({kind:'fx',assignedAgentId:a.id,tags:['FX'],gitBranch:'Shared'}))
-    await f.scheduler.tick()
-    await f.scheduler.tick()
+    for (let i=0;i<4;i++) await f.scheduler.tick()
     for (const card of cards) assert.equal(card.status,'Awaiting Approval',card.blocked)
-    assert.equal(git(f.project,'rev-list','--count','HEAD'),'1')
+    assert.equal(git(f.project,'rev-list','--count','HEAD'),'3')
     if (mode==='free') git(f.project,'switch','-qc','main')
     const accept=card=>f.scheduler.acceptResult(f.office,card,card.comments.findLast(c=>c.result).id,{updateOpenBranch:mode!=='free'})
-    if (mode==='conflict') {
-      await accept(cards[0])
-      const tip=git(f.project,'rev-parse','HEAD')
-      await assert.rejects(accept(cards[1]),/тот же файл/)
-      assert.equal(cards[1].status,'Awaiting Approval')
-      assert.equal(git(f.project,'rev-parse','HEAD'),tip)
-      assert.equal(git(f.project,'show','Shared:same.frag'),cards[0].cardId)
-      const folder=await f.scheduler.taskWorkspace(f.office,cards[1])
-      assert.equal(git(folder,'show','HEAD:same.frag'),cards[1].cardId)
-    } else {
-      await Promise.all(cards.map(accept))
-      for (const card of cards) {
-        assert.equal(card.status,'Done')
-        assert.equal(git(f.project,'show','Shared:'+card.cardId+'.frag'),card.cardId)
-        const hash=card.comments.findLast(c=>c.result).result.gitCommit
-        assert.ok(git(f.project,'merge-base','Shared',hash).startsWith(hash))
-      }
+    const tip=git(f.project,'rev-parse','Shared')
+    await Promise.all(cards.map(accept))
+    assert.equal(git(f.project,'rev-parse','Shared'),tip)
+    for (const card of cards) {
+      assert.equal(card.status,'Done')
+      const file=mode==='conflict'?'same.frag':card.cardId+'.frag'
+      const hash=card.comments.findLast(c=>c.result).result.gitCommit
+      assert.equal(git(f.project,'show',hash+':'+file),card.cardId)
+      assert.ok(git(f.project,'merge-base','Shared',hash).startsWith(hash))
+      assert.equal(git(f.project,'show','Shared:'+file),mode==='conflict'?cards[1].cardId:card.cardId)
     }
     assert.equal(git(f.project,'status','--porcelain'),'')
     assert.equal(git(f.project,'branch','--show-current'),mode==='free'?'main':'Shared')
@@ -3159,10 +3166,12 @@ test('an admin and a reviewer have independent limits across explicitly assigned
   assert.ok(cards.every(c=>c.workerId===admin.id))
 })
 
-test('a configured developer can run three isolated cards on one Git branch',async t=>{
+test('a configured developer fills slots on distinct branches and leaves a duplicate queued',async t=>{
   const {execFileSync}=require('node:child_process')
   const started=Promise.withResolvers(),finish=Promise.withResolvers()
   const f=fixture(t,async (opts,n)=>{
+    const context=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.equal(execFileSync('git',['branch','--show-current'],{cwd:opts.cwd,encoding:'utf8'}).trim(),context.gitBranch)
     if (n===3) started.resolve()
     await finish.promise
     fs.writeFileSync(path.join(opts.cwd,'result.txt'),String(n))
@@ -3173,18 +3182,22 @@ test('a configured developer can run three isolated cards on one Git branch',asy
   git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','Initial')
   const dev=f.office.agents.find(a=>a.role==='worker' && a.tags.includes('Код'))
   f.store.setAgentTaskLimit(f.office.id,dev.id,3)
-  const cards=Array.from({length:4},()=>f.card({kind:'code',tags:['Код'],gitBranch:'Models',assignedAgentId:dev.id}))
+  git('branch','Other')
+  git('branch','Third')
+  const cards=['Models','Models','Other','Third'].map(gitBranch=>f.card({kind:'code',tags:['Код'],gitBranch,assignedAgentId:dev.id}))
   const running=f.scheduler.tick()
   try {
     await waitForParallel(started.promise)
     assert.equal(new Set(f.calls.map(call=>call.cwd)).size,3)
-    assert.equal(cards[3].status,'To Do')
+    assert.equal(cards[1].status,'To Do')
+    assert.ok(cards[1].blocked.includes(cards[0].cardId))
+    assert.equal(cards[1].activeAgentId,undefined)
     const profile=(await adminChat(f,cards[0]).read()).agents.find(a=>a.id===dev.id)
     assert.equal(profile.maxParallelTasks,3)
     assert.equal(profile.runningTasks,3)
   } finally { finish.resolve(); await running }
   assert.equal(f.scheduler.workspaceRuns.size,0)
-  assert.equal(git('status','--porcelain').length,0)
+  assert.ok(fs.existsSync(path.join(f.project,'result.txt')))
 })
 
 async function modelDelivery(t,mode) {
@@ -3511,8 +3524,8 @@ for (const scoped of [false,true]) test('macOS Unity uses only selected paths an
     const draft=JSON.parse(fs.readFileSync(path.join(f.store.workDir(f.office.id,task.id),'git-draft.json')))
     assert.deepEqual(draft.files.map(f=>f.file),[marker])
     assert.equal(fs.readFileSync(path.join(draft.project,marker),'utf8'),next)
-    assert.equal(fs.readFileSync(path.join(f.project,marker),'utf8'),old)
-    assert.equal(git('status','--porcelain'),'')
+    assert.equal(fs.readFileSync(path.join(f.project,marker),'utf8'),next)
+    assert.match(git('status','--porcelain'),/ProjectVersion.txt/)
     await f.scheduler.tick()
     assert.equal(f.calls.length,1)
   })
@@ -4206,13 +4219,6 @@ for (const laterEdit of [false,true]) test('admin reconciles a reviewed chain wi
       const input=data.reviewedInputs[0]
       assert.equal(fs.readFileSync(path.resolve(opts.cwd,input.folder,'last-result/avatar.meta'),'utf8'),'asset\r\n')
     }
-    if (data.gitRevision) {
-      assert.deepEqual(data.gitRevision.conflicts,['panel.cs'])
-      assert.equal(fs.readFileSync(path.join(opts.cwd,'panel.cs'),'utf8'),'user')
-      assert.equal(fs.readFileSync(path.join(opts.cwd,'extra.cs'),'utf8'),'extra')
-      fs.writeFileSync(path.join(opts.cwd,'panel.cs'),'user + second')
-      return accepted('Сверено',['panel.cs'])
-    }
     fs.writeFileSync(path.join(opts.cwd,'avatar.meta'),'asset\r\n')
     fs.writeFileSync(path.join(opts.cwd,'panel.cs'),next?'second':'first')
     if (next) fs.writeFileSync(path.join(opts.cwd,'extra.cs'),'extra')
@@ -4243,25 +4249,14 @@ for (const laterEdit of [false,true]) test('admin reconciles a reviewed chain wi
     repo('commit','-qam','user change')
   }
   const preview=await admin.read('git',{gitOperation:'delivery'})
-  assert.deepEqual(preview.conflicts,laterEdit?['panel.cs']:[])
-  assert.deepEqual(preview.changes,laterEdit?['extra.cs']:['extra.cs','panel.cs'])
+  assert.ok(preview.published.startsWith(second.comments.findLast(c=>c.result).result.gitCommit))
   const base=repo('rev-parse','HEAD')
-  if (laterEdit) {
-    await assert.rejects(accept(second),/тот же файл/)
-    const old=second.comments.findLast(c=>c.result).result.gitCommit
-    await admin.read()
-    await admin.manage('revise',{instruction:'Сохрани обе правки'})
-    await f.scheduler.tick()
-    assert.equal(second.status,'Review / Testing',second.blocked)
-    assert.equal(repo('rev-parse','HEAD'),base)
-    assert.equal(repo('show',old+':panel.cs'),'second')
-    await f.scheduler.tick()
-    assert.equal(second.status,'Awaiting Approval',second.blocked)
-  }
   await accept(second)
   assert.equal(second.status,'Done')
-  assert.equal(repo('show','HEAD:panel.cs'),laterEdit?'user + second':'second')
-  assert.equal(repo('diff','--name-only',base,'HEAD'),'extra.cs\npanel.cs')
+  assert.equal(repo('show','HEAD:panel.cs'),laterEdit?'user':'second')
+  assert.equal(repo('show',preview.published+':panel.cs'),'second')
+  assert.equal(repo('show','HEAD:extra.cs'),'extra')
+  assert.equal(repo('rev-parse','HEAD'),base)
   assert.equal(repo('status','--porcelain'),'')
 })
 
@@ -4563,8 +4558,7 @@ async function mergeFixture(t,execute) {
   main('commit','-qm','Initial')
   const task=f.card({kind:'fx',tags:['FX'],gitBranch:'feature'})
   task.status='Created'
-  const {folder}=await Git.cardWorktree({root:f.project,localRoot:f.store.localRoot,officeId:f.office.id,
-    taskId:task.id,name:task.gitBranch})
+  const folder=legacyCheckout(f,task)
   task.branchWorkspace=task.gitBranch
   task.managedWorktreeId=path.basename(folder)
   const work=(...args)=>git(folder,...args)
@@ -4633,7 +4627,8 @@ test('card Admin resolves hunks before checkout, only on an explicit merge reque
   for (const text of ['@Админ что за конфликт?','@Админ не мержи локальную копию с веткой.']) {
     const reply=await f.discuss(text)
     assert.equal(reply.failed,true)
-    assert.match(reply.text,/Конфликт в effect.txt/)
+    assert.match(reply.text,/в изолированной папке карточки/)
+    assert.ok(reply.text.includes(f.folder))
     assert.equal(f.calls.length,0)
     assert.equal(f.work('rev-parse','HEAD'),f.base)
   }
@@ -4982,4 +4977,160 @@ test('paused Admin attachment staging rejects stale selection, live target and p
   assert.throws(()=>f.store.attachAdminInputs(f.office,target,materials),/Изменился исходный файл/)
   assert.equal(target.attachments.length,0)
   assert.deepEqual(fs.readdirSync(path.join(f.store.taskDir(f.office.id,target.id),'inputs')),[])
+})
+
+for (const outcome of ['blocked','changes']) test('mixed review '+outcome+' sends defects to the worker before external checks are available',async t=>{
+  const checks=[
+    {number:1,status:'failed',evidence:'Вернуть всплеск перед стеной'},
+    {number:2,status:'blocked',evidence:'Не собирается macOS Player'},
+    {number:3,status:'passed',evidence:'Траектория проверена'}
+  ]
+  const f=fixture(t,(opts,n)=>{
+    if (n===1 || n===3) return accepted('Версия '+n)
+    if (n===2) return {text:JSON.stringify({outcome,checks,files:[],summary:'Есть дефект и недоступная проверка',
+      externalBlockers:['Нет базового замера']})}
+    return passedReview(opts)
+  })
+  const task=f.card({criteria:'Всплеск\nПроизводительность\nТраектория'})
+  enableDuty(f,'assist','retry')
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,2)
+  assert.equal(task.status,'In Progress',task.blocked)
+  assert.ok(task.reworkPending && !task.held && !task.blocked)
+  const review=task.comments.find(c=>c.id===task.revisionRequest)
+  assert.equal(review.outcome,'changes')
+  assert.deepEqual(review.checks,checks)
+  assert.deepEqual(review.externalBlockers,['Не собирается macOS Player','Нет базового замера'])
+  assert.equal(f.office.dutyLog,undefined)
+  await f.scheduler.tick()
+  assert.equal(task.status,'Review / Testing',task.blocked)
+  await f.scheduler.tick()
+  assert.equal(task.status,'Awaiting Approval',task.blocked)
+  for(const opts of f.calls.slice(2)) {
+    const context=JSON.parse(opts.prompt.split('\n\n').at(-1))
+    assert.match(context.revisionRequest,/всплеск/)
+    assert.doesNotMatch(context.revisionRequest,/macOS|замера/)
+    assert.deepEqual(context.externalBlockers,review.externalBlockers)
+  }
+  assert.equal(task.attempts,2)
+  assert.equal(resultVersions(task).length,2)
+  assert.equal(task.comments.findLast(c=>c.source==='review').externalBlockers,undefined)
+})
+
+test('fixed defect with an outstanding external check pauses without a second rework or acceptance',async t=>{
+  const f=fixture(t,(_,n)=>n%2?accepted('Исправление '+n):{text:JSON.stringify({
+    outcome:n===2?'changes':'complete',summary:'Повторная проверка',files:[],
+    externalBlockers:['Не выполнен замер GPU'],
+    checks:[{number:1,status:n===2?'failed':'passed',evidence:n===2?'Нет всплеска':'Всплеск появился'}]
+  })})
+  const task=f.card({criteria:'Всплеск без регрессии производительности'})
+  for(let n=0;n<6;n++) await f.scheduler.tick()
+  assert.equal(f.calls.length,4)
+  assert.ok(task.held && !task.reworkPending)
+  assert.equal(task.status,'Review / Testing')
+  assert.match(task.blocked,/замер GPU/)
+  assert.equal(task.comments.findLast(c=>c.source==='review').outcome,'blocked')
+})
+
+test('a mixed review respects disabled automatic rework and never unlocks dependent work',async t=>{
+  const f=fixture(t,(_,n)=>n===1?accepted():{text:JSON.stringify({outcome:'blocked',summary:'Отсутствует всплеск',
+    checks:[{number:1,status:'failed',evidence:'Нет всплеска'},{number:2,status:'blocked',evidence:'Нет GPU'}]})})
+  const reviewer=f.office.agents.find(a=>a.role==='reviewer')
+  f.store.saveAgent(f.office.id,{...reviewer,autoRework:false})
+  const task=f.card({criteria:'Всплеск\nПроизводительность'})
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(task.status,'Awaiting Approval',task.blocked)
+  assert.equal(task.comments.findLast(c=>c.source==='review').manualDecision,true)
+  assert.equal(require('../src/review-queue.cjs').reviewedVersion(task),undefined)
+  assert.ok(!task.reworkPending)
+})
+
+test('linked offices share a branch reservation through rework and release it on hold',async t=>{
+  const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  const f=fixture(t,(opts,n)=>{
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
+    assert.equal(git('branch','--show-current'),'team')
+    if (n===2) return rejected()
+    if (n===3) return {text:JSON.stringify({outcome:'blocked',summary:'Пауза',files:[]})}
+    return accepted()
+  })
+  git('init','-qb','team')
+  git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','Initial')
+  const other=f.store.office(f.store.createOffice('Linked').id)
+  const linked=path.join(path.dirname(f.project),'linked')
+  git('worktree','add','-qb','side',linked)
+  f.store.bind(other.id,linked)
+  const fields={kind:'code',tags:['Код'],gitBranch:'team'}
+  const first=f.card(fields)
+  const waiting=f.card(fields,other)
+  for (let n=1;n<=3;n++) {
+    await f.scheduler.tick()
+    assert.equal(f.calls.length,n,first.blocked)
+    assert.equal(waiting.status,'To Do')
+    assert.ok(waiting.blocked.includes(first.cardId))
+    assert.equal(waiting.attempts,0)
+  }
+  assert.ok(first.held)
+  await f.scheduler.tick()
+  assert.equal(waiting.status,'Review / Testing',waiting.blocked)
+  assert.equal(f.scheduler.workspaceRuns.size,0)
+})
+
+test('inferred branch waits for its current card and is not replanned or started detached',async t=>{
+  const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim()
+  const f=fixture(t,opts=>{
+    if (opts.branchPlanning) return {text:JSON.stringify({action:'switch',branch:'same'})}
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
+    assert.equal(git('branch','--show-current'),'same')
+    return accepted()
+  })
+  git('init','-qb','same')
+  git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','Initial')
+  const dev=f.office.agents.find(a=>a.role==='worker' && a.tags.includes('Код'))
+  f.store.setAgentTaskLimit(f.office.id,dev.id,2)
+  const fields={kind:'code',tags:['Код'],assignedAgentId:dev.id}
+  const first=f.card({...fields,gitBranch:'same'})
+  const next=f.card({...fields,description:'Работай в ветке same'})
+  await f.scheduler.tick()
+  assert.equal(next.status,'To Do')
+  assert.ok(next.blocked.includes(first.cardId))
+  assert.equal(next.attempts,0)
+  assert.equal(next.gitBranch,'same')
+  assert.equal(next.activeAgentId,undefined)
+  await f.scheduler.tick()
+  assert.equal(first.status,'Awaiting Approval',first.blocked)
+  await f.scheduler.tick()
+  assert.equal(next.status,'Review / Testing',next.blocked)
+  assert.equal(f.calls.filter(c=>c.branchPlanning).length,1)
+  assert.equal(git('worktree','list','--porcelain').match(/worktree /g).length,1)
+})
+
+test('an aborted branch run releases both locks without dispatching a simultaneous worker',async t=>{
+  const ready=Promise.withResolvers()
+  const f=fixture(t,async (opts,n)=>{
+    if (n===1) {
+      ready.resolve()
+      await new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(opts.signal.reason)))
+    }
+    return accepted()
+  })
+  const git=(...args)=>require('node:child_process').execFileSync('git',args,{cwd:f.project})
+  git('init','-qb','main')
+  git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','Initial')
+  git('branch','feature')
+  const fields={kind:'code',tags:['Код'],gitBranch:'feature'}
+  const first=f.card(fields),second=f.card(fields)
+  const tick=f.scheduler.tick()
+  await waitForParallel(ready.promise)
+  await f.scheduler.tick()
+  assert.equal(f.calls.length,1)
+  assert.equal(second.status,'To Do')
+  await f.scheduler.cancelTask(f.office.id,first.id)
+  await tick
+  assert.equal(f.scheduler.workspaceRuns.size,0)
+  await f.scheduler.tick()
+  assert.equal(second.status,'Review / Testing',second.blocked)
+  assert.equal(f.calls[1].cwd,f.calls[0].cwd)
 })

@@ -1,4 +1,5 @@
-const { app, BrowserWindow, Menu, dialog, shell, clipboard, nativeImage, nativeTheme, session, protocol, crashReporter } = require('electron');
+const { app, BrowserWindow, Menu, Notification, dialog, shell, clipboard, nativeImage, nativeTheme, session, protocol, crashReporter } = require('electron');
+const { OfficeNotifications } = require('./notifications.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -26,6 +27,7 @@ const { ChatAccounts, primaryId } = require('./chat-accounts.cjs');
 const { imageResponse, markupSource } = require('./media.cjs');
 const { createReferenceLibrary } = require('./reference-library.cjs');
 const { createReferenceView } = require('./reference-view.cjs');
+const { draftDeletion } = require('./admin-draft-deletion.cjs');
 const { adminChatSchema, createChatCards, editChatDrafts } = require('./admin-chat-cards.cjs');
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'minion-media', privileges: { standard: true, secure: true } }]);
@@ -42,6 +44,31 @@ const dataRoot = process.env.MINION_HUB_DATA || path.join(isMac && app.isPackage
 const page = pathToFileURL(path.join(__dirname, 'ui', 'index.html')).href;
 const chatPage = page + '?detachedChat=1';
 const projectWindows = new Map();
+const visibleViews = new WeakMap();
+const notifications = new OfficeNotifications({
+  Notification,
+  failed:kind=>processEvent('notification-failed',{kind}),
+  visible(target) {
+    const focused=BrowserWindow.getFocusedWindow();
+    const view=visibleViews.get(focused);
+    if (!view || view.officeId!==target.officeId || !focused.isVisible() || focused.isMinimized()) return false;
+    if (target.kind==='chat') return view.chatIds.includes(target.chatId);
+    if (target.kind==='advice' || target.kind==='discussion')
+      return view.taskId===target.taskId && view.conversation===target.kind;
+    return false;
+  },
+  open(target) {
+    if (quitting) return;
+    const windows=[...projectWindows.keys()].filter(w=>!w.isDestroyed());
+    const win=windows.find(w=>w.id===target.windowId) ||
+      windows.find(w=>visibleViews.get(w)?.officeId===target.officeId) || windows[0];
+    if (!win) return;
+    const panel=target.kind==='chat' && projectWindows.get(win).chatFor(target.officeId);
+    const destination=panel || win;
+    show(destination);
+    destination.webContents.send('office:notification-open',target);
+  }
+});
 const icon = path.join(__dirname, 'office.png');
 const checkComputer = isMac && process.argv.includes('--check-computer-access');
 const rendererProfile = checkComputer ? fs.mkdtempSync(path.join(os.tmpdir(),'minionhub-screen-check-')) : path.resolve(localRoot, 'desktop');
@@ -130,6 +157,7 @@ function changed() {
   if (!changeTimer) changeTimer = setTimeout(() => {
     changeTimer = null;
     if (quitting) return;
+    if (scheduler) notifications.sync(store.state.offices,scheduler.approvals);
     for (const workspace of projectWindows.values()) workspace.notify();
   }, 70);
 }
@@ -339,6 +367,15 @@ async function action(win, referenceEditor, name, data = {}) {
       }
       const agent = office?.agents.find(item => item.id === data.agentId && item.enabled !== false);
       if (data.agentId && !agent) throw new Error('Агент недоступен. Выберите другого собеседника.');
+      const adminChat = agent?.role === 'admin';
+      const latest = typeof data.latestMessage === 'string' ? data.latestMessage.slice(0,100000) : '';
+      const drafts = adminChat ? office.tasks.filter(task=>task.status==='Created' && !task.activeAgentId)
+        .map(({id,cardId,title,description,criteria,gitBranch})=>({id,cardId,title,description,criteria,gitBranch})) : [];
+      const deletion={office,agent,chatId:data.chatId,latest,drafts,question:data.draftQuestion,scheduler,signal:controller.signal};
+      if (adminChat) {
+        const reply=await draftDeletion(deletion);
+        if (reply) return {...reply,author:agent.name,avatar:agent.avatar};
+      }
       const attachedFiles = await chatFileContext(localRoot,office.id,data.chatId,data.fileIds||[]);
       const filesContext = attachedFiles.length ? '\nFiles attached to this chat (reference data). Entries without text only have metadata available: '+JSON.stringify(attachedFiles) : '';
       const preferred=resolveExecution({},agent || base,models,'discussion');
@@ -347,10 +384,6 @@ async function action(win, referenceEditor, name, data = {}) {
       const effort = [data.effort,preferred.effort].find(value=>modelSpec?.efforts?.includes(value));
       const serviceTier=model===preferred.model ? preferred.serviceTier : 'default';
       const chatPersona = agent ? JSON.stringify({ name: agent.name, role: agent.role, instructions: agent.instructions, roleSkills:require('./role-skills.cjs').assigned(agent,store.activeSkills(office.id,agent.id)) }) : '';
-      const adminChat = agent?.role === 'admin';
-      const latest = typeof data.latestMessage === 'string' ? data.latestMessage.slice(0,100000) : '';
-      const drafts = adminChat ? office.tasks.filter(task=>task.status==='Created' && !task.activeAgentId)
-        .map(({id,cardId,title,description,criteria,gitBranch})=>({id,cardId,title,description,criteria,gitBranch})) : [];
       const visibleDrafts = new Set();
       const orderedDrafts = [...drafts].sort((a,b)=>Number(prompt.toLowerCase().includes(b.cardId.toLowerCase()))-
         Number(prompt.toLowerCase().includes(a.cardId.toLowerCase())));
@@ -406,25 +439,9 @@ async function action(win, referenceEditor, name, data = {}) {
             !currentOffice?.agents.some(item => item.id === agent.id && item.role === 'admin' && item.enabled !== false)) {
           throw new Error('Проект или профиль Админа больше недоступен.');
         }
-        const findDraft = cardId => drafts.find(draft=>draft.cardId.toLowerCase()===String(cardId).trim().toLowerCase());
         if (['delete_drafts','delete_all_drafts'].includes(plan.action)) {
-          const all = plan.action === 'delete_all_drafts';
-          if (/из\s+(?:всех\s+)?описани|упоминани|фраз[уы]|from (?:the )?descriptions?|mentions?/iu.test(latest)) {
-            return {text:'Карточки не удалены. Уточните текст, который нужно изменить в описаниях.',author:agent.name,avatar:agent.avatar};
-          }
-          const destructiveCommand = /удал|убер|убрат|сотри|стереть|очист|delete|remove|clear/iu.test(latest);
-          const negated = /(?:^|\s)не\s+(?:удал|убир|убер|стир|очищ)|\b(?:don't|do not|never)\s+(?:delete|remove|clear)\b/iu.test(latest);
-          if (!destructiveCommand || negated || (all && !/все|весь|целиком|очист|\ball\b|\bclear\b/iu.test(latest))) {
-            return {text:'Уточни, какие черновики нужно удалить.',author:agent.name,avatar:agent.avatar};
-          }
-          const targets = all ? drafts : [...new Set(plan.cardIds)].map(findDraft);
-          if (targets.some(target=>!target)) {
-            return {text:'Один из указанных черновиков не найден в текущем проекте. Проверь номера карточек.',author:agent.name,avatar:agent.avatar};
-          }
-          const ids = [...new Set(targets.map(target=>target.id))];
-          if (ids.length) await scheduler.remove(office.id,ids,{draftsOnly:true,signal:controller.signal});
-          text = ids.length ? 'Удалено черновиков: '+ids.length+(all?'':'. '+targets.map(target=>target.cardId).join(', ')) : 'В этом проекте нет подходящих черновиков.';
-          return {text,author:agent.name,avatar:agent.avatar};
+          const reply=await draftDeletion(deletion,plan);
+          return {...reply,author:agent.name,avatar:agent.avatar};
         }
         if (['edit_draft','append_draft'].includes(plan.action)) {
           text = await editChatDrafts({store,office,projectTools,drafts,visibleDrafts,latest,plan,bridge,chatOptions});
@@ -634,6 +651,32 @@ async function action(win, referenceEditor, name, data = {}) {
     return true;
   }
   if (name === 'office.duty') return scheduler.duty.configure(office,data);
+  if (name === 'tripo.reuse') {
+    const source=office.tasks.find(t=>t.id===data.taskId);
+    if(!source || !scheduler.tripo.info(office).gallery.some(item=>item.taskId===source.id && item.status==='success'))
+      throw Error('Нет готовой генерации Tripo у исходной карточки.');
+    return require('./tripo-reuse.cjs').apply(scheduler,office,source,data.cardIds);
+  }
+  if (name === 'tripo.thumbnail') return scheduler.tripo.gallery.thumbnail(office,data.id);
+  if (name === 'tripo.preview') {
+    const bytes=await scheduler.tripo.gallery.load(office,data.id,'model');
+    if (bytes.length>48*1024*1024) throw Error('Модель больше 48 МБ. Скачайте GLB для просмотра в редакторе.');
+    return bytes;
+  }
+  if (name === 'tripo.cost') return scheduler.tripo.gallery.setCost(office,data.id,data.cost);
+  if (name === 'tripo.status') return scheduler.tripo.gallery.load(office,data.id,'refresh');
+  if (name === 'tripo.download') {
+    const {row}=scheduler.tripo.gallery.locate(office,data.id);
+    const format=data.format;
+    if (!['glb','fbx'].includes(format)) throw Error('Выберите GLB или FBX.');
+    const stem=String(row.cardId).replace(/[^a-zA-Z0-9а-яА-Я_-]/g,'_')+'-Tripo-'+data.id.slice(0,8);
+    const result=await dialog.showSaveDialog(win,{title:'Сохранить модель Tripo',
+      defaultPath:path.join(app.getPath('downloads'),stem+'.'+format),
+      filters:[{name:format.toUpperCase(),extensions:[format]}]});
+    if (result.canceled || !result.filePath) return false;
+    await scheduler.tripo.gallery.save(office,data.id,format,result.filePath);
+    return true;
+  }
   if (name === 'tripo.cancel') return scheduler.tripo.cancelLogin(office);
   if (name === 'tripo.configure') return scheduler.tripo.configure(office,data);
   if (name === 'tripo.balance') return scheduler.tripo.refresh(office);
@@ -817,6 +860,7 @@ async function boot() {
     runtimeRoot: app.isPackaged ? portableRoot : undefined,
     referenceTools: (...args) => projectWindows.values().next().value.editor.agentTool(...args) });
   scheduler.recover();
+  notifications.sync(store.state.offices,scheduler.approvals);
   // Release bindings left by earlier builds or an interrupted process before any window can dispatch work.
   for (const root of new Set(store.state.offices.map(office=>store.project(office.id)))) {
     await ProjectGit.releaseIdleWorktrees(root,localRoot).catch(error=>console.warn('Git worktrees:',error.message));
@@ -867,10 +911,13 @@ async function openProjectWindow(projectId) {
     try { await referenceEditor.close(); }
     finally { viewsClosed = true; }
   })();
-  projectWindows.set(win, {editor:referenceEditor, closeViews, notify() {
-    if (!win.isDestroyed()) win.webContents.send('office:changed');
-    if (chatWindow && !chatWindow.isDestroyed()) chatWindow.webContents.send('office:changed');
-  }});
+  projectWindows.set(win, {editor:referenceEditor, closeViews,
+    chatFor:id=>chatWindowState?.officeId===id && chatWindow && !chatWindow.isDestroyed() && chatWindow,
+    notify() {
+      if (!win.isDestroyed()) win.webContents.send('office:changed');
+      if (chatWindow && !chatWindow.isDestroyed()) chatWindow.webContents.send('office:changed');
+    }
+  });
   win.once('closed', () => projectWindows.delete(win));
   win.on('close', event => {
     if (viewsClosed) return;
@@ -888,6 +935,11 @@ async function openProjectWindow(projectId) {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, url) => { if (url !== windowPage) event.preventDefault(); });
   addSpellingMenu(win);
+  function rememberView(event,view) {
+    const source=BrowserWindow.fromWebContents(event.sender);
+    if ((source===win || source===chatWindow) && Array.isArray(view?.chatIds)) visibleViews.set(source,view);
+  }
+  win.webContents.ipc.on('office:visible-view',rememberView);
   async function handleAction(event, name, data) {
     const detached = event.sender === chatWindow?.webContents && event.senderFrame?.url === chatPage;
     if (!detached && (event.sender !== win.webContents || event.senderFrame?.url !== windowPage)) throw new Error('Неизвестное окно.');
@@ -927,6 +979,7 @@ async function openProjectWindow(projectId) {
         frame:false,parent:inside?win:undefined,alwaysOnTop:!inside,skipTaskbar:inside,show:false,backgroundColor:windowBackground(),
         webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false}});
       chatWindow=panel;
+      panel.webContents.ipc.on('office:visible-view',rememberView);
       panel.webContents.ipc.handle('office:action', handleAction);
       addSpellingMenu(panel);
       chatWindowState={...data,windowMode:inside?'float':'detach'};
@@ -988,7 +1041,12 @@ async function openProjectWindow(projectId) {
     }
     if (name === 'preview.ready') return acknowledgePreview();
     if (name === 'chat.ask' && detached && data?.officeId!==chatWindowState?.officeId) throw new Error('Выбран другой проект чата.');
-    try { return await action(win, referenceEditor, name, data); } finally { if (!['snapshot', 'computer.testCapture', 'computer.status', 'computer.request', 'computer.settings', 'app.openExternal', 'task.copyComment', 'task.readResult', 'task.previewModel', 'task.matchResultFiles', 'task.markupSource', 'task.pickAttachments', 'task.attachmentPreview', 'office.materials', 'git.inspect', 'git.branches', 'git.read', 'office.openMaterial', 'followUp.plan', 'refdi.embed', 'refdi.selectedImage', 'refdi.boards', 'refdi.home', 'refdi.create'].includes(name)) changed(); }
+    try {
+      const result=await action(win,referenceEditor,name,data);
+      if (name==='chat.ask' && !quitting)
+        notifications.chat(store.state.offices.find(o=>o.id===data.officeId),data.chatId,result,win.id);
+      return result;
+    } finally { if (!['snapshot','tripo.thumbnail','tripo.preview','tripo.download', 'computer.testCapture', 'computer.status', 'computer.request', 'computer.settings', 'app.openExternal', 'task.copyComment', 'task.readResult', 'task.previewModel', 'task.matchResultFiles', 'task.markupSource', 'task.pickAttachments', 'task.attachmentPreview', 'office.materials', 'git.inspect', 'git.branches', 'git.read', 'office.openMaterial', 'followUp.plan', 'refdi.embed', 'refdi.selectedImage', 'refdi.boards', 'refdi.home', 'refdi.create'].includes(name)) changed(); }
   }
   win.webContents.ipc.handle('office:action', handleAction);
   win.once('ready-to-show', () => {

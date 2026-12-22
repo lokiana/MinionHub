@@ -16,7 +16,7 @@ const response = {type:'object',additionalProperties:false,required:['action','m
 }};
 const permissions = {
   location:'Разрешать просмотр текущего пути', listing:'Разрешать список файлов текущей папки',
-  unityChecks:'Обычные проверки Unity', unityProjectCheck:'Unity ProjectCheck'
+  unityChecks:'Обычные проверки Unity', unityProjectCheck:'Unity ProjectCheck', unityGPUProfile:'Unity GPUProfile'
 };
 const actions = ['assist','retry','context','time',...Object.keys(permissions)];
 const labels = {minutes:'Время, мин',tokens:'Новые токены и ответ',total:'Токены с кешем'};
@@ -48,7 +48,9 @@ function permissionRule({job,request}) {
     if (!job.unityProject || !version || versionChanged!==false) return {title,manual:'Смена версии Unity требует подтверждения.'};
     if (operation==='ProjectCheck') return {title,key:'unityProjectCheck'};
     if (['Import','Graphics','EditMode','PlayMode'].includes(operation)) return {title,key:'unityChecks'};
-    return {title,manual:'Запуск профилировщика и игры требует подтверждения.'};
+    if (operation==='GPUProfile' && request.capture===false) return {title,key:'unityGPUProfile'};
+    if (operation==='GPUProfile' && request.capture===true) return {title,manual:'Захват кадра Metal требует вашего подтверждения.'};
+    return {title,manual:'Запуск требует вашего подтверждения.'};
   }
   const match=diagnostic(request);
   if (match) return {...match,title:permissions[match.key]};
@@ -119,9 +121,9 @@ class DutyAdmin {
     this.scheduler.changed();
   }
 
-  alert(office,task,text,admin=this.active(office)) {
+  alert(office,task,text,admin=this.active(office),question) {
     if (!admin || (task.dutyAlert?.text===text && task.dutyAlert.status===task.status && task.dutyAlert.blocked===task.blocked)) return;
-    task.dutyAlert = {text,status:task.status,blocked:task.blocked};
+    task.dutyAlert = {text,status:task.status,blocked:task.blocked,...(question && {question})};
     this.record(office,task,'user',text,admin);
   }
 
@@ -169,7 +171,7 @@ class DutyAdmin {
     for (const item of this.scheduler.pending.values()) if (item.job.office===office) this.approval(item);
     for (const job of this.scheduler.running.values()) {
       if (job.office!==office || !this.allowed(job,'assist') || !job.steer || job.dutyController ||
-          [...this.scheduler.pending.values()].some(p=>p.job===job)) continue;
+          job.unityStatus || [...this.scheduler.pending.values()].some(p=>p.job===job)) continue;
       const idle = Date.now() - job.activityAt;
       if (idle<idleMs) continue;
       if (job.nudged) {
@@ -210,7 +212,8 @@ class DutyAdmin {
           cwd:this.scheduler.store.workDir(office.id,task.id),signal,chatOnly:true,dutyAdmin:true,writable:false,
           outputSchema:response,onUsage:(usage,id)=>job.guard.count(usage,id),
           prompt:JSON.stringify({cardId:task.cardId,title:task.title,description:task.description.slice(0,8000),
-            agentContext:task.agentContext,criteria:task.criteria,projectModels,agent:agent.name,review:job.review,question:question.slice(0,1500),
+            agentContext:task.agentContext,criteria:task.criteria,projectModels,unityStatus:job.unityStatus,
+            agent:agent.name,review:job.review,question:question.slice(0,1500),
             history:sinceReset(task,agent).slice(-8).map(c=>({author:c.author,text:c.text.slice(0,800)}))})
         });
         if (!current()) return;
@@ -220,7 +223,7 @@ class DutyAdmin {
         message = answer.message.trim().slice(0,1000);
         if (answer.action!=='advise') {
           job.dutyQuestion = message;
-          this.alert(office,task,message);
+          this.alert(office,task,message,admin,run?.id || new Date().toISOString());
           return;
         }
       }

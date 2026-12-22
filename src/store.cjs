@@ -426,11 +426,12 @@ class Store {
       for (const agent of office.agents) agent.skillIds = (agent.skillIds || []).map(id => ids.get(id) || id);
       delete office.skills;
     }
-    // The two shipped macOS guides promised a prompt on every launch. Keep user edits intact.
+    // Update only shipped guides from before the Unity status tool. Preserve edits.
     const unityGuide = this.state.skills.find(skill => skill.source === 'builtin' && skill.name === 'unity-cli-minionhub');
     if (unityGuide && [
       '8050420573329f4fb8c19705e77d84a21f24087e87abe0029c500fb8e5175bc9',
-      'c52b84c136ecd0780d208cca28c297e0a828465a6e04b6397d4469e89186f6b1'
+      'c52b84c136ecd0780d208cca28c297e0a828465a6e04b6397d4469e89186f6b1',
+      '541487666d5a4e9bed25d2006f3128806723c9fad238f621c0ff4c13b0424412'
     ].includes(createHash('sha256').update(unityGuide.body).digest('hex'))) {
       unityGuide.body = readDefinition(path.join(__dirname, 'skills', unityGuide.name, 'SKILL.md')).body;
       changed = true;

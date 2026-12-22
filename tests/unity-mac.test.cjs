@@ -490,7 +490,7 @@ test('duty approves a validated ProjectCheck for a restricted 3D worker and repo
   assert.equal(office.agents.find(a=>a.id===task.workerId).fullAccess,false);
 });
 
-test('duty never grants GPU profiling, migrations, shell lookalikes or consent from text',mac,async t=>{
+test('duty requires separate GPU permission and never grants capture, migrations or lookalikes',mac,async t=>{
   const {root,project,run,spawn}=fixture(t);
   const store=new Store(path.join(root,'data'),path.join(root,'local'));
   const office=store.state.offices[0];
@@ -509,8 +509,123 @@ test('duty never grants GPU profiling, migrations, shell lookalikes or consent f
   assert.equal(await onApproval('Unity ProjectCheck'),false);
   assert.equal(await onApproval('Unity ProjectCheck',{command:['Unity','-batchmode'],profile:'office_write'}),false);
   await assert.rejects(run({operation:'GPUProfile'},{onApproval,profileRoot:path.join(root,'profiles')}),{code:'UNITY_DENIED'});
+  scheduler.duty.configure(office,{enabled:true,adminId,actions:['unityChecks','unityProjectCheck','unityGPUProfile']});
+  await assert.rejects(run({...profileArgs,capture:true},{onApproval,profileRoot:path.join(root,'profiles')}),{code:'UNITY_DENIED'});
   write(project,marker,'m_EditorVersion: 6000.3.23f1');
+  await assert.rejects(run({...profileArgs,version},{onApproval,profileRoot:path.join(root,'profiles')}),{code:'UNITY_DENIED'});
   await assert.rejects(run({operation:'ProjectCheck',version},{onApproval}),{code:'UNITY_DENIED'});
   assert.equal(spawn.mock.callCount(),0);
   assert.ok(office.dutyLog.every(row=>row.type==='user'));
+});
+
+test('pending GPU approval leaves Unity free, then joins behind the running check', {...mac,timeout:5000}, async t=>{
+  const {root,run,events,spawn}=fixture(t);
+  const pending=Promise.withResolvers(), decision=Promise.withResolvers(), queued=Promise.withResolvers();
+  const controller=new AbortController();
+  t.after(()=>controller.abort());
+  const gpu=run(profileArgs,{profileRoot:path.join(root,'saved'),signal:controller.signal,
+    onApproval(){pending.resolve();return decision.promise;},
+    onStart(_,phase){if (phase==='queued') queued.resolve();}
+  });
+  await pending.promise;
+  const launch=once(events,'launch');
+  const other=run({operation:'ProjectCheck'},{signal:controller.signal});
+  const [event]=await launch;
+  assert.ok(event.args.includes('MinionHub.ProjectCheck.Run'));
+  decision.resolve(true);
+  await queued.promise;
+  assert.equal(spawn.mock.callCount(),1);
+  controller.abort();
+  await Promise.all([assert.rejects(gpu,{name:'AbortError'}),assert.rejects(other,{name:'AbortError'})]);
+  assert.equal(spawn.mock.callCount(),1);
+});
+
+test('card, duty consultation and Admin see approval before queue, then GPU permission starts both passes', {...mac,timeout:5000}, async t=>{
+  const {root,project,events,spawn,run}=fixture(t);
+  const store=new Store(path.join(root,'data'),path.join(root,'local'));
+  const office=store.state.offices[0];
+  store.bind(office.id,project);
+  const adminId=office.agents.find(a=>a.role==='admin').id;
+  const {id}=store.saveTask(office.id,{kind:'3d',title:'Клео',description:'Проверить модель',tags:['3D']});
+  const task=store.task(office.id,id);
+  task.status='To Do';
+  const notice=Promise.withResolvers(),queued=Promise.withResolvers();
+  let tools,consulted;
+  const scheduler=new Scheduler({store,bridge:{async run(opts){
+    if (opts.dutyAdmin) {
+      consulted=JSON.parse(opts.prompt).unityStatus;
+      return {text:JSON.stringify({action:'advise',message:'Ожидается разрешение.'})};
+    }
+    tools=opts;
+    opts.onSteerReady(async text=>notice.resolve(text));
+    write(opts.cwd,'deliverables/Assets/Model.fbx','; FBX 7.4.0');
+    await opts.onTool('office_unity_check',profileArgs);
+    assert.equal(JSON.parse(await opts.onTool('office_unity_check',{operation:'Status'})).phase,'idle');
+    return {text:JSON.stringify({outcome:'complete',summary:'Готово',files:['deliverables/Assets/Model.fbx']}),images:[]};
+  }},onChange(){if (task.progress?.includes('ожидает очереди')) queued.resolve();}});
+  t.after(()=>scheduler.stop());
+  const configure=extra=>scheduler.duty.configure(office,{enabled:true,adminId,actions:['assist','unityChecks','unityProjectCheck',...extra]});
+  configure([]);
+  const work=scheduler.tick();
+  assert.match(await notice.promise,/GPUProfile.*выключено/);
+  const status=async()=>JSON.parse(await tools.onTool('office_unity_check',{operation:'Status'}));
+  const pending=await status();
+  assert.equal(pending.phase,'approval');
+  assert.equal(pending.timeoutMinutes,null);
+  assert.equal(pending.setting,'Unity GPUProfile');
+  assert.match(pending.reason,/выключено/);
+  assert.equal(scheduler.approvals.length,1);
+  await assert.rejects(tools.onTool('office_unity_check',{operation:'Status',capture:true}),/только operation/);
+  await assert.rejects(tools.onTool('office_unity_check',{operation:'PlayMode'}),/GPUProfile.*подтверждения/);
+  await tools.onTool('office_ask_duty_admin',{question:'Почему ожидает GPUProfile?'});
+  assert.deepEqual(consulted,pending);
+  const chat=require('../src/chat-project-tools.cjs').chatProjectTools({store,officeId:office.id,scheduler,admin:true,adminId});
+  assert.deepEqual(JSON.parse(await chat.call('office_read_card',{cardId:task.cardId})).unityStatus,pending);
+  assert.equal(spawn.mock.callCount(),0);
+  const launch=once(events,'launch');
+  const other=run({operation:'Import'});
+  const [event]=await launch;
+  configure(['unityGPUProfile']);
+  await queued.promise;
+  assert.equal((await status()).phase,'queued');
+  assert.equal(scheduler.approvals.length,0);
+  assert.equal(spawn.mock.callCount(),1);
+  const build=once(events,'launch');
+  write(event.output,'success.txt',version);
+  event.child.emit('close',0);
+  await other;
+  const [editor]=await build;
+  assert.equal((await status()).timeoutMinutes,30);
+  const first=once(events,'launch');
+  mockBuild(editor);
+  const [timing]=await first;
+  assert.equal((await status()).timeoutMinutes,5);
+  const second=once(events,'launch');
+  mockPass(timing,false);
+  const [render]=await second;
+  assert.match((await status()).message,/2\/2/);
+  mockPass(render,true);
+  await work;
+  assert.equal(task.status,'Review / Testing',task.blocked);
+  assert.ok(office.dutyLog.some(r=>r.type==='allow' && r.text.includes('GPUProfile')));
+  assert.equal(task.comments.filter(c=>c.source==='unity-test' && c.profileId).length,1);
+  assert.equal(spawn.mock.callCount(),4);
+});
+
+test('cancelled GPU approval cannot start Unity after a late grant', {...mac,timeout:5000}, async t=>{
+  const {root,run,spawn}=fixture(t);
+  const pending=Promise.withResolvers(), decision=Promise.withResolvers();
+  const controller=new AbortController();
+  const stages=[];
+  const gpu=run(profileArgs,{profileRoot:path.join(root,'saved'),signal:controller.signal,
+    onApproval(){pending.resolve();return decision.promise;},
+    onStart(_,phase){stages.push(phase);}
+  });
+  await pending.promise;
+  controller.abort();
+  await assert.rejects(gpu,{name:'AbortError'});
+  decision.resolve(true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(stages,['verify','approval']);
+  assert.equal(spawn.mock.callCount(),0);
 });

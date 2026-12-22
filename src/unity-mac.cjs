@@ -11,12 +11,13 @@ const { inside, snapshot, spawnUnity } = require('./unity-runner.cjs');
 const GPU = require('./gpu-report.cjs');
 const { verifyMacSignature } = require('./unity-mac-signature.cjs');
 const versionPattern = /^\d{1,4}\.\d{1,3}\.\d{1,4}[abfp]\d{1,4}(?:c\d{1,3})?$/;
+const editorMinutes = 30, playerMinutes = 5;
 const operations = ['Import', 'EditMode', 'PlayMode', 'Graphics', 'GPUProfile', 'ProjectCheck'];
 const unityMacTool = {
   name: 'office_unity_check',
-  description: 'Run one macOS Unity check with audio output muted using the office approval settings on a fresh disposable copy including current card changes. Import checks compilation. Graphics renders the scene main camera or a built-in Metal probe and returns a PNG and metrics. GPUProfile builds a macOS Metal Development Player and runs two passes for GPU/CPU timing, memory, rendering and instancing counters. The default is the first enabled scene. Use capture for an optional local Xcode Metal trace. ProjectCheck calls only MinionHub.ProjectCheck.Run in trusted project Editor code. It must write Application.unityVersion to success.txt under MINIONHUB_OUTPUT on success, optionally metrics.csv (16 KiB) and preview.png (4 MiB), then call EditorApplication.Exit(0). MINIONHUB_SCENE supplies the optional scene. No shell or custom arguments.',
+  description: 'Use operation Status alone to inspect this card’s current check, approval, queue or running stage without starting Unity. Run one macOS Unity check with audio output muted using the office approval settings on a fresh disposable copy including current card changes. Import checks compilation. Graphics renders the scene main camera or a built-in Metal probe and returns a PNG and metrics. GPUProfile builds a macOS Metal Development Player and runs two passes for GPU/CPU timing, memory, rendering and instancing counters. The default is the first enabled scene. Use capture for an optional local Xcode Metal trace. ProjectCheck calls only MinionHub.ProjectCheck.Run in trusted project Editor code. It must write Application.unityVersion to success.txt under MINIONHUB_OUTPUT on success, optionally metrics.csv (16 KiB) and preview.png (4 MiB), then call EditorApplication.Exit(0). MINIONHUB_SCENE supplies the optional scene. No shell or custom arguments.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['operation'], properties: {
-    operation: { type: 'string', enum: operations },
+    operation: { type: 'string', enum: [...operations, 'Status'] },
     version: { type: 'string', description: 'Defaults to ProjectVersion.txt. Specify an installed version only for an intended migration of the copy.' },
     scene: { type: 'string', description: 'Optional Assets/...unity path for Graphics, GPUProfile or ProjectCheck.' },
     warmup: { type:'integer', minimum:30, maximum:1800, description:'GPUProfile only. Warm-up frames per pass, default 90.' },
@@ -104,7 +105,7 @@ function launch(binary, argv, project, output, scene, signal, player, profileId)
     }
     const abort = () => stop(signal.reason);
     signal?.addEventListener('abort', abort, { once: true });
-    const minutes=player?5:30;
+    const minutes=player?playerMinutes:editorMinutes;
     const timeout = setTimeout(() => stop(new Error('Проверка Unity превысила '+minutes+' мин.')), minutes * 60000);
     child.once('error', err => { reason ??= err; });
     child.once('close', code => {
@@ -175,7 +176,7 @@ async function runPlayers(output,config,{signal,onStart,profileRoot,onProfile}) 
     const stat=await fsp.lstat(binary);
     if (!stat.isFile() || stat.nlink!==1 || await fsp.realpath(binary)!==binary || !(stat.mode & 0o111))
       throw new Error('Некорректный исполняемый файл Unity Player.');
-    onStart?.(direct?'Metal · 2/2 · счётчики рендера'+(capture?' и захват кадра':''):'Metal · 1/2 · время GPU, CPU и память');
+    onStart?.(direct?'Metal · 2/2 · счётчики рендера'+(capture?' и захват кадра':''):'Metal · 1/2 · время GPU, CPU и память','player',playerMinutes);
     const code=await launch(binary,argv,output,dir,config.scene,signal,{...config,capture});
     signal?.throwIfAborted();
     const read=(file,max=128)=>artifact(dir,file,max)?.toString().trim();
@@ -209,7 +210,7 @@ function snapshotVersion({ scoped, deliverables }, initial) {
   return version;
 }
 
-async function runCopy(options) {
+async function prepareCheck(options) {
   const { project, args, signal, onApproval, onStart } = options;
   const { operation, scene, testFilter, assembly } = args;
   const initial = editorVersion(project);
@@ -220,10 +221,11 @@ async function runCopy(options) {
     resolution:args.resolution||'1920x1080',capture:args.capture===true,cardId:options.cardId} : null;
   if (profile && (!options.profileRoot || !path.isAbsolute(options.profileRoot)))
     throw new Error('Не задана папка локальных профилей Unity.');
-  const { binary, stamp, checkModule } = await resolveEditor(version, signal);
+  onStart?.('Unity · '+operation+' · проверка редактора', 'verify');
+  const editor = await resolveEditor(version, signal);
   signal?.throwIfAborted();
   if (options.fullAccess !== true || options.approvalMode !== 'auto') {
-    const prompt = ['Запустить Unity в сеансе macOS?', 'Редактор: ' + binary, 'Проект: ' + project,
+    const prompt = ['Запустить Unity в сеансе macOS?', 'Редактор: ' + editor.binary, 'Проект: ' + project,
       'Проверка: ' + [operation, scene, testFilter, assembly].filter(Boolean).join(' · '),
       effective !== initial ? 'Версия в изменениях карточки: ' + initial + ' → ' + effective : '',
       version !== effective ? 'Миграция временной копии: ' + effective + ' → ' + version : '',
@@ -235,12 +237,23 @@ async function runCopy(options) {
       profile ? 'Временная копия и сборка будут удалены. Отчёт и CSV останутся в MinionHub. Агент получит сводку, если запуск начат из карточки.' :
       'Папка проверки будет удалена. Диагностика, метрики и снимок могут быть переданы агенту.'].filter(Boolean).join('\n');
     // Only the verified runner, never card text, identifies the requested permission.
-    const request = {kind:'unity',operation,version,versionChanged:initial!==effective || version!==effective};
-    if (typeof onApproval !== 'function' || await waitForSignal(Promise.resolve(onApproval(prompt,request)), signal) !== true)
-      throw Object.assign(new Error('Пользователь отклонил проверку Unity.'), { code: 'UNITY_DENIED' });
+    const request = {kind:'unity',operation,version,versionChanged:initial!==effective || version!==effective,
+      ...(profile && {capture:profile.capture})};
+    onStart?.('Unity · '+operation+' · ожидает подтверждения до входа в очередь', 'approval');
+    if (typeof onApproval !== 'function' || await waitForSignal(Promise.resolve(onApproval(prompt,request)), signal) !== true) {
+      signal?.throwIfAborted();
+      throw Object.assign(new Error('Разрешение на проверку Unity не получено. Запуск не состоялся.'), { code: 'UNITY_DENIED' });
+    }
   }
   signal?.throwIfAborted();
-  onStart?.('Подготовка копии Unity');
+  return { initial, effective, version, profile, ...editor };
+}
+
+async function runCopy(options, prepared) {
+  const { project, args, signal, onStart } = options;
+  const { operation, scene, testFilter, assembly } = args;
+  const { initial, effective, version, profile, binary, stamp, checkModule } = prepared;
+  onStart?.('Unity · '+operation+' · подготовка копии', 'copy');
   const temp = await fsp.mkdtemp(path.join(fs.realpathSync.native(os.tmpdir()), 'MinionHub-Unity-'));
   const copy = path.join(temp, 'Project'), output = path.join(temp, 'Output');
   try {
@@ -272,7 +285,7 @@ async function runCopy(options) {
     checkModule?.();
     if (editorStamp(binary) !== stamp) throw new Error('Изменился файл редактора Unity.');
     signal?.throwIfAborted();
-    onStart?.(profile?'Unity · сборка macOS Development Player':'Unity · ' + operation);
+    onStart?.(profile?'Unity · сборка macOS Development Player':'Unity · ' + operation, 'editor', editorMinutes);
     const profileId=profile && require('node:crypto').createHash('sha256').update(options.profileRoot).digest('hex').slice(0,16);
     const code = await launch(binary, argv, copy, output, scene, signal, null, profileId);
     signal?.throwIfAborted();
@@ -314,11 +327,18 @@ async function runMacUnity(options) {
   if (process.platform !== 'darwin') throw new Error('Эта проверка доступна в macOS.');
   const args = { ...options.args };
   validate(args);
+  options.signal?.throwIfAborted();
+  const check = { ...options, args };
+  // Only approved checks enter the shared queue. Keep the verified editor
+  // stamp and both versions for the pre-launch checks after waiting.
+  const prepared = await prepareCheck(check);
+  options.signal?.throwIfAborted();
+  check.onStart?.('Unity · '+args.operation+' · ожидает очереди на запуск', 'queued');
   let started = false;
   const run = queue.then(() => {
     options.signal?.throwIfAborted();
     started = true;
-    return runCopy({ ...options, args });
+    return runCopy(check, prepared);
   });
   queue = run.catch(() => {});
   return waitForSignal(run, options.signal, () => !started);

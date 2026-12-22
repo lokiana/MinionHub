@@ -61,7 +61,7 @@ function saveQuickChats(projectId=quickChatProjectId) {
   try { localStorage.setItem(key,JSON.stringify({active,history})); }
   catch {
     const textHistory=history.map(({messages,...chat})=>({
-      ...chat,images:[],messages:messages.map(({role,text,quote,author,mentionedName,files})=>({role,text,quote,author,mentionedName,files}))
+      ...chat,images:[],messages:messages.map(({role,text,quote,author,agentId,draftQuestion,mentionedName,files})=>({role,text,quote,author,agentId,draftQuestion,mentionedName,files}))
     }));
     try {
       localStorage.setItem(key,JSON.stringify({active,history:textHistory}));
@@ -666,6 +666,23 @@ async function handleQuickChat(node) {
   refreshQuickChat(id,true);
 }
 
+function pendingDraftQuestion(chat,office) {
+  const last=chat.messages.at(-1);
+  if (last?.role!=='assistant') return;
+  if (last.draftQuestion) return last.draftQuestion;
+  // Older builds stored the canned question as text only. Walk back through
+  // consecutive repetitions of that exact exchange, never through other turns.
+  const admin=office.agents.find(a=>a.role==='admin' && a.name===last.author);
+  if (!admin) return;
+  for(let i=chat.messages.length-1;i>0;i-=2) {
+    const reply=chat.messages[i], request=chat.messages[i-1];
+    if(reply.role!=='assistant' || reply.agentId || reply.author!==admin.name ||
+      reply.text!=='Уточни, какие черновики нужно удалить.' || request.role!=='user' || request.quote) return;
+    if(!/^\s*(?:вс[её]|all)[!.\s]*$/iu.test(request.text))
+      return {officeId:office.id,chatId:chat.id,agentId:admin.id,legacy:request.text};
+  }
+}
+
 async function sendQuickChat(form) {
   const chat=chatById(form.dataset.id);
   const text=form.elements.text.value.trim();
@@ -678,9 +695,11 @@ async function sendQuickChat(form) {
   if(!office || office.id!==projectId) return;
   const agents=office.agents||[];
   const mention=chatMentionPattern(agents)?.exec(text);
+  const draftQuestion=!chat.quote && !images.length && !files.length ? pendingDraftQuestion(chat,office) : undefined;
+  const recipient=chat.defaultAgentId || (draftQuestion && /^(?:вс[её](?: черновики)?|all(?: drafts)?|отмена|нет|.+-\d+)[!.]*$/iu.test(text) ? draftQuestion.agentId : undefined);
   const agent=mention ? agents.find(item=>('@'+item.name).toLowerCase()===mention[2].toLowerCase())
-    : agents.find(item=>item.id===chat.defaultAgentId);
-  if ((mention || chat.defaultAgentId) && (!agent || agent.enabled===false)) {
+    : agents.find(item=>item.id===recipient);
+  if ((mention || recipient) && (!agent || agent.enabled===false)) {
     message('Этот агент недоступен. Выберите другого собеседника или измените @упоминание.',true);
     return;
   }
@@ -705,11 +724,11 @@ async function sendQuickChat(form) {
   saveQuickChats(projectId);
   refreshQuickChat(chat.id,false,true);
   try {
-    const reply=await invoke('chat.ask',{runId:chat.runId,prompt,latestMessage:text,images:entry.images,chatId:chat.id,fileIds,model:chat.model,effort:chat.effort,officeId:office.id,agentId:agent?.id});
+    const reply=await invoke('chat.ask',{runId:chat.runId,prompt,latestMessage:text,draftQuestion,images:entry.images,chatId:chat.id,fileIds,model:chat.model,effort:chat.effort,officeId:office.id,agentId:agent?.id});
     if (reply?.stopped) chat.stopped=true;
     else {
       if (!reply?.text?.trim()) throw Error('Ответ пуст. Попробуйте ещё раз.');
-      chat.messages.push({role:'assistant',text:reply.text,author:reply.author,avatar:reply.avatar});
+      chat.messages.push({role:'assistant',text:reply.text,author:reply.author,avatar:reply.avatar,agentId:agent?.id,draftQuestion:reply.draftQuestion});
     }
     saveQuickChats(projectId);
   } catch(error) {

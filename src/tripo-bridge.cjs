@@ -10,6 +10,7 @@ const {imageExtension,downloadModel}=require('./public-images.cjs');
 const References=require('./reference-selection.cjs');
 
 const Studio=require('./tripo-studio.cjs');
+const {TripoGallery,galleryItems,validGlb}=require('./tripo-gallery.cjs');
 const studioTools=require('./tripo-studio-tools.cjs');
 // Legacy API keys remain saved, but spending from the developer account requires an explicit selection.
 const modeOf=entry=>entry?.mode==='api'?'api':'studio';
@@ -72,8 +73,7 @@ function readImage(store,office,task,file) {
 }
 
 function saveModel(bytes,cwd,id) {
-  if (!Buffer.isBuffer(bytes) || bytes.length<20 || bytes.toString('ascii',0,4)!=='glTF' ||
-      bytes.readUInt32LE(4)!==2 || bytes.readUInt32LE(8)!==bytes.length || bytes.toString('ascii',16,20)!=='JSON')
+  if (!validGlb(bytes))
     throw Error('Tripo не вернул корректный GLB 2.0 до 256 МБ.');
   const name='tripo-'+id+'.glb', file=path.join(cwd,name);
   if (fs.lstatSync(cwd).isSymbolicLink()) throw Error('Изменилась рабочая папка.');
@@ -83,6 +83,41 @@ function saveModel(bytes,cwd,id) {
       throw Error('В рабочей папке уже есть другой файл '+name+'.');
   } else fs.writeFileSync(file,bytes,{flag:'wx'});
   return name;
+}
+
+function continuationTool(spec,mode) {
+  const ops=mode==='studio'?['list','describe','call','download','import_model','missing_part']:['list','fetch','missing_part'];
+  return {...spec,description:'Continue verified 3D assets only. list first. Never regenerate existing models. missing_part requires part (unique missing component name) and prompt describing only this new separate component. Paid operations use credits.'+
+    (mode==='studio'?' import_model with fileId from list reuses or imports that exact approved GLB/FBX. Prefer existing modelIds. describe, call with argumentsJson and download with downloadId for processing, rigging and animation.':' fetch with taskId retrieves your part.'),
+    inputSchema:{...spec.inputSchema,properties:{operation:{type:'string',enum:ops},part:string,prompt:string,
+      ...(mode==='studio'?{fileId:string,name:string,argumentsJson:string,downloadId:string}:{taskId:string})}}};
+}
+
+function approvedInputs(store,office,task,studio,originals) {
+  const files=(task.attachments || []).filter(file=>{
+    const ref=file.reviewSource;
+    if(!ref || !file.sha256 || !/\.(glb|fbx)$/i.test(file.name) || file.size>104857600 ||
+      !task.reviewInputs?.some(d=>d.id===ref.id && d.versionId===ref.versionId)) return false;
+    const source=office.tasks.find(t=>t.id===ref.id);
+    const batch=source?.comments.find(c=>c.id===ref.versionId)?.result?.batchId;
+    return batch && source.outputs.some(f=>f.batchId===batch && f.id===ref.fileId && f.sha256===file.sha256) &&
+      References.permitted(source,task,ref.versionId,ref.fileId);
+  });
+  const imports=studio.jobs.filter(row=>row.importHash && files.some(f=>f.sha256===row.importHash));
+  for(const [importHash,model] of originals || []) {
+    if(files.some(f=>f.sha256===importHash)) imports.push({importHash,modelIds:[model],status:'success',fingerprint:true});
+  }
+  const models=files.map(f=>({fileId:f.id,name:f.name,source:f.reviewSource.cardId,
+    modelIds:imports.find(r=>r.importHash===f.sha256 && r.status==='success')?.modelIds || []}));
+  return {models,imports,baseIds:models.flatMap(m=>m.modelIds),read(id) {
+    const file=files.find(f=>f.id===id);
+    const input=file && store.ownedCardFile(office.id,task.id,file,'input');
+    if(!input || fs.statSync(input).size>104857600) throw Error('Нужен проверенный GLB или FBX до 100 МБ из списка карточки.');
+    const bytes=fs.readFileSync(input),ext=path.extname(file.name).toLowerCase();
+    if(hash(bytes)!==file.sha256 || (ext==='.glb'?!validGlb(bytes):!bytes.toString('ascii',0,18).startsWith('Kaydara FBX Binary')))
+      throw Error('Проверка 3D-вложения не пройдена.');
+    return {bytes,ext};
+  }};
 }
 
 class TripoBridge {
@@ -98,6 +133,7 @@ class TripoBridge {
       this.entries={};
       console.warn('Не удалось прочитать локальные настройки Tripo. Автодоступ отключён.');
     }
+    this.gallery=new TripoGallery(this,request);
     this.busy=new Set();
     this.openBrowser=openBrowser;
     this.signIns=new Map();
@@ -112,7 +148,7 @@ class TripoBridge {
     const entry=this.entry(office);
     const mode=modeOf(entry);
     const jobs=(mode==='api'?entry?.jobs:entry?.studio?.jobs) || [];
-    return {mode,apiConnected:!!entry?.secret,studioConnected:!!entry?.studio?.secret,
+    return {mode,gallery:galleryItems(office,entry),apiConnected:!!entry?.secret,studioConnected:!!entry?.studio?.secret,
       signingIn:this.signIns.has(office.id),connected:!!bindingId(entry),agentId:entry?.agentId ?? defaultAgent(office),enabled:entry?.enabled ?? true,
       balance:entry?.balance,checkedAt:entry?.checkedAt,model,count:jobs.length,
       credits:Math.round(jobs.reduce((sum,j)=>sum+(j.cost || 0),0)*100)/100,
@@ -136,11 +172,13 @@ class TripoBridge {
     this.cancelLogin(office);
     const entry=this.entry(office);
     if (!mode) {
+      this.gallery.clear(office,this.entries[office.id]);
       if (this.entries[office.id]) this.save(office);
       return;
     }
     if (!entry || !['studio','api'].includes(mode)) throw Error('Проверьте выбранное подключение.');
     const next={...entry};
+    this.gallery.clear(office,entry,mode);
     if (mode==='studio') delete next.studio;
     else {
       delete next.secret;
@@ -187,7 +225,7 @@ class TripoBridge {
         controller.signal.throwIfAborted();
         if (this.entry(office)!==next || !this.store.state.offices.includes(office))
           throw Error('Настройки проекта изменились. Откройте их заново.');
-        this.save(office,{...next,studio:{secret,id:randomUUID(),jobs:[]}});
+        this.save(office,{...next,studio:{secret,id:randomUUID(),jobs:previous?.studio?.jobs || []}});
       } finally {
         this.signIns.delete(office.id);
         this.onChange();
@@ -244,9 +282,26 @@ class TripoBridge {
     const mode=modeOf(entry);
     const id=bindingId(entry);
     const {tool:spec,guidance:instructions}=mode==='studio'?studioTools:{tool,guidance};
-    return {tool:spec,guidance:instructions,call:(args,cwd)=>this.call(job,args,cwd,{mode,id})};
+    return {tool:job.tripoBase?continuationTool(spec,mode):spec,guidance:instructions,call:(args,cwd)=>this.call(job,args,cwd,{mode,id})};
   }
   async call(job,args,cwd,access) {
+    if(args.operation!=='missing_part') return this.perform(job,args,cwd,access);
+    const {task,office}=job;
+    if(!task.tripoSourceId || !job.tripoBase || !this.allowed(job)) throw Error('Нет подтверждённого источника Tripo.');
+    const part=typeof args.part==='string' && args.part.normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' ');
+    if(!part || part.length>100 || typeof args.prompt!=='string' || !args.prompt.trim() || args.prompt.length>720)
+      throw Error('Укажите название и описание только недостающей детали.');
+    const key=hash(JSON.stringify([office.id,task.tripoSourceId,part]));
+    if(this.busy.has(key)) throw Error('Эта деталь уже создаётся.');
+    const entry=this.entry(office);
+    const duplicate=[...entry.jobs,...(entry.studio?.jobs || [])].find(r=>r.partKey===key &&
+      (r.context!==contextId(job) || (r.key?'studio':'api')!==modeOf(entry)) && !['failed','cancelled'].includes(r.status));
+    if(duplicate) throw Error('Деталь уже запрашивалась в '+duplicate.cardId+'. Используйте существующий результат.');
+    this.busy.add(key);
+    try { return await this.perform(job,{operation:'missing_part',part,prompt:args.prompt},cwd,access,key); }
+    finally { this.busy.delete(key); }
+  }
+  async perform(job,args,cwd,access,partKey) {
     const {office,task,controller:{signal}}=job;
     const binding=this.entry(office);
     const context=contextId(job);
@@ -260,6 +315,16 @@ class TripoBridge {
         throw Error('Автодоступ к Tripo для этой карточки выключен.');
     };
     check();
+    const reuse=!!task.tripoSourceId;
+    let part;
+    if(reuse) {
+      if(!job.tripoBase) throw Error('Сначала подтвердите исходную модель Tripo.');
+      if(args.operation==='missing_part') {
+        part=args.part;
+        const prompt='Single isolated accessory or missing component only. No character, body or existing assembly. Part: '+part+'. '+args.prompt.trim();
+        args=mode==='api'?{operation:'generate',prompt}:{operation:'missing_part',prompt,part};
+      } else if(args.operation==='generate') throw Error('Повторная генерация модели отключена.');
+    }
     let session,key;
     if (mode==='studio') {
       session=this.sessions.get(job);
@@ -276,7 +341,7 @@ class TripoBridge {
     } else if (args.operation!=='list') key=await this.key(binding);
     // Keychain access can suspend the call while permissions or jobs change.
     check();
-    const images=(task.attachments || []).filter(file=>{
+    const images=reuse?[]:(task.attachments || []).filter(file=>{
       if (!/\.(?:png|jpe?g|webp)$/i.test(file.name)) return false;
       const origin=file.reviewSource;
       if (!origin) return true;
@@ -284,34 +349,45 @@ class TripoBridge {
       return source && References.permitted(source,task,origin.versionId,origin.fileId);
     });
     if (mode==='studio') {
+      if(reuse && !session.originals && ['list','import_model'].includes(args.operation)) {
+        session.originals=await this.gallery.originalModels(office,job.tripoBase,session.client,check);
+      }
       const rows=this.entry(office).studio.jobs.filter(row=>row.context===context);
       const persist=row=>{
         const current=this.entry(office);
         if (current?.studio?.id!==id) throw Error('Подключение Tripo Studio изменилось.');
+        const prior=current.studio.jobs.find(item=>item.key===row.key);
         const jobs=current.studio.jobs.filter(item=>item.key!==row.key);
+        row={title:task.title,...prior,...row,...(partKey && {partKey}),manualCost:prior?.manualCost};
         this.save(office,{...current,studio:{...current.studio,jobs:[...jobs,row]}});
       };
-      const save=async(url,handle)=>{
+      const save=async(url,handle,rowKey)=>{
         let bytes;
         try { bytes=await this.download(url,AbortSignal.any([signal,AbortSignal.timeout(120000)])); }
         catch { throw Error('Не удалось скачать модель. Запросите свежую ссылку в Studio.'); }
         check();
-        return saveModel(bytes,cwd,handle);
+        const file=saveModel(bytes,cwd,handle);
+        if (rowKey) this.gallery.remember(office,mode,rowKey,bytes);
+        return file;
       };
+      const lock=reuse && args.operation==='import_model' && id+':'+task.attachments.find(f=>f.id===args.fileId)?.sha256;
+      if(lock && this.busy.has(lock)) throw Error('Эта модель уже передаётся в Tripo.');
+      if(lock) this.busy.add(lock);
       try {
         return JSON.stringify(await studioTools.run({args,client:session.client,session,signal,check,
           fetcher:this.fetcher,context,revision:task.revisionRequest,cardId:task.cardId,rows,persist,save,
+          continuation:reuse?approvedInputs(this.store,office,task,this.entry(office).studio,session.originals):null,
           images:images.map(({id,name,reviewSource})=>({id,name,source:reviewSource?.cardId})),
           readImage:fileId=>readImage(this.store,office,task,images.find(f=>f.id===fileId))}));
       } catch (error) {
         session.client=null;
         throw error;
-      }
+      } finally { if(lock) this.busy.delete(lock); }
     }
     const jobs=this.entry(office).jobs.filter(row=>row.task===task.id && row.context===context);
     if (args.operation==='list') return JSON.stringify({model,
       images:images.map(({id,name,reviewSource})=>({id,name,source:reviewSource?.cardId})),
-      tasks:jobs.map(({taskId,status,created,cost})=>({taskId,status,created,cost}))});
+      tasks:jobs.map(({taskId,status,created,cost,part})=>({taskId,status,created,cost,part}))});
     const api=(route,body)=>{
       check();
       return request(this.fetcher,key,route,signal,body);
@@ -319,7 +395,9 @@ class TripoBridge {
     const persist=row=>{
       const current=this.entry(office);
       if (!current || current.secret!==binding.secret) throw Error('Подключение Tripo изменилось.');
+      const prior=current.jobs.find(item=>item.taskId===row.taskId);
       const jobs=current.jobs.filter(item=>item.taskId!==row.taskId);
+      row={...prior,...row,manualCost:prior?.manualCost};
       this.save(office,{...current,jobs:[...jobs,row]});
     };
     if (args.operation==='generate') {
@@ -338,7 +416,7 @@ class TripoBridge {
       });
       const texture=args.texture!==false;
       const options={model,texture,pbr:texture,...(args.faceLimit && {face_limit:args.faceLimit})};
-      const fingerprint=hash(JSON.stringify([office.id,context,task.revisionRequest,options,prompt,inputs.map(i=>[i.view,hash(i.bytes)])]));
+      const fingerprint=hash(JSON.stringify(part?[office.id,context,'missing_part',part]:[office.id,context,task.revisionRequest,options,prompt,inputs.map(i=>[i.view,hash(i.bytes)])]));
       const existing=jobs.find(j=>j.fingerprint===fingerprint);
       if (existing) return JSON.stringify({taskId:existing.taskId,status:existing.status,reused:true});
       if (this.busy.has(fingerprint)) throw Error('Этот запрос Tripo уже отправляется. Проверьте list.');
@@ -356,7 +434,7 @@ class TripoBridge {
         const payload=prompt?{prompt}:tokens.length===1?{input:tokens[0].front}:{inputs:tokens};
         const {task_id:taskId}=await api('/generation/'+mode+'-to-model',{...options,...payload});
         if (!validId(taskId)) throw Error('Tripo не вернул номер генерации. Проверьте API Usage перед повтором.');
-        persist({taskId,task:task.id,context,cardId:task.cardId,created:new Date().toISOString(),status:'queued',fingerprint});
+        persist({taskId,task:task.id,context,...(part && {part,partKey}),cardId:task.cardId,title:task.title,name:'tripo_'+mode+'_to_model',version:model,created:new Date().toISOString(),status:'queued',fingerprint});
         return JSON.stringify({taskId,status:'queued'});
       } finally { this.busy.delete(fingerprint); }
     }
@@ -382,6 +460,7 @@ class TripoBridge {
     catch { signal.throwIfAborted(); throw Error('Не удалось скачать GLB. Повторите fetch для той же задачи.'); }
     check();
     result.file=saveModel(bytes,cwd,row.taskId);
+    this.gallery.remember(office,mode,row.taskId,bytes);
     return JSON.stringify(result);
   }
 }

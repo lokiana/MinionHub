@@ -45,7 +45,7 @@ async function readPublic(address, signal, redirects = 0, markdown = false, mode
     response.destroy();
     return null;
   }
-  const limit=model?256*1024*1024:markdown?128*1024:html?htmlLimit:imageLimit;
+  const limit=model==='thumbnail'?imageLimit:model?256*1024*1024:markdown?128*1024:html?htmlLimit:imageLimit;
   if (!html && Number(response.headers['content-length'])>limit) {
     response.destroy();
     return null;
@@ -107,9 +107,16 @@ async function fetchMarkdown(url,signal) {
   return new TextDecoder('utf-8',{fatal:true}).decode(result.bytes);
 }
 
+// Tripo can serve a signed WebP preview as application/octet-stream.
+// Keep the public-address checks and image byte limit, verify the signature.
+async function downloadThumbnail(url,signal) {
+  const file=await readPublic(url,signal,0,false,'thumbnail');
+  return file && imageExtension(file.bytes)?file:null;
+}
+
 async function downloadModel(url,signal) {
   const file=await readPublic(url,signal,0,false,true);
   return file?.bytes;
 }
 
-module.exports={fetchReferencePreview,fetchMarkdown,downloadModel,imageExtension};
+module.exports={downloadThumbnail,fetchReferencePreview,fetchMarkdown,downloadModel,imageExtension};

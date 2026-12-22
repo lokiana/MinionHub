@@ -142,7 +142,8 @@ test('concurrent chat cards create a shared branch once and switch the main chec
   const folders=await Promise.all([6,2].map(i=>f.scheduler.prepareWorktree({
     task:f.office.tasks[i],office:f.office,agent:f.artist,controller:new AbortController(),isolated:true
   },f.project)));
-  assert.notEqual(...folders);
+  assert.equal(...folders);
+  assert.equal(folders[0],fs.realpathSync.native(f.project));
   assert.equal(git('branch','--show-current'),'Models');
   assert.equal(git('rev-parse','HEAD'),git('rev-parse','main'));
   assert.equal(f.office.tasks.flatMap(t=>t.comments).filter(c=>c.text.includes('Создана локальная ветка')).length,1);
@@ -336,7 +337,7 @@ test('admin queues a parallel batch after review, rolls back cycles and saves th
   assert.equal(end.status,'To Do');
 });
 
-async function startedDraft(t) {
+async function startedDraft(t,legacy=false) {
   const f=editing(t);
   const git=(...args)=>execFileSync('git',args,{cwd:f.project,encoding:'utf8'}).trim();
   git('init','-q','-b','main');
@@ -345,7 +346,16 @@ async function startedDraft(t) {
   git('branch','next');
   const task=f.office.tasks[0];
   const prepare=()=>f.scheduler.prepareWorktree({task,office:f.office,agent:f.artist,controller:new AbortController(),isolated:true},f.project);
-  const folder=await prepare();
+  let folder;
+  if (legacy) {
+    const {store,office}=f;
+    const gitTools=require('../src/project-git.cjs');
+    folder=gitTools.cardDirectory(store.materialProject(office.id),store.localRoot,office.id,task.id,task.gitBranch);
+    git('worktree','add','-q','--detach',folder,task.gitBranch);
+    fs.writeFileSync(folder+'.branch',task.gitBranch);
+    task.managedWorktreeId=path.basename(folder);
+    task.branchWorkspace=task.gitBranch;
+  } else folder=await prepare();
   task.workerId=f.artist.id;
   f.scheduler.hold(task,'Остановлено вручную');
   task.gitBase='main';
@@ -387,7 +397,7 @@ test('branch batch fails atomically on delivered cards and does not reuse an old
 });
 
 test('admin discards only a confirmed owned checkout and rebuilds it without the old worker context',async t=>{
-  const f=await startedDraft(t);
+  const f=await startedDraft(t,true);
   const {store,office,task,folder,artist,scheduler}=f;
   const chat=(latest,confirmGit)=>chatProjectTools({store,officeId:office.id,admin:true,adminId:f.admin.id,scheduler,latest,confirmGit,signal:f.chatOptions.signal});
   const clear=async tools=>{
@@ -426,8 +436,10 @@ test('admin discards only a confirmed owned checkout and rebuilds it without the
   for(const name of ['git-draft.json','worker-context.json']) assert.equal(fs.existsSync(path.join(dir,name)),false);
   assert.equal(fs.readFileSync(input,'utf8'),'input 0');
   assert.equal(f.git('rev-parse','Models'),f.git('rev-parse','main'));
-  assert.equal(await f.prepare(),folder);
-  assert.equal(fs.existsSync(path.join(folder,'draft.txt')),false);
+  const reopened=await f.prepare();
+  assert.equal(execFileSync('git',['branch','--show-current'],{cwd:reopened,encoding:'utf8'}).trim(),'Models');
+  assert.equal(fs.existsSync(path.join(reopened,'draft.txt')),false);
+  await assert.rejects(clear(chat(command)),/Нет отдельной/);
 });
 
 for (const action of ['draft','queue']) test('office chat saves 100 linked cards in a single '+action+' request',async t=>{
@@ -453,4 +465,59 @@ test('101 requested cards are rejected before creating a partial batch',async t=
   const cards=Array.from({length:101},(_,i)=>({...f.plan.cards[0],title:'Шаг '+i,references:[]}));
   await assert.rejects(createChatCards({...f,latest:'Создай 101 карточку',plan:{action:'draft',requestedCount:101,cards}}),/до 100/);
   assert.equal(f.office.tasks.length,0);
+});
+
+const {draftDeletion}=require('../src/admin-draft-deletion.cjs');
+function deletionChat(t) {
+  const {office,admin,chatId,scheduler,chatOptions:{signal}}=editing(t);
+  const send=(latest,question,plan)=>draftDeletion({office,agent:admin,chatId,latest,question,scheduler,signal,
+    drafts:office.tasks.filter(d=>d.status==='Created' && !d.activeAgentId)},plan);
+  return {office,send};
+}
+
+test('admin draft deletion accepts ВСЕ in reply and removes only idle drafts',async t=>{
+  const {office,send}=deletionChat(t);
+  const [busy,queued]=office.tasks;
+  busy.activeAgentId='worker';
+  queued.status='To Do';
+  const reply=await send('@Админ, удали черновики');
+  assert.equal(reply.draftQuestion.ids.length,5);
+  assert.equal(office.tasks.length,7);
+  assert.match((await send('ВСЕ',reply.draftQuestion)).text,/Удалено черновиков: 5/);
+  assert.deepEqual(office.tasks.map(d=>d.id),[busy.id,queued.id]);
+  assert.match((await send('Удали все черновики!')).text,/нет свободных/);
+});
+
+test('admin draft deletion accepts exact numbers and rejects a different chat, changed list or cancellation',async t=>{
+  const {office,send}=deletionChat(t);
+  const {draftQuestion:q}=await send('Удали черновики');
+  for(const key of ['officeId','agentId','chatId']) assert.equal(await send('Все',{...q,[key]:'other'}),undefined);
+  assert.match((await send('Отмена',q)).text,/отменено/);
+  for(const text of ['Все?','все кроме Test-5','не все','да','Test-5, Test-999']) assert.equal(await send(text,q),undefined);
+  office.tasks[0].status='To Do';
+  assert.match((await send('Все!',q)).text,/изменился/);
+  office.tasks[0].status='Created';
+  office.tasks[0].id=randomUUID();
+  assert.match((await send('всё',q)).text,/изменился/);
+  assert.equal(office.tasks.length,7);
+  const ids=office.tasks.slice(1,3).map(d=>d.cardId);
+  assert.match((await send(ids.join(', '),q)).text,/Удалено черновиков: 2/);
+  assert.equal(office.tasks.length,5);
+  assert.ok(office.tasks.every(d=>!ids.includes(d.cardId)));
+});
+
+test('admin draft deletion never accepts a model plan alone, exclusions, negation or text edits as delete-all',async t=>{
+  const {office,send}=deletionChat(t);
+  const plan={action:'delete_all_drafts',cardIds:[]};
+  for (const text of ['ВСЕ','всё','не удаляй все черновики','Удали все черновики кроме Test-6',
+    'удали все упоминания из описаний','Удалить все черновики?','Расскажи как устроены черновики']) {
+    assert.equal(await send(text),undefined);
+    assert.ok((await send(text,undefined,plan)).text);
+    assert.equal(office.tasks.length,7);
+  }
+  const ask=await send('Удали ненужные черновики',undefined,{action:'delete_drafts',cardIds:[]});
+  assert.ok(ask.draftQuestion);
+  assert.match((await send('удали Test-5',undefined,{action:'delete_drafts',cardIds:['Test-5']})).text,/Удалено черновиков: 1/);
+  assert.match((await send('@Админ, удали все черновики!')).text,/Удалено черновиков: 6/);
+  assert.equal(office.tasks.length,0);
 });

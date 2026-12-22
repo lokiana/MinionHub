@@ -5,12 +5,16 @@ const {randomUUID}=require('node:crypto');
 const {contextMarker}=require('./store.cjs');
 const {resultVersions}=require('./results.cjs');
 
+function isIdle(scheduler,office,task,{requirePause=true}={}) {
+  return office.tasks.includes(task) && (!requirePause || task.held || task.status==='Created') &&
+    task.status!=='Done' && !task.humanDecision && !task.gitHandoff && !task.pendingFeedback &&
+    !task.activeAgentId && !scheduler.adviceBusy(office,task) && !scheduler.moving.has(task) &&
+    !scheduler.accepting.has(task) && ![...scheduler.running.values()].some(job=>job.task===task) &&
+    !scheduler.activeModelRuns.some(run=>run.taskId===task.id);
+}
+
 function assertIdle(scheduler,office,task,{requirePause=true}={}) {
-  if (!office.tasks.includes(task) || (requirePause && !task.held && task.status!=='Created') ||
-      task.status==='Done' || task.humanDecision || task.gitHandoff || task.pendingFeedback ||
-      task.activeAgentId || scheduler.adviceBusy(office,task) || scheduler.moving.has(task) ||
-      scheduler.accepting.has(task) || [...scheduler.running.values()].some(job=>job.task===task) ||
-      scheduler.activeModelRuns.some(run=>run.taskId===task.id)) {
+  if (!isIdle(scheduler,office,task,{requirePause})) {
     throw Error(task.cardId+' · Нужна свободная карточка'+(requirePause?' на паузе или в черновиках':'')+' без приёмки и незавершённого сохранения.');
   }
 }
@@ -111,4 +115,4 @@ function clearResults(store,office,plan,agent) {
   }))};
 }
 
-module.exports={assertIdle,resetCard,cleanupPlan,clearResults};
+module.exports={isIdle,assertIdle,resetCard,cleanupPlan,clearResults};

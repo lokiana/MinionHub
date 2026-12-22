@@ -94,3 +94,41 @@ test('a submitted admin instruction survives a reload without replay and is save
   assert.equal(retry.chat.draft,text);
   assert.equal(retry.chat.messages.length,0);
 });
+
+test('draft selection survives reload and follows a one-off admin mention for one reply only',async()=>{
+  const storage=new Map();
+  const first=openChat(storage);
+  const question={agentId:'a',officeId:'office',chatId:first.chat.id,ids:['draft']};
+  first.ui.invoke=async()=>({author:'Админ',text:'Какие черновики удалить?',draftQuestion:question});
+  await first.send('@Админ, удали черновики');
+  const next=openChat(storage);
+  await next.send('ВСЕ');
+  await next.send('ВСЕ');
+  assert.equal(next.calls[0].agentId,'a');
+  assert.deepEqual(JSON.parse(JSON.stringify(next.calls[0].draftQuestion)),question);
+  assert.equal(next.calls[1].draftQuestion,undefined);
+  assert.equal(next.calls[1].agentId,undefined);
+});
+
+test('legacy repeated questions recover only the immediately preceding deletion exchange',async()=>{
+  const {chat,send,calls,choose}=openChat();
+  choose('a');
+  const question={role:'assistant',author:'Админ',text:'Уточни, какие черновики нужно удалить.'};
+  chat.messages.push({role:'user',text:'Удали черновики'},question,{role:'user',text:'ВСЕ'},question);
+  await send('ВСЕ');
+  const data=calls[0];
+  const {draftDeletion}=require('../src/admin-draft-deletion.cjs');
+  const removed=[];
+  const opts={office:{id:data.officeId},agent:{name:'Админ',id:data.agentId},latest:data.latestMessage,
+    chatId:data.chatId,question:data.draftQuestion,drafts:[{id:'one',cardId:'Test-1'}],
+    scheduler:{remove:(...args)=>removed.push(args)},signal:new AbortController().signal};
+  await draftDeletion(opts);
+  assert.deepEqual(removed,[[data.officeId,['one'],{draftsOnly:true,signal:opts.signal}]]);
+  chat.messages.push({role:'user',text:'Не удаляй черновики'},question);
+  await send('ВСЕ');
+  await draftDeletion({...opts,question:calls[1].draftQuestion});
+  assert.equal(removed.length,1);
+  chat.messages.push({role:'user',text:'Удали черновики'},question,{role:'user',text:'Стоп'},{role:'assistant',text:'ОК'});
+  await send('ВСЕ');
+  assert.equal(calls[2].draftQuestion,undefined);
+});

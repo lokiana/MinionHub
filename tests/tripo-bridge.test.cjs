@@ -233,8 +233,8 @@ function studioFixture(t) {
     if (service.deny) url.searchParams.set('error','access_denied');
     assert.equal((await fetch(url)).status,200);
   };
-  const names=['tripo_text_to_model','tripo_image_to_model','tripo_create_image_upload_grant','tripo_get_model_task',
-    'tripo_export_model','tripo_list_model_assets','tripo_get_model_task_by_idempotency_key'];
+  const names=['tripo_create_model_upload_grant','tripo_import_model','tripo_retarget_model','tripo_list_motion_presets','tripo_text_to_model','tripo_image_to_model','tripo_create_image_upload_grant','tripo_get_model_task',
+    'tripo_export_model','tripo_list_model_assets','tripo_get_model_task_by_idempotency_key','tripo_get_model_asset','tripo_get_model_export'];
   f.bridge.fetcher=async(url,params)=>{
     logs.push(url);
     if (url.startsWith('https://openapi.')) return api(url,params);
@@ -257,7 +257,7 @@ function studioFixture(t) {
     if (url.startsWith('https://bucket.s3.amazonaws.com/')) {
       assert.equal(params.method,'PUT');
       assert.equal(params.headers.Authorization,undefined);
-      assert.equal(params.headers['content-type'],'image/png');
+      assert.equal(params.headers['content-type'],service.uploadType || 'image/png');
       assert.equal(params.body.length,service.uploadSize);
       assert.equal(params.headers['if-none-match'],'*');
       assert.equal(params.headers['content-length'],String(service.uploadSize));
@@ -280,6 +280,7 @@ function studioFixture(t) {
     assert.equal(method,'tools/call');
     if (service.status) return new Response(null,{status:service.status});
     if (service.insufficient) return reply({isError:true,content:[{type:'text',text:'There are not enough credits for this operation.'}]});
+    if (service.read) return reply({structuredContent:service.read(args.name,args.arguments)});
     if (args.name==='tripo_create_image_upload_grant') {
       service.uploadSize=args.arguments.size_bytes;
       return reply({structuredContent:{upload_grant:{required_headers:{'Content-Length':String(service.uploadSize),'Content-Type':'image/png',
@@ -508,3 +509,220 @@ for (const mode of ['studio','api','unity-only','blender-only','export-failure',
     }
   });
 }
+
+test('Tripo gallery pairs legacy Studio exports by model, recovers preview and GLB using read tools only',async t=>{
+  const {bridge,office,task,studio,service,root,calls}=studioFixture(t);
+  await studio();
+  const entry=bridge.entry(office);
+  const old={context:'a',cardId:task.cardId,status:'success',created:'2026-01-02T03:04:05Z'};
+  entry.studio.jobs=[
+    {...old,key:'model-key',name:'tripo_image_to_model',ids:['job','asset']},
+    {...old,key:'other',name:'tripo_text_to_model',ids:['job2','asset2']},
+    {...old,key:'export-key',name:'tripo_export_model',ids:['export','job3','asset']},
+    {...old,key:'different',context:'b',name:'tripo_export_model',ids:['export2','job4','asset']}
+  ];
+  const reads=[];
+  service.read=(name,args)=>{
+    reads.push(name);
+    if (name==='tripo_get_model_task_by_idempotency_key') {
+      const generation=args.idempotency_key==='model-key';
+      assert.equal(args.creation_tool,generation?'tripo_image_to_model':'tripo_export_model');
+      return {found:true,task:generation?{status:'success',task_id:'job',model_ids:['asset']}:
+        {status:'success',task_id:'job3',export_id:'export',model_ids:[]}};
+    }
+    if (name==='tripo_get_model_asset') {
+      assert.equal(args.model_id,'asset');
+      return {model:{model_id:'asset',image_url:'https://example.org/ref.webp?private'}};
+    }
+    assert.equal(name,'tripo_get_model_export');
+    assert.equal(args.export_id,'export');
+    return {export:{export_id:'export',source_model_id:'asset',download_url:'https://example.org/model.glb?private'}};
+  };
+  const gallery=bridge.gallery;
+  const items=bridge.info(office).gallery;
+  assert.equal(items.length,3);
+  assert.equal(items[0].steps.length,2);
+  assert.equal(items[0].steps[0].cost,null);
+  assert.equal(items[0].taskId,task.id);
+  const [generation,exported]=items[0].steps;
+  gallery.preview=async url=>{
+    assert.equal(url,'https://example.org/ref.webp?private');
+    return {bytes:Buffer.from('RIFF0000WEBP1234')};
+  };
+  assert.match(await gallery.thumbnail(office,generation.id),/^data:image\/webp;base64,/);
+  const downloads=[];
+  bridge.download=async url=>{downloads.push(url);return glb;};
+  const dest=path.join(root,'model.glb');
+  await Promise.all([gallery.save(office,exported.id,'glb',dest),gallery.load(office,exported.id,'model')]);
+  assert.deepEqual(fs.readFileSync(dest),glb);
+  assert.deepEqual(downloads,['https://example.org/model.glb?private']);
+  assert.deepEqual(reads,['tripo_get_model_task_by_idempotency_key','tripo_get_model_asset',
+    'tripo_get_model_task_by_idempotency_key','tripo_get_model_export']);
+  const reopened=new TripoBridge({store:bridge.store,safeStorage:null,fetcher:()=>{throw Error('offline');}});
+  assert.deepEqual(await reopened.gallery.load(office,exported.id,'model'),glb);
+  assert.match(await reopened.gallery.thumbnail(office,generation.id),/^data:image/);
+  assert.equal(calls.length,0);
+  assert.equal(service.generations,undefined);
+  assert.doesNotMatch(JSON.stringify(bridge.info(office)),/model-key|export-key|job3|private|access-secret/);
+  assert.doesNotMatch(fs.readFileSync(bridge.file,'utf8'),/[?]private|access-secret/);
+  assert.equal(task.activeAgentId,undefined);
+  bridge.forget(office,'studio');
+  await assert.rejects(gallery.load(office,exported.id,'model'),/не найдена/);
+  assert.equal(fs.readdirSync(gallery.root).length,0);
+});
+
+test('Tripo gallery caches worker downloads and keeps manual cost distinct from reported and unknown cost',async t=>{
+  const {bridge,office,studio,activate,call,service}=studioFixture(t);
+  await studio();
+  activate();
+  await call(mcp('tripo_text_to_model',{prompt:'chair'}));
+  await call(mcp('tripo_get_model_task',{task_id:'task-1'}));
+  const result=await call(mcp('tripo_export_model',{source_model_id:'model-1',format:'glb'}));
+  await call({operation:'download',downloadId:result.result.download_url.split('=')[1]});
+  const gallery=bridge.gallery;
+  const steps=()=>bridge.info(office).gallery[0].steps;
+  const [first,second]=steps();
+  assert.ok(second);
+  gallery.setCost(office,first.id,0);
+  assert.deepEqual([steps()[0].cost,steps()[0].manual],[0,true]);
+  gallery.setCost(office,first.id,null);
+  assert.equal(steps()[0].cost,null);
+  assert.throws(()=>gallery.setCost(office,first.id,-1));
+  assert.throws(()=>gallery.setCost(office,first.id,'1'));
+  gallery.setCost(office,first.id,12.5);
+  service.read=()=>({task:{status:'success',task_id:'task-1',model_ids:['model-1'],credits_consumed:15}});
+  await gallery.load(office,first.id,'refresh');
+  assert.deepEqual([steps()[0].cost,steps()[0].manual],[15,false]);
+  assert.throws(()=>gallery.setCost(office,first.id,0),/подтверждена/);
+  bridge.download=bridge.fetcher=()=>{throw Error('offline');};
+  assert.deepEqual(await gallery.load(office,second.id,'model'),glb);
+  assert.equal(service.generations,1);
+});
+
+test('Tripo gallery re-downloads prior API tasks via GET without switching mode or granting agent access',async t=>{
+  const {bridge,office,connect,activate,call,task,calls,studio,root}=studioFixture(t);
+  await connect();
+  activate();
+  const {taskId}=await call({operation:'generate',prompt:'chair'});
+  task.held=true;
+  await studio();
+  const gallery=bridge.gallery;
+  const [item]=bridge.info(office).gallery;
+  assert.equal(item.mode,'api');
+  await gallery.load(office,item.id,'refresh');
+  assert.equal(bridge.info(office).gallery[0].cost,12);
+  await gallery.save(office,item.id,'glb',path.join(root,'download.glb'));
+  assert.equal(bridge.info(office).mode,'studio');
+  assert.equal(task.held,true);
+  assert.deepEqual(calls.slice(2).map(c=>[c.method,c.route]),[['GET','/tasks/'+taskId],['GET','/tasks/'+taskId]]);
+  await assert.rejects(gallery.load(office,'../other','model'));
+  await assert.rejects(gallery.load(office,item.id,'generate'));
+  await assert.rejects(gallery.save(office,item.id,'glb',path.join(root,'bad.exe')));
+  await assert.rejects(gallery.load({...office,id:'other'},item.id,'model'));
+  bridge.forget(office,'api');
+  await assert.rejects(gallery.load(office,item.id,'model'));
+  assert.equal(calls.length,4);
+});
+
+test('Tripo gallery rejects incomplete Studio assets and revocation during a download, without new exports',async t=>{
+  const {bridge,office,studio,activate,call,service,calls}=studioFixture(t);
+  await studio();
+  activate();
+  await call(mcp('tripo_text_to_model',{prompt:'chair'}));
+  await call(mcp('tripo_get_model_task',{task_id:'task-1'}));
+  const [{id}]=bridge.info(office).gallery;
+  service.read=name=>{
+    assert.equal(name,'tripo_get_model_asset');
+    return {model:{model_id:'model-1',model_url:service.url}};
+  };
+  await assert.rejects(bridge.gallery.load(office,id,'model'),/нет готовой ссылки/i);
+  service.url='https://example.org/file.glb';
+  bridge.download=async()=>Buffer.from('invalid');
+  await assert.rejects(bridge.gallery.load(office,id,'model'),/корректный файл/);
+  bridge.download=async()=>{bridge.forget(office,'studio');return glb;};
+  await assert.rejects(bridge.gallery.load(office,id,'model'),/не найдена/);
+  assert.equal(calls.length,0);
+  assert.equal(service.generations,1);
+});
+
+test('Tripo continuation preserves queue gates, skips generation and imports only reviewed files once',async t=>{
+  const {store,office,agent,task,bridge,studio,root,service}=studioFixture(t);
+  const reuse=require('../src/tripo-reuse.cjs');
+  agent.tripoOnly=true;
+  await studio();
+  const source=store.task(office.id,store.saveTask(office.id,{title:'Source',description:'Source',kind:'3d',tags:['3D'],assignedAgentId:agent.id}).id);
+  const input=path.join(root,'model.glb');
+  fs.writeFileSync(input,glb);
+  store.addFile(office.id,source.id,input,'model.glb',true);
+  const file=source.outputs[0];
+  const sha256=require('node:crypto').createHash('sha256').update(glb).digest('hex');
+  Object.assign(file,{relativePath:'ArtSource/model.glb',sha256,batchId:'batch'});
+  const version=store.addComment(source,'worker','Ready');
+  version.result={batchId:'batch',tripoModels:[{glb:file.relativePath,sha256}]};
+  const link={id:source.id,cardId:source.cardId,requireAcceptance:true};
+  Object.assign(task,{status:'To Do',afterReview:[link],agentContext:'Оставить',criteria:'Проверить'});
+  const before=structuredClone(task);
+  const events=[];
+  service.read=(name,args)=>{
+    events.push(name);
+    if(name==='tripo_create_model_upload_grant') {
+      service.uploadType='application/octet-stream';
+      service.uploadSize=glb.length;
+      assert.deepEqual(args,{format:'glb',size_bytes:glb.length});
+      return {upload_grant:{object_key:'private-object',upload_url:'https://bucket.s3.amazonaws.com/test',
+        required_headers:{'If-None-Match':'*','X-Amz-Meta-Owner-User-Id':'fixture'}}};
+    }
+    if(name==='tripo_import_model') {
+      assert.equal(args.resource_key,'private-object');
+      return {task:{task_id:'import-job',model_ids:['imported'],status:'success'}};
+    }
+    if(name==='tripo_list_motion_presets') return {items:[{motion_id:'preset:biped:walk'}]};
+    return {task_id:'move-1',status:'queued'};
+  };
+  let runs=0;
+  const scheduler=new Scheduler({store,tripo:bridge,bridge:{run:async opts=>{
+    runs++;
+    assert.equal(opts.tripoReuse,true);
+    assert.equal(opts.tripoPost,true);
+    assert.equal(opts.fullAccess,false);
+    assert.equal(opts.allowSubagents,false);
+    assert.ok(!opts.dynamicTools.some(t=>t.name==='office_tripo_deliver'));
+    const invoke=async args=>JSON.parse(await opts.onTool('office_tripo_studio',args));
+    const {models,tools}=await invoke({operation:'list'});
+    assert.equal(models.length,1);
+    assert.ok(!tools.includes('tripo_image_to_model'));
+    await assert.rejects(invoke(mcp('tripo_image_to_model',{})),/отключена/);
+    await assert.rejects(invoke(mcp('tripo_text_to_model',{})),/отключена/);
+    await assert.rejects(invoke(mcp('tripo_import_model',{resource_key:'no'})));
+    await assert.rejects(invoke({operation:'import_model',fileId:'unknown'}));
+    assert.deepEqual(events,[]);
+    const args={operation:'import_model',fileId:models[0].fileId};
+    await invoke(args);
+    assert.equal((await invoke(args)).reused,true);
+    const motion=mcp('tripo_retarget_model',{source_model_id:'imported',motion_source:'preset',motion_id:'preset:biped:walk'});
+    await assert.rejects(invoke(motion));
+    await invoke(mcp('tripo_list_motion_presets',{}));
+    await invoke(motion);
+    await invoke({operation:'missing_part',part:'ring',prompt:'plain gold ring'});
+    assert.equal((await invoke({operation:'missing_part',part:'Ring',prompt:'ring'})).reused,true);
+    fs.writeFileSync(path.join(opts.cwd,'deliverables','motion.fbx'),'Kaydara FBX Binary  fixture');
+    return {text:JSON.stringify({outcome:'complete',summary:'Готово',files:[]}),images:[]};
+  }}});
+  assert.throws(()=>reuse.apply(scheduler,office,source,[task.cardId,'unknown']));
+  assert.deepEqual(task,before);
+  assert.equal(reuse.apply(scheduler,office,source,[task.cardId]),1);
+  assert.equal(reuse.apply(scheduler,office,source,[task.cardId]),0);
+  assert.ok(task.agentContext.startsWith('Оставить'));
+  assert.equal(task.criteria,before.criteria);
+  assert.deepEqual(task.afterReview,before.afterReview);
+  assert.equal(task.status,'To Do');
+  try {
+    await scheduler.tick();
+    assert.equal(runs,0);
+    Object.assign(source,{status:'Done',humanDecision:{versionId:version.id}});
+    await scheduler.tick();
+  } finally { await scheduler.stop(); }
+  assert.equal(runs,1,task.blocked);
+  assert.equal(task.status,'Review / Testing',task.blocked);
+  assert.deepEqual(events,['tripo_create_model_upload_grant','tripo_import_model','tripo_list_motion_presets','tripo_retarget_model','tripo_text_to_model']);
+});

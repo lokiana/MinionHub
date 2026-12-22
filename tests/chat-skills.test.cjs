@@ -192,11 +192,13 @@ test('Unity approval guidance updates only untouched presets and preserves assig
   const {store,office,worker}=fixture(t);
   const guide=store.state.skills.find(s=>s.name==='unity-cli-minionhub');
   const current=guide.body;
-  const old=current.replace('MinionHub сам запросит подтверждение, если оно нужно по настройкам агента.',
+  const previous=current.replace(/На macOS для проверки состояния[^\n]*\n\n/,'');
+  assert.notEqual(previous,current);
+  const old=previous.replace('MinionHub сам запросит подтверждение, если оно нужно по настройкам агента.',
     'Каждый запуск требует подтверждения.');
-  assert.notEqual(old,current);
+  assert.notEqual(old,previous);
   office.enabledSkillIds=worker.skillIds=[guide.id];
-  for (const body of [old,old.replace(/На macOS для измерения производительности[^\n]*\n\n/,''),old+'\nМои указания']) {
+  for (const body of [previous,old,old.replace(/На macOS для измерения производительности[^\n]*\n\n/,''),old+'\nМои указания']) {
     guide.body=body;
     store.save();
     const fresh=new Store(store.dataRoot,store.localRoot);

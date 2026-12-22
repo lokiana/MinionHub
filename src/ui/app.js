@@ -405,6 +405,7 @@ function closeDialog() {
   dialogSignature='';
   if(dialog.open) dialog.close();
   if(dialog.firstChild) dialog.replaceChildren();
+  reportVisibleView();
 }
 function dismissDialog() {
   const linkedDraft=mode?.type==='task-new' && mode.sourceTaskId;
@@ -431,7 +432,7 @@ function showDialog(next) {
     const drafts=readCommentDrafts(commentStorageKey(officeId,mode.id));
     const task=taskBy(mode.id);
     const active=drafts.active||'';
-    if(active==='advice') mode.adviceOpen=true;
+    if(active==='advice' && next.adviceOpen===undefined) mode.adviceOpen=true;
     const reply=active.startsWith('reply/') && active.slice(6);
     if(reply && task && discussionReplyTarget(task,reply)) mode.replyToId=reply;
     if(task && active==='revision/'+task.versions.at(-1)?.id && canReviseResult(task)) {
@@ -442,6 +443,7 @@ function showDialog(next) {
   dialogSignature='';
   renderDialog(true);
   if(!dialog.open) dialog.showModal();
+  reportVisibleView();
   if(['agent','agent-new'].includes(next.type)) void updateDesktopPermissions();
   if (['task-new','task-edit'].includes(next.type) && selectedOffice()?.projectPath) {
     const list=$('#task-git-branches',dialog);
@@ -630,6 +632,7 @@ function projectTabs() {
   return `<nav class="project-tabs" aria-label="Разделы проекта">
     <button type="button" data-action="view" data-id="board"${view==='board'?' aria-current="page"':''}>${icon('board')}${names.board}</button>
     <button type="button" data-action="view" data-id="references"${view==='references'?' aria-current="page"':''}>${icon('image')}Референсы</button>
+    <button type="button" data-action="view" data-id="tripo"${view==='tripo'?' aria-current="page"':''}>${icon('cube')}Tripo</button>
     <button type="button" data-action="quick-chat"${view==='chat'?' aria-current="page"':''}>${icon('chat')}Чат</button></nav>`;
 }
 function hasDutyAlert(t) {
@@ -660,8 +663,9 @@ function renderProject(o) {
   const topbar=projectToolbar(o);
   if(view==='settings') return `${topbar}<div class="workspace">
     <header class="workspace-head settings-workspace-head"><h1>${names.settings}</h1>
-      ${button(settingsReturnView==='chat'?'Назад к чату':settingsReturnView==='references'?'Назад к референсам':'Назад к доске','view','back','small',{id:settingsReturnView})}</header>
+      ${button(settingsReturnView==='chat'?'Назад к чату':settingsReturnView==='references'?'Назад к референсам':settingsReturnView==='tripo'?'Назад к галерее':'Назад к доске','view','back','small',{id:settingsReturnView})}</header>
     ${renderSettings(o)}</div>`;
+  if(view==='tripo') return topbar+TripoGalleryUI.render(o);
   if(view==='references') return `${topbar}<div class="project-workspace references-workspace">${renderReferences(o)}</div>`;
   return `${topbar}<div class="project-workspace board-workspace">${renderBoard(o)}</div>`;
 }
@@ -683,6 +687,7 @@ function render(background=false) {
   if(content !== mainSignature && !dragTask && !preserveEditor) {
     saveQuickChatScroll();
     const sameOffice=main.dataset.office===officeId;
+    const galleryTop=sameOffice?$('.tg-page',main)?.scrollTop || 0:0;
     const pos=sameOffice?$('.board-scroll',main)?.scrollLeft || 0:0;
     const lanePositions=sameOffice?$$('.lane-list',main).map(list=>list.scrollTop):[];
     const input=$('form[data-form="tag"] input[name="name"]',main);
@@ -712,6 +717,8 @@ function render(background=false) {
       }
     }
     observeRefdiHost();
+    TripoGalleryUI.mount();
+    if(galleryTop && $('.tg-page',main)) $('.tg-page',main).scrollTop=galleryTop;
     const scroller=$('.board-scroll',main);
     if(scroller) scroller.scrollLeft=pos;
     $$('.lane-list',main).forEach((list,index)=>{ list.scrollTop=lanePositions[index]||0; });
@@ -725,11 +732,13 @@ function render(background=false) {
     if(selectedMessage) restoreQuickChatSelection(selectedMessage);
     mainSignature=content;
   }
-  if (mode?.officeId !== officeId && mode?.type!=='office-new' && mode?.type!=='account') closeDialog();
+  if(modelViewer.open && modelViewer.dataset.gallery && (view!=='tripo' || modelViewer.dataset.gallery!==officeId)) modelViewer.close();
+  if (mode && mode.officeId !== officeId && mode.type!=='office-new' && mode?.type!=='account') closeDialog();
   if(mode && dialog.open) renderDialog(false,true);
   if(imageViewer.open && (imageViewer.dataset.office!==officeId ||
       (imageViewer.dataset.task && !taskBy(imageViewer.dataset.task)))) imageViewer.close();
   floatChatAboveReferences();
+  reportVisibleView();
 }
 function renderBoard(o) {
   const approvals=(state.approvals||[]).filter(a=>a.officeId===o.id);
@@ -768,7 +777,7 @@ function taskCommentGroups(office,task) {
     else if(!comment.agentId && !comment.questions?.length && (comment.author==='Офис' ||
       (comment.author==='Вы' && comment.text==='Отправлено в To Do.'))) events.push(comment);
     else if((comment.source!=='review' && !reviewers.has(comment.agentId)) ||
-      comment.questions?.length || comment.outcome==='changes') discussion.push(comment);
+      comment.questions?.length || comment.outcome==='changes' || comment.externalBlockers?.length) discussion.push(comment);
   }
   return {events,discussion,reviewers};
 }
@@ -1291,7 +1300,8 @@ function renderDutySettings(o) {
         <p class="subtle">Только для доверенного проекта. Unity выполнит код проекта и изменения агента вне песочницы с правами вашей учётной записи. Сохранение разрешит и уже открытые запросы этого типа.</p>
         ${action('unityChecks','Обычные проверки Unity',windows?'EditMode и PlayMode в проекте.':'Import, Graphics, EditMode и PlayMode на временной копии.')}
         ${windows?'':action('unityProjectCheck','Unity ProjectCheck','Метод MinionHub.ProjectCheck.Run на временной копии.')}
-        <p class="subtle">${windows?'':'Профилирование GPU и смена версии Unity требуют отдельного подтверждения. '}Остальные запросы и приёмка остаются за вами. Дежурный расходует лимит аккаунта.</p>
+        ${windows?'':action('unityGPUProfile','Unity GPUProfile','Разрешать сборку и два запуска игры на Mac по запросу карточки. Игра может обращаться к сети и данным пользователя.')}
+        <p class="subtle">${windows?'':'Захват кадра Metal и смена версии Unity требуют отдельного подтверждения. '}Остальные запросы и приёмка остаются за вами. Дежурный расходует лимит аккаунта.</p>
         <div>${submitButton('Сохранить настройки')}</div>
       </form>
     </section>
@@ -1377,6 +1387,13 @@ function renderDialog(force=false,background=false) {
   } else if(mode.type==='task') {
     if(!t) { closeDialog(); return; }
     text=taskDialog(o,t);
+  } else if(mode.type==='tripo-reuse') {
+    if(!t) { closeDialog(); return; }
+    text=formDialog('Продолжить модель '+t.cardId,'tripo-reuse',
+      `<p>В задание и контекст выбранных карточек добавится правило использовать проверенную модель ${esc(t.cardId)} и её доработки. Tripo сможет обрабатывать модель и создавать только недостающие детали. Повторная генерация персонажа по изображениям отключится.</p>
+       <label>Номера зависимых 3D-карточек в очереди<textarea name="cards" rows="5" required placeholder="Полные номера через пробел или запятую"></textarea></label>
+       <p class="subtle">До 100 карточек. Статусы, паузы и условия приёмки сохранятся. Модель будет доступна после проверки исходной версии. Обработка через Tripo может расходовать кредиты.</p>`,
+      '<button class="btn primary" type="submit">Применить правило</button>');
   } else if(mode.type==='route') {
     if (!t) {closeDialog();return;}
     const status=mode.status;
@@ -1520,6 +1537,7 @@ function renderDialog(force=false,background=false) {
     else TaskModelViewer.dispose(oldModel);
   }
   dialogSignature=text;
+  reportVisibleView();
   if(mode.type==='task') loadTaskResult();
   if(activeSearch) $$( '[data-filter-list]',dialog).find(input=>input.dataset.filterList===activeSearch)?.focus({preventScroll:true});
   if(['task-new','task-edit'].includes(mode.type)) {
@@ -1723,9 +1741,9 @@ function taskForm(o,t) {
     <div data-task-git ${selected==='context'?'hidden':''}>
       <label class="field">Ветка Git<input name="gitBranch" list="task-git-branches" value="${esc(t?.gitBranch||'')}" placeholder="Автоматическая ветка карточки" autocomplete="off"></label>
       <datalist id="task-git-branches"></datalist>
-      <p class="help">Если указанной ветки нет, при первом запуске MinionHub создаст её от текущего коммита и переключит на неё основную папку проекта.</p>
+      <p class="help">Агент работает в папке указанной ветки и видит местные правки. Следующая карточка той же ветки ждёт окончания работы и ревью. Если ветки нет, MinionHub создаст её и переключит на неё свободную основную папку.</p>
       <p class="help" data-fx-branch-hint ${selected==='fx'?'':'hidden'}>Если указать ветку, FX-агент будет редактировать файлы прямо в её рабочей папке. Ему будут видны и незакоммиченные изменения.</p>
-      <label><input type="checkbox" name="gitCreate" ${t?.gitCreate?'checked':''}> ${t?.gitCreateIfMissing?'Создать ветку, если её ещё нет':'Создать новую ветку только в рабочей папке карточки'}</label>
+      <label><input type="checkbox" name="gitCreate" ${t?.gitCreate?'checked':''}> ${t?.gitCreateIfMissing?'Создать ветку, если её ещё нет':'Создать новую ветку без переключения основной папки'}</label>
     </div>
     ${areaField('description','Описание',t?.description||'','Что должен сделать агент?')}
     <div class="description-conflict" hidden></div>
@@ -2383,6 +2401,7 @@ function commentBlock(comment,office,task,questions,clarification='',{replyId=co
   else if(!comment.agentId && comment.author==='Офис') { kind='office'; mark='office'; }
   else if(comment.source==='review' || agent?.role==='reviewer' || (comment.agentId && comment.agentId===task.reviewerId)) { kind='review'; mark='checklist'; }
   const reviewChanges=kind==='review' && comment.outcome==='changes';
+  const blockers=kind==='review' && comment.externalBlockers;
   const replyTo=questions.get(comment.questionId);
   const quoted=discussionReplyTarget(task,comment.replyToId);
   const avatar=kind==='human'?state.userAvatar:agent?.avatar;
@@ -2408,6 +2427,7 @@ function commentBlock(comment,office,task,questions,clarification='',{replyId=co
     ${quoted?`<blockquote><b>${esc(quoted.author)}</b><br>${esc(replyExcerpt(quoted.text))}</blockquote>`:''}
     ${collapse?`<details class="agent-message"><summary><span class="agent-message-preview">${renderInline(comment.text,{links:false})}</span>
       <span class="agent-message-more">Читать полностью</span><span class="agent-message-less">Свернуть</span></summary>${body}</details>`:body}
+    ${blockers?.length?`<blockquote><strong>Внешние ограничения проверки</strong>${blockers.map(text=>`<p>${esc(text)}</p>`).join('')}</blockquote>`:''}
     ${attachments.length?`<div class="chat-attachments chat-attachments-sent">${attachments.map(file=>isImageFile(file)
       ?imageButton(file,'input',task.id)
       :`<button type="button" class="chat-file" ${attrs({action:'file',id:file.id,task:task.id,kid:'input'})} title="${esc(file.name)}">${icon('file')}<span>${esc(file.name)}</span></button>`).join('')}</div>`:''}${clarification}
@@ -2819,7 +2839,7 @@ function agentForm(o,a) {
     ${selectField('writable','Доступ агента' ,[['no','Только чтение'],['yes','Чтение и запись в проекте'],['full','Полный доступ к компьютеру']],a?.writable && a.fullAccess?'full':(a?.writable??true)?'yes':'no')}
     <p class="help">При полном доступе команды могут работать с файлами за пределами проекта, сетью, локальными сервисами и подключёнными устройствами с правами текущего пользователя.</p>
     ${selectField('approvalMode','Выполнение команд',[['ask','Запрашивать разрешение'],['auto','Автоматически в разрешённой среде']],a?.approvalMode||'ask','approval-mode-help')}
-    <p class="help" id="approval-mode-help">В автоматическом режиме разрешённые команды и тесты Unity в Windows выполняются без запроса. На macOS автоматический запуск Unity из карточки требует полного доступа к компьютеру. Редактор выполняет код проекта с правами пользователя.</p>
+    <p class="help" id="approval-mode-help">В автоматическом режиме разрешённые команды и тесты Unity в Windows выполняются без запроса. На macOS дежурный может подтвердить разрешённые проверки Unity. При полном доступе и автоматическом режиме агент запускает Unity без запроса. Редактор выполняет код проекта с правами пользователя.</p>
     ${state.computerUseAvailable ? `<section data-computer-section ${role==='admin'?'hidden':''}>
       ${checkField('computerUse','Разрешить управление компьютером (Computer Use)',a?.computerUse===true)}
       <div data-computer-permissions ${a?.computerUse?'':'hidden'}>
@@ -3095,6 +3115,7 @@ async function doAction(node) {
   const id=node.dataset.id;
   const o=selectedOffice();
   const common={officeId};
+  if(action.startsWith('gallery-') && o) return TripoGalleryUI.act(node);
   if(action.startsWith('refdi-') && o) return refdiAction(action.slice(6),node,o);
   if(action==='task-conversation' && mode?.type==='task') {
     saveCommentDraft();
@@ -3290,7 +3311,7 @@ async function doAction(node) {
   if(action==='tripo-cancel') return invoke('tripo.cancel',common);
   if(action==='tripo-disconnect') {
     showDialog({type:'confirm',title:'Отключить Tripo '+(id==='studio'?'Studio MCP':'API')+'?',id:o.id,provider:id,operation:'tripo-disconnect',caption:'Отключить',
-      body:'Данные входа и журнал этого подключения будут удалены с компьютера. Другой режим автоматически не включится. Уже отправленные задания продолжат выполняться.'});
+      body:'Данные входа, журнал и кэш галереи этого подключения будут удалены с компьютера. Сохранённые результаты карточек останутся. Другой режим автоматически не включится. Уже отправленные задания продолжат выполняться.'});
     return;
   }
   if(action==='gpu-refresh') return loadGPU(o.id);
@@ -3471,7 +3492,7 @@ async function doAction(node) {
     const project=state.offices.find(item=>item.id===id);
     if(!project) return;
     if(action!=='office' && (view!=='settings' || officeId!==id)) {
-      settingsReturnView=officeId===id && ['references','chat'].includes(view)?view:'board';
+      settingsReturnView=officeId===id && ['references','chat','tripo'].includes(view)?view:'board';
     }
     closeDialog();
     useOffice(id);
@@ -3808,6 +3829,14 @@ async function submitForm(form) {
   enabledBefore.forEach(b=>{b.disabled=true;});
   try {
     let result;
+    if(type==='tripo-reuse') {
+      const cardIds=str('cards').split(/[\s,;]+/).filter(Boolean);
+      const count=await invoke('tripo.reuse',{...common,taskId:task.id,cardIds});
+      closeDialog();
+      await refresh();
+      message('Правило Tripo сохранено. Обновлено карточек — '+count);
+      return;
+    }
     if(type==='route') {
       const who=str('assignee');
       await invoke('task.route',{...common,taskId:task.id,status:str('destination'),versionId:mode.versionId,pause:who==='pause',agentId:who==='pause'?'':who});
@@ -4077,6 +4106,7 @@ window.office.onRefdiDetached?.(notifyDetachedRefdi);
 new MutationObserver(syncRefdiHost).observe(dialog,{attributes:true,attributeFilter:['open']});
 dialog.addEventListener('cancel',event=>{event.preventDefault(); dismissDialog();});
 modelViewer.addEventListener('close',()=>{
+  delete modelViewer.dataset.gallery;
   const host=$('#model-full');
   TaskModelViewer.dispose(host);
   host.replaceChildren();
@@ -4438,8 +4468,47 @@ document.addEventListener('keydown',event=>{
   if(event.target.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName)) return;
   if(event.key.toLowerCase()==='n' && view==='board') {event.preventDefault();showDialog({type:'task-new'});}
 });
+let reportedView='';
+function reportVisibleView() {
+  const task=dialog.open && mode?.type==='task';
+  const visible={officeId,taskId:task?mode.id:undefined,
+    conversation:task?(mode.adviceOpen?'advice':'discussion'):undefined,
+    chatIds:dialog.open?[]:[...main.querySelectorAll('[data-chat-scroll]')].map(log=>log.dataset.chatScroll)};
+  const signature=JSON.stringify(visible);
+  if(signature===reportedView) return;
+  reportedView=signature;
+  window.office?.visibleView?.(visible);
+}
+async function openNotification({kind,officeId:projectId,taskId,chatId,approvalId}) {
+  await refresh();
+  const project=state.offices.find(o=>o.id===projectId);
+  if(!project || (detachedQuickChat && projectId!==officeId)) return;
+  if(imageViewer.open) imageViewer.close();
+  closeDialog();
+  if(!detachedQuickChat) useOffice(projectId);
+  selectQuickChatProject(projectId);
+  if(kind==='chat') {
+    const chat=chatById(chatId);
+    if(!chat) { render(); message('Чат больше недоступен.',true); return; }
+    if(chat!==sideChat) activeChatId=chat.id;
+    floatingChatHistory=false;
+    floatingChatOpen=detachedQuickChat;
+    if(!detachedQuickChat) view='chat';
+    refreshQuickChat(chat.id,true,true);
+    return;
+  }
+  view='board';
+  render();
+  const task=taskBy(taskId);
+  if(!task) return message('Карточка больше недоступна.',true);
+  showDialog({type:'task',id:taskId,adviceOpen:kind==='advice',
+    taskTab:kind==='review' && task.versions?.length?'result':undefined});
+  if(approvalId) $$('[data-action="approval"]',dialog).find(button=>button.dataset.id===approvalId)
+    ?.closest('section')?.scrollIntoView({block:'nearest'});
+}
 if(window.office) {
   initNavigation();
+  window.office.onNotificationOpen(target=>openNotification(target).catch(error=>message(shortError(error),true)));
   window.office.onChange(scheduleRefresh);
   if(detachedQuickChat) {
     document.documentElement.classList.add('quick-chat-native');

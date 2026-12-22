@@ -11,7 +11,34 @@ const TaskModelViewer=(()=>{
       const geometry=new T.STLLoader().parse(buffer);
       return new T.Mesh(geometry,new T.MeshStandardMaterial({color:0x9ab0d9,vertexColors:Boolean(geometry.hasColors)}));
     }
-    return (await new T.GLTFLoader().parseAsync(buffer,'')).scene;
+    const loader=new T.GLTFLoader();
+    let worker,allocated=0,sequence=0;
+    const pending=new Map();
+    const fail=()=>{
+      for (const {reject} of pending.values()) reject(new Error('Ошибка декодирования модели.'));
+      pending.clear();
+    };
+    loader.setMeshoptDecoder({supported:true,ready:Promise.resolve(),decodeGltfBufferAsync(count,size,...data) {
+      if(!Number.isSafeInteger(count) || count<=0 || !Number.isInteger(size) || size<=0 || size>256 ||
+          (allocated+=count*size)>256*1024*1024) throw Error('Слишком большая модель.');
+      if(!worker) {
+        worker=new Worker('meshopt-worker.js');
+        worker.onerror=fail;
+        worker.onmessage=({data:{id,bytes}})=>{
+          const job=pending.get(id);
+          pending.delete(id);
+          if(bytes) job?.resolve(bytes);
+          else job?.reject(new Error('Некорректная геометрия.'));
+        };
+      }
+      return new Promise((resolve,reject)=>{
+        const id=++sequence;
+        pending.set(id,{resolve,reject});
+        worker.postMessage({id,args:[count,size,...data]});
+      });
+    }});
+    try { return (await loader.parseAsync(buffer,'')).scene; }
+    finally { worker?.terminate(); fail(); }
   }
   function disposeScene(scene) {
     const resources=new Set();
@@ -24,7 +51,7 @@ const TaskModelViewer=(()=>{
     });
     for(const resource of resources) resource.dispose();
   }
-  async function mount(host,load,name) {
+  async function mount(host,load,name,thumbnail=false) {
     host.innerHTML='<p class="preview-message subtle">Загрузка модели…</p>';
     let renderer, scene, model, controls, observer, wire;
     let closed=false;
@@ -41,7 +68,7 @@ const TaskModelViewer=(()=>{
     viewers.set(host,cleanup);
     try {
       model=await parse(await load,name);
-      if(closed || !host.isConnected) { disposeScene(model); return; }
+      if(closed || (!thumbnail && !host.isConnected)) { disposeScene(model); return; }
       const T=MinionThree;
       const box=new T.Box3().setFromObject(model);
       const size=box.getSize(new T.Vector3());
@@ -65,6 +92,17 @@ const TaskModelViewer=(()=>{
       renderer=new T.WebGLRenderer({antialias:true});
       renderer.setPixelRatio(Math.min(devicePixelRatio||1,2));
       const canvas=renderer.domElement;
+      if(thumbnail) {
+        renderer.setPixelRatio(1);
+        renderer.setSize(520,360);
+        camera.aspect=520/360;
+        camera.lookAt(0,0,0);
+        camera.updateProjectionMatrix();
+        renderer.render(scene,camera);
+        const image=canvas.toDataURL('image/webp',.9);
+        cleanup();
+        return image;
+      }
       canvas.tabIndex=0;
       canvas.setAttribute('aria-label','Предпросмотр модели. Перетаскивание поворачивает модель, колесо изменяет масштаб.');
       host.innerHTML='<div class="model-controls"><button type="button" class="btn small" aria-pressed="true">Материал</button><button type="button" class="btn small" aria-pressed="false">Сетка</button><button type="button" class="btn small">Сбросить вид</button></div><div class="model-canvas"></div>';
@@ -114,5 +152,5 @@ const TaskModelViewer=(()=>{
       if(host.isConnected) host.innerHTML='<p class="preview-message subtle">Не удалось показать модель. Скачайте файл, чтобы открыть его в 3D-редакторе.</p>';
     }
   }
-  return { mount,dispose:host=>viewers.get(host)?.() };
+  return { mount,thumbnail:bytes=>mount(document.createElement('div'),bytes,'preview.glb',true),dispose:host=>viewers.get(host)?.() };
 })();

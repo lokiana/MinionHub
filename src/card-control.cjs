@@ -145,16 +145,22 @@ function contextPage(task, agent, args = {}) {
   const items = sinceReset(task,agent).filter(c=>c.author!=='Офис' || c.source || c.result).reverse();
   const page = items.slice(offset,offset+10).map(c=>({
     time:c.time, author:c.author, outcome:c.outcome, text:String(c.text || '').slice(0,2000),
-    checks:c.checks, source:c.source, questions:c.questions?.map(q=>q.text), result:c.result?.batchId
+    checks:c.checks, externalBlockers:c.externalBlockers, source:c.source, questions:c.questions?.map(q=>q.text), result:c.result?.batchId
   }));
   return JSON.stringify({cardId:task.cardId, branch:task.gitBranch, history:page, next:offset+page.length<items.length?offset+page.length:null});
+}
+
+function hasReviewDefects(report) {
+  return Array.isArray(report.checks) && report.checks.some(row=>row?.status==='failed');
 }
 
 // Review evidence is scoped to the same criteria and work cycle. File churn
 // and rephrasing the review cannot count as resolving a criterion.
 function recordReview(task, report, comment, criteria) {
   const rows = report.checks || [];
-  if (!Array.isArray(rows)) throw new Error('Некорректный отчёт о проверке.');
+  const extra = report.externalBlockers ?? [];
+  if (!Array.isArray(rows) || !Array.isArray(extra) || extra.some(s=>typeof s!=='string' || !s.trim()))
+    throw new Error('Некорректный отчёт о проверке.');
   const seen = new Set();
   comment.checks = rows.map(row => {
     if (!Number.isInteger(row.number) || row.number < 1 || row.number > criteria.length || seen.has(row.number) ||
@@ -163,18 +169,29 @@ function recordReview(task, report, comment, criteria) {
     seen.add(row.number);
     return {number:row.number, status:row.status, evidence:row.evidence.slice(0,500)};
   });
+  const blockers = [...new Set([
+    ...comment.checks.filter(row=>row.status==='blocked').map(row=>row.evidence),
+    ...extra.map(s=>s.trim().slice(0,500))
+  ])];
+  if (blockers.length) comment.externalBlockers=blockers;
+  // An unavailable check cannot erase an independent, reproducible defect.
+  // A review limited to external blockers isn't a failed rework attempt.
+  const defects=hasReviewDefects(report) || (!criteria.length && report.outcome==='changes');
+  if (!defects && (blockers.length || report.outcome==='blocked')) {
+    comment.outcome='blocked';
+    return 'Проверка недоступна. ' + (blockers[0] || report.summary);
+  }
   if (seen.size !== criteria.length) return 'Ревью не охватывает все критерии приёмки.';
+  comment.outcome=defects?'changes':report.outcome;
   const passed = rows.filter(r=>r.status==='passed').map(r=>r.number);
   const key = createHash('sha256').update(JSON.stringify([criteria,task.queuedAt])).digest('hex');
   const prev = task.reviewProgress;
-  const reason = !criteria.length && report.outcome==='changes' ?
+  const reason = !criteria.length && comment.outcome==='changes' ?
     createHash('sha256').update(report.summary.trim().toLowerCase().replace(/\s+/g,' ')).digest('hex') : undefined;
   task.reviewProgress = {key, passed, count:criteria.length, reason};
   if (reason && prev?.key===key && prev.reason===reason) return 'Ревьюер повторил замечание после доработки. Нужна проверка вручную.';
-  if (rows.some(r=>r.status==='blocked')) return 'Проверка недоступна. ' + rows.find(r=>r.status==='blocked').evidence;
-  if (report.outcome==='complete' && passed.length!==rows.length) return 'Остались неподтверждённые критерии.';
-  if (report.outcome==='changes' && rows.length && prev?.key===key && passed.length<=prev.passed.length)
+  if (comment.outcome==='changes' && rows.length && prev?.key===key && passed.length<=prev.passed.length)
     return 'Повторное ревью без роста числа подтверждённых критериев ('+passed.length+' из '+criteria.length+').';
 }
 
-module.exports = { defaults, limits, meter, guard, toolFailure, stages, terminal, contextTool, contextPage, recordReview };
+module.exports = { defaults, limits, meter, guard, toolFailure, stages, terminal, contextTool, contextPage, hasReviewDefects, recordReview };

@@ -91,12 +91,14 @@ function readiness(office,task) {
 // Pin the delivery for this run, rework and independent review, even if a newer
 // revision of its source is published while the dependent card is running.
 function deliveries(office,task) {
-  return (task.reviewInputs || []).map(({id,versionId,cardId})=>{
+  return (task.reviewInputs || []).map(({id,versionId,cardId,tripoBase})=>{
     const source=office.tasks.find(t=>t.id===id);
     const version=source && resultVersions(source).find(v=>v.commentId===versionId);
     if (!version) throw Error('Недоступна проверенная версия '+cardId+'. Проверьте очередь.');
-    return {source,version:References.forTransfer(version,task)};
+    const selected=References.forTransfer(version,task);
+    return {source,version:tripoBase ? {...selected,limited:true,body:undefined,
+      files:selected.files.filter(f=>/\.(?:glb|blend|fbx)$/i.test(f.name))} : selected};
   });
 }
 
-module.exports={resolveDependencies,withAcceptance,setDependencies,describe,readiness,deliveries,canTransfer};
+module.exports={resolveDependencies,withAcceptance,setDependencies,describe,readiness,deliveries,canTransfer,reviewedVersion};
