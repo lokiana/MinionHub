@@ -316,7 +316,7 @@ function isUnder(root, candidate) {
   const rel = path.relative(root, candidate);
   return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
 }
-function normalizeRef(ref, root) {
+function normalizeRef(ref, root, alias) {
   const value = clean(ref).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '');
   if (/^https?:\/\//i.test(value)) {
     const url = new URL(value);
@@ -327,7 +327,12 @@ function normalizeRef(ref, root) {
   const absolute = path.isAbsolute(value);
   if (absolute && !root) throw new Error('Сначала привяжите папку проекта.');
   const base = root || path.resolve('.');
-  const resolved = path.resolve(base, value);
+  let resolved = path.resolve(base, value);
+  // A reference may name a future file. Verify the selected project directory
+  // itself before rebasing its suffix, even if the link has since been moved.
+  if (absolute && alias && !isUnder(base, resolved) && isUnder(alias, resolved)) {
+    if (fs.realpathSync.native(alias) === base) resolved = path.join(base, path.relative(alias, resolved));
+  }
   if (!isUnder(base, resolved) || resolved === base) throw new Error('Файл вне проекта можно добавить как вложение.');
   return path.relative(base, resolved).split(path.sep).join('/') + (/[\\/]$/.test(value) ? '/' : '');
 }
@@ -369,6 +374,7 @@ class Store {
       agent.allowSubagents = agent.allowSubagents === true && !!agent.subagentModel;
     }
     this.map = readJSON(this.mapFile, () => ({}));
+    this.projectAliases = new Map();
     for (const office of this.state.offices) office.tagColors ??= {};
     const migratedSkills = this.migrateOfficeSkills();
     const migratedReviews = this.migrateReviewStatus();
@@ -457,7 +463,7 @@ class Store {
   save() {
     // Agent diagnostics can quote a machine-local working directory in a comment.
     // Keep those references portable too. Relative material links retain their names.
-    const roots = [...Object.values(this.map), this.localRoot, this.dataRoot].filter(Boolean)
+    const roots = [...Object.values(this.map), ...this.projectAliases.values(), this.localRoot, this.dataRoot].filter(Boolean)
       .sort((a, b) => b.length - a.length)
       .map(root => new RegExp(root.split(/[\\/]/).map(s => s.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&')).join('[\\\\/]') + '(?=[\\\\/\\s"\\x27)]|$)', 'gi'));
     saveJSON(this.stateFile, this.state, (_key, value) => {
@@ -528,11 +534,13 @@ class Store {
       try { saveJSON(this.mapFile, mapped); }
       catch (error) { undoPreparation(); throw error; }
       this.map = mapped;
+      if (path.resolve(projectPath) !== project) this.projectAliases.set(office.id, path.resolve(projectPath));
     }
     this.state.offices.push(office);
     try { this.save(); }
     catch (error) {
       this.state.offices.pop();
+      this.projectAliases.delete(office.id);
       undoPreparation?.();
       if (this.map !== previousMap) {
         this.map = previousMap;
@@ -593,6 +601,7 @@ class Store {
           delete mapped[officeId];
           saveJSON(this.mapFile, mapped);
           this.map = mapped;
+          this.projectAliases.delete(officeId);
         }
         if (!this.state.skills.some(skill => skill.legacyPackage?.[0] === officeId)) {
           removeOwnedDirectory(this.dataRoot, 'skills', officeId);
@@ -623,6 +632,8 @@ class Store {
     try { saveJSON(this.mapFile, mapped); }
     catch (error) { undoPreparation(); throw error; }
     this.map = mapped;
+    if (path.resolve(root) !== project) this.projectAliases.set(officeId, path.resolve(root));
+    else this.projectAliases.delete(officeId);
   }
   projectMaterialPath(project, category) {
     const folder = path.join(project, category.name);
@@ -1678,7 +1689,7 @@ class Store {
       criteria: clean(input.criteria), kind: effectiveKind, ...requirements,
       ...(assignedAgentId || existing?.assignedAgentId ? { assignedAgentId } : {}),
       tags: selection(assignedAgentId ? [context.contextTarget ? contextTag : TaskRequirements.definition(effectiveKind).tag] : input.tags, office.tags),
-      refs: [...new Set((input.refs || []).filter(clean).map(ref => normalizeRef(ref, this.project(officeId))))],
+      refs: [...new Set((input.refs || []).filter(clean).map(ref => normalizeRef(ref, this.project(officeId), this.projectAliases.get(officeId))))],
       relatedIds: selection(input.relatedIds, office.tasks.filter(t => t !== existing).map(t => t.id)) };
     if (existing?.gitCreateIfMissing && (gitBranch!==existing.gitBranch || !values.gitCreate)) values.gitCreateIfMissing=false;
     if (existing && (gitBranch!==existing.gitBranch || values.gitCreate)) Object.assign(values,releaseDraftWorkspace(existing));

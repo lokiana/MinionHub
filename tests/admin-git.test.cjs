@@ -82,7 +82,7 @@ test('Git tools require the live office admin and refuse stale state, unsafe pat
   await read('status');
   for (const ref of ['-p','HEAD:base','../bad','not-found']) await assert.rejects(read('history',{ref}));
   for (const file of ['../base','/etc/passwd','.git/config','private/other.txt',':(glob)*']) {
-    await assert.rejects(read('show',{path:file,ref:'Mobs3DArt'}));
+    await assert.rejects(read('show',{path:file,ref:'Mobs3DArt'}),/доступный относительный путь/,file);
   }
   assert.ok(!(await read('tree',{ref:'Mobs3DArt',recursive:true})).items.some(e=>e.path.startsWith('private/')));
   assert.doesNotMatch((await read('diff',{base:'main',ref:'Mobs3DArt'})).items,/hidden/);
@@ -102,6 +102,20 @@ test('Git tools require the live office admin and refuse stale state, unsafe pat
   admin.enabled=false;
   await assert.rejects(read('status'),/недоступен/);
   assert.equal(git('branch','--show-current'),'changed');
+});
+
+test('Git exclusions through a directory link apply even when the folder only exists on another branch',async t=>{
+  const {root,project,chat}=fixture(t);
+  const alias=path.join(root,'linked-project');
+  fs.symlinkSync(project,alias,process.platform==='win32'?'junction':'dir');
+  assert.equal(fs.existsSync(path.join(alias,'private')),false);
+  const {read}=chat({excluded:[path.join(alias,'private')]});
+  const ref='Mobs3DArt';
+  await assert.rejects(read('show',{ref,path:'private/other.txt'}),/доступный относительный путь/);
+  assert.doesNotMatch((await read('diff',{base:'main',ref})).items,/hidden/);
+  const {items}=await read('tree',{ref,recursive:true});
+  assert.ok(items.some(item=>item.path==='base'));
+  assert.ok(!items.some(item=>item.path.startsWith('private/')));
 });
 
 test('Admin creates, stages, unstages, commits and merges with explicit paths',async t=>{

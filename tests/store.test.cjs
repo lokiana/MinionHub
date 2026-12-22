@@ -361,6 +361,23 @@ test('copying a portable office preserves its board and excludes machine paths',
   assert.deepEqual(copy.office(office.id).tags.at(-1), 'Новый тег');
   assert.equal(new Store(store.dataRoot, store.localRoot).project(office.id), fs.realpathSync.native(project));
 });
+test('linked project paths stay portable and a retargeted link cannot supply references', t => {
+  const { root, project, store } = setup(t);
+  const alias = path.join(root, 'linked-project');
+  const type = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(project, alias, type);
+  const { id } = store.createOffice('Связанный проект', alias);
+  const ref = path.join(alias, 'future', 'a.js');
+  const card = { title: 'Файл проекта', kind: 'code', refs: [ref, path.join(store.project(id), 'future', 'a.js')] };
+  const task = store.saveTask(id, card);
+  assert.deepEqual(store.task(id, task.id).refs, ['future/a.js']);
+  store.addComment(store.task(id, task.id), 'Офис', 'Файл ' + ref);
+  store.save();
+  assert.ok(!fs.readFileSync(store.stateFile, 'utf8').includes('linked-project'));
+  fs.unlinkSync(alias);
+  fs.symlinkSync(store.localRoot, alias, type);
+  assert.throws(() => store.saveTask(id, card), /вне проекта/);
+});
 test('task links cannot leave the bound project and card updates preserve history', t => {
   const { root, store, office } = setup(t);
   const card = { title: 'Карточка', kind: 'text', tags: ['Текст'] };

@@ -2293,7 +2293,7 @@ test('slash-separated gameplay terms and an issue URL leave the code card in its
 
 test('Admin discussion can copy a delivered file into current project instructions', async t => {
   const f=fixture(t,opts=>{
-    assert.equal(opts.cwd,f.project)
+    assert.equal(opts.cwd,fs.realpathSync.native(f.project))
     assert.equal(opts.writable,true)
     assert.equal(opts.fullAccess,true)
     const brief=JSON.parse(opts.prompt.split('\n\n').at(-1))

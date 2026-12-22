@@ -110,16 +110,28 @@ async function readMaterial(filename, name, args, nativeImage, signal, readText)
   } finally { await handle.close(); }
 }
 
+// An excluded directory may exist only on another Git branch. Resolve its
+// existing ancestors so the exclusion uses the same root as the checkout.
+function protectedPath(root) {
+  const absolute = path.resolve(root);
+  let current = absolute;
+  for (;;) {
+    try { return path.join(realpathSync.native(current), path.relative(current, absolute)); }
+    catch (error) {
+      const parent = path.dirname(current);
+      if (parent === current || error.code !== 'ENOENT') return absolute;
+      current = parent;
+    }
+  }
+}
+
 function chatProjectTools({store, officeId, referenceEditor, referenceLibrary, nativeImage, signal, excluded = [], admin=false,
   adminId,agentId=adminId,chatId,fileIds=[],scheduler,latest,renderImage,consultation,otherChatBusy,confirmGit,confirmCleanup}) {
   store.office(officeId);
   const boundProject = store.project(officeId);
   const folder = consultation ? consultation.project : boundProject;
   const project = folder && realpathSync.native(folder);
-  const protectedRoots = excluded.map(root=>{
-    try { return realpathSync.native(root); }
-    catch { return root; }
-  });
+  const protectedRoots = excluded.map(protectedPath);
   const available = tools.filter(item=>{
     if (item===listProject || item.name===readProjectFile.name) return Boolean(project);
     return !consultation || boardNames.has(item.name) || ['office_read_card','office_read_card_file'].includes(item.name);

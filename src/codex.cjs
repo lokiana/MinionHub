@@ -98,10 +98,12 @@ function launchesVideoHelper(command,cwd) {
   // a base64 argument blocks Electron's main thread for seconds per chunk.
   const candidates=[command[0],...command.join('\n').matchAll(/["']([^"'\r\n]+\.exe)["']|(?<![^\s"';&|])([^\s"';&|]+\.exe)/gi)]
     .map(value=>typeof value==='string'?value:value[1]||value[2]);
+  let workspace;
   for(const candidate of candidates) {
     try {
-      const executable=realpathSync(path.resolve(cwd,candidate));
-      const relative=path.relative(cwd,executable);
+      const executable=realpathSync.native(path.resolve(cwd,candidate));
+      workspace ??= realpathSync.native(cwd);
+      const relative=path.relative(workspace,executable);
       if(relative==='..' || relative.startsWith('..'+path.sep) || path.isAbsolute(relative)) continue;
       const source=readFileSync(executable.replace(/\.exe$/i,'.cs'),'utf8');
       if(source.length<=128*1024 && /Windows\.Media\.(Editing|Playback)/.test(source) &&

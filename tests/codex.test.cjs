@@ -588,8 +588,12 @@ test('writable card can use the supplied SVG renderer without running a browser 
 })
 
 test('video inspection uses the built-in frame extractor and rejects a WinRT thumbnail helper',async t=>{
-  const root=fs.mkdtempSync(path.join(os.tmpdir(),'minion-video-tool-'));
-  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'minion-video-tool-'));
+  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
+  const root=path.join(temp,'linked-workspace');
+  const workspace=path.join(temp,'workspace');
+  fs.mkdirSync(workspace);
+  fs.symlinkSync(workspace,root,process.platform==='win32'?'junction':'dir');
   fs.mkdirSync(path.join(root,'.review'));
   fs.writeFileSync(path.join(root,'.review','Grab.exe'),'test placeholder');
   fs.writeFileSync(path.join(root,'.review','Grab.cs'),'using Windows.Media.Editing; class Grab { void Run() { var x = new MediaComposition(); x.GetThumbnailAsync(); } }');
