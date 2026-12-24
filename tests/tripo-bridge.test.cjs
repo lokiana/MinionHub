@@ -510,6 +510,62 @@ for (const mode of ['studio','api','unity-only','blender-only','export-failure',
   });
 }
 
+for (const mode of ['revise','damaged-blend','damaged-glb','changed-glb']) {
+  test('Tripo rework restores the saved Blender scene and preserves the verified delivery · '+mode,async t=>{
+    const {store,office,agent,task,bridge,connect,root,calls}=fixture(t);
+    agent.tripoOnly=true;
+    await connect();
+    const hash=bytes=>require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+    const model={glb:'ArtSource/model.glb',fbx:'Assets/model.fbx',sha256:hash(glb)};
+    const scene='ArtSource/Body.blend',texture='Assets/Textures/Skin.png';
+    const originals=new Map([[model.glb,glb],[model.fbx,'Kaydara FBX Binary  edited'],[scene,'BLENDER flex poses'],[texture,'skin']]);
+    for (const [relativePath,content] of originals) {
+      const file=path.join(root,path.basename(relativePath));
+      fs.writeFileSync(file,content);
+      const record=store.addOutput(office.id,task.id,file,path.basename(file));
+      Object.assign(record,{relativePath,sha256:hash(content),batchId:'first'});
+      if (mode==='damaged-blend' && relativePath===scene) record.sha256=hash('other');
+    }
+    if (mode==='damaged-glb') model.sha256=hash('wrong original');
+    store.addComment(task,agent.name,'Первая версия').result={batchId:'first',tripoModels:[model]};
+    const review=store.addComment(task,'Ревьюер','Исправьте сгибы.');
+    Object.assign(review,{source:'review',outcome:'changes'});
+    Object.assign(task,{status:'In Progress',held:true,latestBatch:'first',revisionRequest:review.id,attempts:2});
+    const stages=[];
+    const scheduler=new Scheduler({store,tripo:bridge,convertTripo:async()=>stages.push('export'),bridge:{run:async opts=>{
+      stages.push(opts.tripoOnly?'generate':'post');
+      assert.ok(opts.tripoPost);
+      assert.equal(opts.fullAccess,false);
+      assert.ok(!opts.dynamicTools.some(tool=>tool.name.startsWith('office_tripo')));
+      const input=JSON.parse(opts.prompt.split('\n\n').at(-1));
+      assert.deepEqual(input.tripo.models,[model]);
+      assert.equal(input.revisionRequest,review.text);
+      for (const [file,content] of originals) {
+        const name=path.join('deliverables',file);
+        assert.ok(input.materials.includes(name));
+        assert.deepEqual(fs.readFileSync(path.join(opts.cwd,name)),Buffer.from(content));
+      }
+      fs.appendFileSync(path.join(opts.cwd,'deliverables',mode==='changed-glb'?model.glb:scene),' updated');
+      return {text:JSON.stringify({outcome:'complete',summary:'Исправлено',files:[]}),images:[]};
+    }}});
+    try {
+      await scheduler.route(office,task,{status:task.status,resume:true});
+      await scheduler.tick();
+    } finally { await scheduler.stop(); }
+    assert.deepEqual(stages,mode.startsWith('damaged')?[]:['post'],task.blocked);
+    assert.equal(calls.filter(c=>c.route!=='/account/balance').length,0);
+    const scenes=task.outputs.filter(f=>f.relativePath===scene).map(f=>fs.readFileSync(store.file(office.id,task.id,f.id,'output'),'utf8'));
+    if (mode==='revise') {
+      assert.equal(task.status,'Review / Testing',task.blocked);
+      assert.deepEqual(scenes,['BLENDER flex poses','BLENDER flex poses updated']);
+      assert.deepEqual(task.comments.findLast(c=>c.result).result.tripoModels,[model]);
+    } else {
+      assert.ok(task.held,task.blocked);
+      assert.deepEqual(scenes,['BLENDER flex poses']);
+    }
+  });
+}
+
 test('Tripo gallery pairs legacy Studio exports by model, recovers preview and GLB using read tools only',async t=>{
   const {bridge,office,task,studio,service,root,calls}=studioFixture(t);
   await studio();

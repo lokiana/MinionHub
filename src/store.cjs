@@ -1036,7 +1036,7 @@ class Store {
       throw error;
     }
   }
-  finishDiscussion(office, task, message, agent, response, drafts = [], failed = false, {attachment,requestId}={}) {
+  finishDiscussion(office, task, message, agent, response, drafts = [], failed = false, {attachment,requestId,attachmentClarification}={}) {
     const index = task.comments.findIndex(comment=>comment.id===message.id);
     message = task.comments[index];
     if (!message?.discussionPending?.includes(agent.id)) return;
@@ -1079,6 +1079,7 @@ class Store {
               'Для «'+target.cardId+'» не нашлось доступных материалов.') : response;
         const comment = this.addComment(task, agent.name, confirmation + suffix);
         Object.assign(comment, { agentId: agent.id, source: 'discussion', replyToId: message.id, ...(failed && { failed }),
+          ...(attachmentClarification && {attachmentClarification:true}),
           ...((created.length || (target && attachment.materials.length)) && { adminAction:{requestId} }),
           ...(target===task && added.length && { attachmentIds:added.map(file=>file.id) }) });
         task.comments[index] = { ...message, discussionPending: message.discussionPending.filter(id=>id!==agent.id) };

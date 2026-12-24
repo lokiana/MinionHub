@@ -4949,6 +4949,79 @@ test('Admin can repeat attachment on pause using just the six approved gallery p
   for(const file of saved.attachments) assert.equal(fs.readFileSync(reopened.file(f.office.id,target.id,file.id,'input')).toString('base64'),png)
 })
 
+test('Admin keeps the attachment request when the user supplies the source after a pause',async t=>{
+  const request='@Админ прикрепи в эту карточку согласованные референсы тела из предыдущей карточки, принятой мной'
+  const f=fixture(t,async (opts,turn)=>{
+    assert.ok(opts.dynamicTools.some(tool=>tool.name==='office_attach_references'))
+    assert.equal(opts.writable,false)
+    if(turn===2) {
+      const input=JSON.parse(opts.prompt.split('\n\n').at(-1))
+      assert.equal(input.instruction,request)
+      assert.equal(input.question,'@Админ Ludus-336 последняя версия')
+      const invoke=args=>opts.onTool('office_attach_references',{sourceCardId:source.cardId,...args})
+      await assert.rejects(async()=>invoke({operation:'list',sourceCardId:other.cardId}),/источник/iu)
+      const list=JSON.parse(await invoke({operation:'list'}))
+      assert.equal(list.files.length,23)
+      await invoke({operation:'attach',versionId:list.versionId,fileIds:list.files.map(file=>file.id)})
+    }
+    return {text:JSON.stringify({reply:turn===1?'Уточните исходную карточку.':'Готово.',drafts:[],createDrafts:false,attachmentUrls:[]})}
+  })
+  const source=f.card(),other=f.card(),target=f.card({relatedIds:[source.id,other.id]})
+  source.cardId='Ludus-336'
+  const img=path.join(f.project,'a.png')
+  fs.writeFileSync(img,Buffer.from(png,'base64'))
+  for(let i=1;i<=23;i++) f.store.addOutput(f.office.id,source.id,img,i+'.png')
+  markReviewed(source)
+  source.status=other.status='Done'
+  source.humanDecision={versionId:'delivery'}
+  target.status='Review / Testing'
+  f.scheduler.hold(target,'Пауза')
+  f.store.sendComment(target,{text:request,discuss:true})
+  const original=target.comments.at(-1)
+  await f.scheduler.tick()
+  assert.match(target.comments.at(-1).text,/Уточните/)
+  assert.equal(target.attachments.length,0)
+  f.store.addComment(target,'Офис','Повторное ревью остановлено.').source='pause'
+  f.store.sendComment(target,{text:'@Админ Ludus-336 последняя версия',discuss:true})
+  await f.scheduler.tick()
+  assert.equal(target.attachments.length,23,target.comments.at(-1).text)
+  assert.equal(target.comments.at(-1).adminAction.requestId,original.id)
+  assert.equal(target.status,'Review / Testing')
+  assert.ok(target.held)
+})
+
+test('a source ID alone never authorizes attachment outside a pending Admin clarification',t=>{
+  const f=fixture(t)
+  const source=f.card(),task=f.card({relatedIds:[source.id]})
+  const agent=f.office.agents.find(a=>a.role==='admin')
+  const job={office:f.office,task,agent,controller:new AbortController()}
+  const {discussion,clarification}=require('../src/admin-attachments.cjs')
+  const request={id:'request',author:'Вы',text:'@Админ прикрепи референсы сюда'}
+  const reply={id:'reply',agentId:agent.id,source:'discussion',replyToId:request.id,text:'Какая карточка?',attachmentClarification:true}
+  const message={id:'message',author:'Вы',text:source.cardId,discussionPending:[agent.id]}
+  function attempt(history,change={}) {
+    const current={...message,...change}
+    task.comments=[...history,current]
+    return discussion(f.scheduler,job,current)
+  }
+  assert.equal(attempt([]),null)
+  assert.equal(attempt([request]),null)
+  assert.equal(attempt([request,{...reply,attachmentClarification:false}]),null)
+  assert.equal(attempt([request,{...reply,agentId:'other'}]),null)
+  assert.equal(attempt([request,{...reply,adminAction:{requestId:request.id}}]),null)
+  assert.equal(attempt([request,reply,{author:'Вы',text:'Отмена'}]),null)
+  for(const change of [{text:source.cardId+' последняя версия?'},{text:'не прикрепляй '+source.cardId},
+    {source:'review'},{replyToId:'other'},{text:task.cardId}]) {
+    assert.equal(attempt([request,reply],change),null)
+  }
+  assert.ok(attempt([request,{...reply,attachmentClarification:undefined,text:clarification}]))
+  const transfer=attempt([request,reply],{replyToId:reply.id})
+  assert.equal(transfer.requestId,request.id)
+  task.cardReset={comment:reply.id}
+  assert.throws(()=>transfer.call({operation:'list',sourceCardId:source.cardId}),/Поручение/)
+  assert.equal(attempt([request,reply]),null)
+})
+
 test('paused Admin attachment staging rejects stale selection, live target and partial disk copies',async t=>{
   const f=fixture(t)
   const source=f.card(),target=f.card({relatedIds:[source.id]})
